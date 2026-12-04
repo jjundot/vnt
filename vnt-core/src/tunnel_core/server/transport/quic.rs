@@ -77,7 +77,11 @@ pub async fn connect_quic(
     } else {
         (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
     };
-    let socket = crate::utils::socket::bind_udp(bind_addr, config.default_interface.as_ref())?;
+    let socket = crate::utils::socket::bind_udp_for_peer(
+        bind_addr,
+        server_addr,
+        config.default_interface.as_ref(),
+    )?;
     let socket = socket.into_std()?;
     let mut endpoint_config = quinn::EndpointConfig::default();
     endpoint_config.max_udp_payload_size(payload_limit)?;

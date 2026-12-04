@@ -152,7 +152,7 @@ impl ConnectRegConfig {
                 let address = &self.server_addr.address;
                 let entries: Vec<String> = if http_get::is_http_url(address) {
                     // HTTP(S) 接口：按返回顺序连接，服务端可自行控制优先级
-                    let body = http_get::http_get_text(address).await?;
+                    let body = http_get::http_get_text_on_interface(address, self.default_interface.as_ref()).await?;
                     body.lines()
                         .map(str::trim)
                         .filter(|line| !line.is_empty())

@@ -4564,7 +4564,6 @@ dependencies = [
 [[package]]
 name = "rustp2p-core"
 version = "0.1.1"
-source = "git+https://github.com/rustp2p/rustp2p#7d3ac1d9416e578abd57455fba1b0d461d5328e8"
 dependencies = [
  "bytes",
  "dashmap",
@@ -6305,12 +6304,16 @@ dependencies = [
  "futures",
  "getifaddrs",
  "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "ipnet",
  "libc",
  "log",
  "lz4_flex",
  "machine-uid",
  "parking_lot 0.12.5",
+ "percent-encoding",
  "pnet_base",
  "pnet_packet",
  "prost",
@@ -6325,6 +6328,7 @@ dependencies = [
  "route_manager",
  "rustls",
  "rustls-native-certs",
+ "rustls-platform-verifier",
  "rustp2p-core",
  "serde",
  "serde_json",

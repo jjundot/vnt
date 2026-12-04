@@ -100,6 +100,17 @@ pub async fn init_tunnel(
     }
     app_state.set_p2p_listen_addrs(listen_addrs);
     let puncher = tunnel_incoming.puncher();
+    #[cfg(windows)]
+    if let Some(interface) = config.default_interface.clone()
+        && interface.preferred_index.is_some()
+    {
+        task_group.spawn(
+            crate::system_subnet_routes::windows_default::maintain_p2p_egress(
+                puncher.clone(),
+                interface,
+            ),
+        );
+    }
     let local_tcp_port = local_tcp_addr.map(|addr| addr.port()).unwrap_or_default();
     let route_table = app_state.route_table.clone();
     let socket_manager = P2pOutbound::new(puncher.clone(), route_table.clone(), packet_crypto);
@@ -107,12 +118,14 @@ pub async fn init_tunnel(
         let nat_app_state = app_state.clone();
         let nat_puncher = puncher.clone();
         let nat_policy = config.policy.clone();
+        let nat_interface = config.default_interface.clone();
         task_group.spawn(async move {
-            my_nat_info(nat_app_state, nat_puncher, nat_policy).await;
+            my_nat_info(nat_app_state, nat_puncher, nat_interface, nat_policy).await;
         });
         task_group.spawn(query_udp_public_addr_loop(
             app_state.clone(),
             puncher.clone(),
+            config.default_interface.clone(),
             config.policy.clone(),
         ));
         task_group.spawn(query_tcp_public_addr_loop(

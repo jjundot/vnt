@@ -244,6 +244,31 @@ impl NetworkManager {
         let default_interface = resolved_interface
             .as_ref()
             .map(|interface| interface.socket_interface.clone());
+        #[cfg(target_os = "linux")]
+        let default_interface = if config.device_mode.has_device() {
+            crate::utils::socket::mark_transport_interface(default_interface)
+        } else {
+            default_interface
+        };
+        #[cfg(windows)]
+        let default_interface = if config.device_mode.has_device() && default_interface.is_none() {
+            match crate::system_subnet_routes::windows_default::automatic_interface() {
+                Ok(interface) => Some(interface),
+                Err(error) => {
+                    log::debug!("VNT transport exit selection unavailable: {error}");
+                    None
+                }
+            }
+        } else {
+            default_interface
+        };
+        #[cfg(windows)]
+        let default_interface = default_interface.map(|mut interface| {
+            if config.device_mode.has_device() {
+                interface.default_route_active = Some(Default::default());
+            }
+            interface
+        });
         let canonical_interface_name = resolved_interface
             .as_ref()
             .map(|interface| interface.name.clone());
@@ -291,6 +316,8 @@ impl NetworkManager {
             .update_server(server_addresses(&config));
         let server_task_group = task_group.child_scope();
         let device_io_manager = DeviceIOManager::new(task_group.clone());
+        #[cfg(any(target_os = "linux", windows))]
+        let device_io_manager = device_io_manager.with_transport_interface(default_interface.clone());
         let ip_update = IpUpdateContext::new(tunnel_to_server.clone());
         // Keep the listener resident so no_punch/peer/turn can be changed
         // without replacing the instance or its virtual network device.

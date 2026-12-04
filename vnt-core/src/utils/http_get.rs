@@ -6,6 +6,27 @@ pub(crate) fn is_http_url(source: &str) -> bool {
     })
 }
 
+pub(crate) async fn http_get_text_on_interface(
+    url: &str,
+    interface: Option<&rustp2p_core::socket::LocalInterface>,
+) -> anyhow::Result<String> {
+    #[cfg(all(feature = "dynamic-http", any(target_os = "linux", windows)))]
+    if let Some(interface) = interface
+        && interface.default_route_active.is_some()
+    {
+        return tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            protected::fetch(url, interface),
+        )
+        .await?;
+    }
+    #[cfg(not(all(feature = "dynamic-http", any(target_os = "linux", windows))))]
+    let _ = interface;
+    http_get_text(url).await
+}
+
+#[cfg(all(feature = "dynamic-http", any(target_os = "linux", windows)))]
+mod protected;
 /// 请求 dynamic://http(s)://xxx 接口，返回文本响应体（换行分隔的服务器地址列表）。
 /// HTTPS 使用系统根证书做标准校验。
 #[cfg(feature = "dynamic-http")]
@@ -103,6 +124,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(text, body);
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn protected_http_follows_redirects_and_reads_the_server_list() {
+        let body = "tcp://127.0.0.1:29872\n";
+        let second = spawn_http_server(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes(),
+        )
+        .await;
+        let first = spawn_http_server(
+            format!("HTTP/1.1 302 Found\r\nLocation: http://{second}/servers\r\nContent-Length: 0\r\n\r\n").into_bytes(),
+        ).await;
+        #[cfg(target_os = "linux")]
+        let mut interface = rustp2p_core::socket::LocalInterface::new(String::new());
+        #[cfg(windows)]
+        let mut interface = rustp2p_core::socket::LocalInterface::new(0);
+        interface.default_route_active = Some(Default::default());
+        let result =
+            http_get_text_on_interface(&format!("http://{first}/initial"), Some(&interface))
+                .await
+                .unwrap();
+        assert_eq!(result, body);
     }
 
     /// chunked 编码响应的地址列表

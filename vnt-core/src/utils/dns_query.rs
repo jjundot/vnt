@@ -8,6 +8,18 @@ use tokio::net::UdpSocket;
 
 use rustp2p_core::socket::LocalInterface;
 
+pub(crate) async fn resolve_transport_address(
+    address: &str,
+    interface: &Option<LocalInterface>,
+) -> anyhow::Result<Vec<SocketAddr>> {
+    let (host, port) = super::addr::split_host_port(address)?;
+    Ok(dns_query_all(host, &vec![], interface)
+        .await?
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect())
+}
+
 pub async fn dns_query_txt(
     domain: &str,
     mut name_servers: Vec<String>,
@@ -42,6 +54,32 @@ pub async fn dns_query_all(
     name_servers: &Vec<String>,
     default_interface: &Option<LocalInterface>,
 ) -> anyhow::Result<Vec<IpAddr>> {
+    #[cfg(any(target_os = "linux", windows))]
+    let protected_name_servers;
+    #[cfg(any(target_os = "linux", windows))]
+    let name_servers = if let Some(interface) = default_interface
+        && needs_protected_resolution(interface)
+        && name_servers.is_empty()
+        && domain.parse::<IpAddr>().is_err()
+    {
+        let hosts = hosts_addresses(&system_hosts(), domain);
+        if !hosts.is_empty() {
+            return Ok(hosts);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            protected_name_servers = transport_name_servers()?;
+        }
+        #[cfg(windows)]
+        {
+            protected_name_servers =
+                crate::system_subnet_routes::windows_default::name_servers(interface)?;
+        }
+        &protected_name_servers
+    } else {
+        name_servers
+    };
+
     match IpAddr::from_str(domain) {
         Ok(addr) => Ok(vec![addr]),
         Err(_) => {
@@ -106,6 +144,79 @@ pub async fn dns_query_all(
     }
 }
 
+#[cfg(any(target_os = "linux", windows))]
+fn needs_protected_resolution(interface: &LocalInterface) -> bool {
+    interface
+        .default_route_active
+        .as_ref()
+        .is_some_and(|active| active.load(std::sync::atomic::Ordering::Acquire))
+}
+
+#[cfg(target_os = "linux")]
+fn system_hosts() -> String {
+    std::fs::read_to_string("/etc/hosts").unwrap_or_default()
+}
+
+#[cfg(windows)]
+fn system_hosts() -> String {
+    std::env::var_os("SystemRoot")
+        .and_then(|root| {
+            std::fs::read_to_string(std::path::Path::new(&root).join("System32/drivers/etc/hosts"))
+                .ok()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+fn transport_name_servers() -> io::Result<Vec<String>> {
+    // The local systemd-resolved stub opens its own sockets without our mark.
+    // Prefer its upstream resolver list when resolv.conf points at that stub.
+    let config = std::fs::read_to_string("/etc/resolv.conf")?;
+    let mut servers = nameservers(&config);
+    if servers.iter().any(|address| address.is_loopback())
+        && let Ok(upstream) = std::fs::read_to_string("/run/systemd/resolve/resolv.conf")
+    {
+        let upstream = nameservers(&upstream);
+        if !upstream.is_empty() {
+            servers = upstream;
+        }
+    }
+    if servers.is_empty() {
+        return Err(io::Error::other("no DNS servers for the VNT transport"));
+    }
+    Ok(servers
+        .into_iter()
+        .map(|address| SocketAddr::from((address, 53)).to_string())
+        .collect())
+}
+
+#[cfg(target_os = "linux")]
+fn nameservers(config: &str) -> Vec<IpAddr> {
+    config
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            (fields.next()? == "nameserver").then_some(())?;
+            fields.next()?.parse().ok()
+        })
+        .collect()
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn hosts_addresses(config: &str, name: &str) -> Vec<IpAddr> {
+    let name = name.trim_end_matches('.');
+    config
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('#').next()?.split_whitespace();
+            let address = fields.next()?.parse().ok()?;
+            fields
+                .any(|alias| alias.eq_ignore_ascii_case(name))
+                .then_some(address)
+        })
+        .collect()
+}
+
 /// 校验域名格式：label 非空且不超过 63 字节，全长不超过 253 字节。
 /// dns-parser 的 add_question 对非法 label 直接 assert panic，
 /// 必须在调用前拦截
@@ -131,7 +242,8 @@ async fn query<'a>(
             format!("invalid domain {domain:?}"),
         ));
     }
-    let mut builder = Builder::new_query(1, true);
+    let query_id = rand::random();
+    let mut builder = Builder::new_query(query_id, true);
     builder.add_question(domain, false, record_type, QueryClass::IN);
     // 非法域名（如 label 超长）build 会失败，不能 unwrap panic
     let packet = builder.build().map_err(|e| {
@@ -165,6 +277,12 @@ async fn query<'a>(
             "domain {domain:?} DNS {name_server:?} data error: {e}"
         ))
     })?;
+    if pkt.header.id != query_id || pkt.header.query {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "mismatched DNS response",
+        ));
+    }
     if pkt.header.response_code != ResponseCode::NoError {
         return Err(io::Error::other(format!(
             "response_code {} DNS {:?} domain {:?}",
@@ -213,8 +331,7 @@ fn bind_udp(
     } else {
         SocketAddr::from(([0; 8], 0))
     };
-    let socket = rustp2p_core::socket::bind_udp(addr, default_interface.as_ref())?;
-    UdpSocket::from_std(socket.into())
+    crate::utils::socket::bind_udp_for_peer(addr, name_server, default_interface.as_ref())
 }
 
 pub async fn a_dns(
@@ -277,6 +394,21 @@ mod tests {
         .await;
         let err = rs.expect_err("invalid domain must be rejected");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn protected_resolution_keeps_static_hosts_aliases() {
+        let config = "192.0.2.4 first alias # ignored\n2001:db8::4 Alias\n";
+        let addresses = hosts_addresses(config, "ALIAS.");
+        assert_eq!(
+            addresses,
+            [
+                "192.0.2.4".parse::<IpAddr>().unwrap(),
+                "2001:db8::4".parse().unwrap(),
+            ]
+        );
+        assert!(hosts_addresses(config, "ignored").is_empty());
     }
 
     #[test]

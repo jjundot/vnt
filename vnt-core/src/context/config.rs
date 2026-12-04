@@ -345,7 +345,7 @@ impl PeerAddress {
             return Ok(vec![self.clone()]);
         };
         let entries: Vec<String> = if http_get::is_http_url(source) {
-            http_get::http_get_text(source)
+            http_get::http_get_text_on_interface(source, default_interface.as_ref())
                 .await?
                 .lines()
                 .map(str::trim)

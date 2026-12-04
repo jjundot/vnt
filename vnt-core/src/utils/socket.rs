@@ -73,16 +73,16 @@ impl SocketTrait for Socket {
     fn set_ip_unicast_if(&self, interface: &LocalInterface, is_ipv6: bool) -> io::Result<()> {
         use std::os::windows::io::AsRawSocket;
         use windows_sys::Win32::Networking::WinSock::{
-            IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, SOCKET_ERROR, htonl,
-            setsockopt,
+            IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, SOCKET_ERROR,
+            WSAGetLastError, htonl, setsockopt,
         };
 
         let raw_socket = self.as_raw_socket();
         // Windows 的 IPv4 接口索引用网络字节序，IPV6_UNICAST_IF 用主机字节序
         let best_interface = if is_ipv6 {
-            interface.index
+            interface.interface_index()
         } else {
-            unsafe { htonl(interface.index) }
+            unsafe { htonl(interface.interface_index()) }
         };
         let (level, option) = if is_ipv6 {
             (IPPROTO_IPV6, IPV6_UNICAST_IF)
@@ -99,7 +99,8 @@ impl SocketTrait for Socket {
             )
         };
         if result == SOCKET_ERROR {
-            return Err(io::Error::last_os_error());
+            // Winsock reports its last error separately from Win32 APIs.
+            return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
         }
         Ok(())
     }
@@ -108,7 +109,14 @@ impl SocketTrait for Socket {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 impl SocketTrait for Socket {
     fn set_ip_unicast_if(&self, interface: &LocalInterface, _is_ipv6: bool) -> io::Result<()> {
-        self.bind_device(Some(interface.name.as_bytes()))
+        #[cfg(target_os = "linux")]
+        if let Some(mark) = interface.mark {
+            self.set_mark(mark)?;
+        }
+        if !interface.name.is_empty() {
+            self.bind_device(Some(interface.name.as_bytes()))?;
+        }
+        Ok(())
     }
 }
 
@@ -127,6 +135,25 @@ impl SocketTrait for Socket {
 #[cfg(target_os = "freebsd")]
 impl SocketTrait for Socket {}
 
+/// Probe SO_MARK before creating any transport sockets. Device-less and
+/// unprivileged clients can continue to use ordinary subnet routes.
+#[cfg(target_os = "linux")]
+pub(crate) fn mark_transport_interface(
+    interface: Option<LocalInterface>,
+) -> Option<LocalInterface> {
+    let mark = crate::system_subnet_routes::TRANSPORT_MARK;
+    let result = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+        .and_then(|socket| socket.set_mark(mark));
+    if let Err(error) = result {
+        log::debug!("VNT transport socket marking unavailable: {error}");
+        return interface;
+    }
+    let mut interface = interface.unwrap_or_else(|| LocalInterface::new(String::new()));
+    interface.mark = Some(mark);
+    interface.default_route_active = Some(Default::default());
+    Some(interface)
+}
+
 pub(crate) fn bind_socket_to_interface(
     socket: &Socket,
     interface: Option<&LocalInterface>,
@@ -138,12 +165,51 @@ pub(crate) fn bind_socket_to_interface(
     Ok(())
 }
 
+#[cfg(windows)]
+pub(crate) fn rebind_udp_socket(
+    socket: &tokio::net::UdpSocket,
+    interface: &LocalInterface,
+) -> io::Result<()> {
+    let is_ipv6 = socket.local_addr()?.is_ipv6();
+    let socket = socket2::SockRef::from(socket);
+    bind_socket_to_interface(&socket, Some(interface), is_ipv6)
+}
+
 pub(crate) fn bind_udp(
     addr: SocketAddr,
     interface: Option<&LocalInterface>,
 ) -> io::Result<tokio::net::UdpSocket> {
     let socket = rustp2p_core::socket::bind_udp(addr, interface)?;
     tokio::net::UdpSocket::from_std(socket.into())
+}
+
+pub(crate) fn bind_udp_for_peer(
+    local: SocketAddr,
+    peer: SocketAddr,
+    interface: Option<&LocalInterface>,
+) -> io::Result<tokio::net::UdpSocket> {
+    #[cfg(windows)]
+    let interface = windows_peer_interface(interface, peer)?;
+    #[cfg(windows)]
+    let interface = interface.as_ref();
+    #[cfg(not(windows))]
+    let _ = peer;
+    bind_udp(local, interface)
+}
+
+#[cfg(windows)]
+fn windows_peer_interface(
+    interface: Option<&LocalInterface>,
+    peer: SocketAddr,
+) -> io::Result<Option<LocalInterface>> {
+    if peer.ip().is_loopback() {
+        return Ok(None);
+    }
+    interface
+        .map(|interface| {
+            crate::system_subnet_routes::windows_default::interface_for_peer(interface, peer)
+        })
+        .transpose()
 }
 
 /// Query the kernel's current IP MTU for the selected route. UDP connect only
@@ -154,6 +220,10 @@ pub(crate) fn udp_route_mtu(
     peer: SocketAddr,
     interface: Option<&LocalInterface>,
 ) -> io::Result<u32> {
+    #[cfg(windows)]
+    let interface = windows_peer_interface(interface, peer)?;
+    #[cfg(windows)]
+    let interface = interface.as_ref();
     let socket = Socket::new(Domain::for_address(peer), Type::DGRAM, Some(Protocol::UDP))?;
     if !peer.ip().is_loopback() {
         bind_socket_to_interface(&socket, interface, peer.is_ipv6())?;
@@ -233,6 +303,10 @@ pub(crate) async fn connect_tcp(
     addr: SocketAddr,
     interface: Option<&LocalInterface>,
 ) -> io::Result<tokio::net::TcpStream> {
+    #[cfg(windows)]
+    let interface = windows_peer_interface(interface, addr)?;
+    #[cfg(windows)]
+    let interface = interface.as_ref();
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     if !addr.ip().is_loopback() {
         bind_socket_to_interface(&socket, interface, addr.is_ipv6())?;
@@ -280,6 +354,10 @@ pub(crate) async fn connect_tcp_reuse_port(
             "TCP STUN port reuse requires a concrete local IPv4 address",
         ));
     }
+    #[cfg(windows)]
+    let interface = windows_peer_interface(interface, addr)?;
+    #[cfg(windows)]
+    let interface = interface.as_ref();
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     // 该路径仅用于 IPv4（上方已拦截），绑定传输族为 IPv4
     if !addr.ip().is_loopback() {
@@ -449,6 +527,41 @@ mod tests {
 
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         assert_eq!(resolved.socket_interface.index, interface.index.unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ipv4_egress_binding_round_trips_interface_index() {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{IP_UNICAST_IF, IPPROTO_IP, getsockopt};
+
+        let index = getifaddrs::getifaddrs()
+            .unwrap()
+            .find(|interface| {
+                interface.index.is_some()
+                    && interface
+                        .address
+                        .ip_addr()
+                        .is_some_and(|addr| addr.is_ipv4())
+            })
+            .and_then(|interface| interface.index)
+            .expect("at least one indexed IPv4 interface");
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        bind_socket_to_interface(&socket, Some(&LocalInterface::new(index)), false).unwrap();
+
+        let mut actual: u32 = 0;
+        let mut length = std::mem::size_of_val(&actual) as i32;
+        let result = unsafe {
+            getsockopt(
+                socket.as_raw_socket() as usize,
+                IPPROTO_IP,
+                IP_UNICAST_IF,
+                (&mut actual as *mut u32).cast(),
+                &mut length,
+            )
+        };
+        assert_eq!(result, 0);
+        assert_eq!(u32::from_be(actual), index);
     }
 
     #[cfg(windows)]

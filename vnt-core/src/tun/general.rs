@@ -22,6 +22,8 @@ use tun_rs::{DeviceBuilder, Layer};
 pub struct DeviceIOManager {
     task_group: TaskGroup,
     device: DeviceMutex,
+    #[cfg(any(target_os = "linux", windows))]
+    transport_interface: Option<rustp2p_core::socket::LocalInterface>,
     #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
     dns_update_pending: Arc<AtomicBool>,
     #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
@@ -125,6 +127,8 @@ pub fn tun_channel() -> (TunInbound, TunReceiver) {
 impl DeviceIOManager {
     pub fn new(task_group: TaskGroup) -> DeviceIOManager {
         Self {
+            #[cfg(any(target_os = "linux", windows))]
+            transport_interface: None,
             task_group,
             device: Arc::new(Default::default()),
             #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
@@ -188,6 +192,15 @@ impl DeviceIOManager {
         Ok(())
     }
 
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn with_transport_interface(
+        mut self,
+        interface: Option<rustp2p_core::socket::LocalInterface>,
+    ) -> Self {
+        self.transport_interface = interface;
+        self
+    }
+
     #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
     pub async fn apply_system_routes(&self, routes: Vec<NetInput>) {
         let mut binding = self.applied_system_routes.lock().await;
@@ -199,7 +212,23 @@ impl DeviceIOManager {
                     return;
                 }
             };
-            match crate::system_subnet_routes::prepare(if_index) {
+            #[cfg(windows)]
+            if let Some(interface) = &self.transport_interface
+                && let Some(tunnel_index) = &interface.tunnel_index
+            {
+                tunnel_index.store(if_index, Ordering::Release);
+            }
+            match crate::system_subnet_routes::prepare(
+                if_index,
+                #[cfg(any(target_os = "linux", windows))]
+                self.transport_interface.as_ref().and_then(|interface| {
+                    #[cfg(windows)]
+                    if interface.interface_index() == if_index {
+                        return None;
+                    }
+                    interface.default_route_active.clone()
+                }),
+            ) {
                 Ok(reconciler) => *binding = Some(reconciler),
                 Err(error) => {
                     log::warn!("skip system routes, create route manager failed: {error:#}");

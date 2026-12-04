@@ -1,5 +1,6 @@
 use crate::context::AppState;
 use crate::runtime_config::RuntimePolicyStore;
+use crate::utils::dns_query::resolve_transport_address;
 use rustp2p_core::nat::NatType;
 use rustp2p_core::punch::Puncher;
 use rustp2p_core::socket::LocalInterface;
@@ -10,7 +11,12 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-pub async fn my_nat_info(app_context: AppState, puncher: Puncher, policy: RuntimePolicyStore) {
+pub async fn my_nat_info(
+    app_context: AppState,
+    puncher: Puncher,
+    default_interface: Option<LocalInterface>,
+    policy: RuntimePolicyStore,
+) {
     let mut changes = policy.subscribe_stun();
     let mut punch_changes = policy.subscribe_punch();
     loop {
@@ -20,7 +26,7 @@ pub async fn my_nat_info(app_context: AppState, puncher: Puncher, policy: Runtim
             }
             continue;
         }
-        my_nat_info_impl(&app_context, &puncher, &policy).await;
+        my_nat_info_impl(&app_context, &puncher, &default_interface, &policy).await;
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(60 * 30)) => {}
             changed = changes.changed() => if changed.is_err() { return },
@@ -28,12 +34,36 @@ pub async fn my_nat_info(app_context: AppState, puncher: Puncher, policy: Runtim
         }
     }
 }
-async fn my_nat_info_impl(app_context: &AppState, puncher: &Puncher, policy: &RuntimePolicyStore) {
+async fn my_nat_info_impl(
+    app_context: &AppState,
+    puncher: &Puncher,
+    default_interface: &Option<LocalInterface>,
+    policy: &RuntimePolicyStore,
+) {
     let mut stun_server = policy.load().udp_stun.as_ref().clone();
     if stun_server.is_empty() {
         stun_server = default_udp_stun();
     }
-    match puncher.nat_info_with_servers(&stun_server).await {
+    let resolved = futures::future::join_all(stun_server.iter().map(|server| async move {
+        match resolve_transport_address(server, default_interface).await {
+            Ok(addresses) => addresses
+                .into_iter()
+                .map(|address| address.to_string())
+                .collect(),
+            Err(error) => {
+                log::debug!("cannot resolve STUN server {server}: {error}");
+                Vec::new()
+            }
+        }
+    }))
+    .await
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+    if resolved.is_empty() {
+        return;
+    }
+    match puncher.nat_info_with_servers(&resolved).await {
         Ok(mut nat_info) => {
             // STUN NAT classification uses temporary sockets. The public
             // mapping of the P2P socket is learned separately by sending a
@@ -60,6 +90,7 @@ async fn my_nat_info_impl(app_context: &AppState, puncher: &Puncher, policy: &Ru
 pub async fn query_udp_public_addr_loop(
     app_context: AppState,
     puncher: Puncher,
+    default_interface: Option<LocalInterface>,
     policy: RuntimePolicyStore,
 ) {
     let mut udp_count = 0;
@@ -93,16 +124,16 @@ pub async fn query_udp_public_addr_loop(
         let udp_len = udp_stun_servers.len();
         let stun = &udp_stun_servers[udp_count % udp_len];
         udp_count += 1;
-        match tokio::net::lookup_host(stun.as_str()).await {
-            Ok(mut addr) => {
-                if let Some(addr) = addr.next()
+        match resolve_transport_address(stun, &default_interface).await {
+            Ok(addresses) => {
+                if let Some(addr) = addresses.into_iter().next()
                     && let Err(e) = puncher.send_to(&stun_request, addr)
                 {
                     log::info!("send STUN request {e:?} {addr:?}");
                 }
             }
             Err(e) => {
-                log::info!("query_public_addr lookup_host {e:?} {stun:?}",);
+                log::info!("query_public_addr resolve address {e:?} {stun:?}",);
             }
         }
         let not_port = app_context
@@ -163,7 +194,8 @@ pub(crate) async fn query_tcp_public_addr_loop(
             wait_or_policy_change(Duration::from_secs(30), &mut changes, &mut punch_changes).await;
             continue;
         };
-        let candidates = resolve_tcp_stun_candidates(&tcp_stun_servers, target_count).await;
+        let candidates =
+            resolve_tcp_stun_candidates(&tcp_stun_servers, target_count, &default_interface).await;
         if candidates.len() < target_count {
             log::warn!(
                 "TCP public address detection requires {target_count} reachable STUN server(s)"
@@ -264,6 +296,7 @@ struct TcpStunConnection {
 async fn resolve_tcp_stun_candidates(
     servers: &[String],
     target_count: usize,
+    default_interface: &Option<LocalInterface>,
 ) -> Vec<(String, SocketAddr)> {
     use rand::seq::SliceRandom;
 
@@ -272,9 +305,10 @@ async fn resolve_tcp_stun_candidates(
     let mut remote_addrs = HashSet::new();
     let mut candidates = Vec::with_capacity(2);
     for stun in servers {
-        match tokio::net::lookup_host(stun.as_str()).await {
+        match resolve_transport_address(&stun, default_interface).await {
             Ok(addrs) => {
                 if let Some(addr) = addrs
+                    .into_iter()
                     .filter(SocketAddr::is_ipv4)
                     .find(|addr| remote_addrs.insert(*addr))
                 {
@@ -284,7 +318,7 @@ async fn resolve_tcp_stun_candidates(
                     }
                 }
             }
-            Err(error) => log::debug!("lookup_host failed {stun} {error}"),
+            Err(error) => log::debug!("STUN address resolution failed {stun} {error}"),
         }
     }
     candidates

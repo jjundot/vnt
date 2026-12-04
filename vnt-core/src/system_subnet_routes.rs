@@ -1,6 +1,17 @@
 #![cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
 
 use crate::nat::NetInput;
+#[cfg(any(target_os = "linux", windows))]
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+#[cfg(target_os = "linux")]
+mod linux_default;
+#[cfg(windows)]
+pub(crate) mod windows_default;
+#[cfg(target_os = "linux")]
+pub(crate) use linux_default::TRANSPORT_MARK;
 #[cfg(any(not(target_os = "linux"), feature = "route-manager"))]
 use route_manager::{Route, RouteManager};
 
@@ -54,19 +65,93 @@ impl<B: RouteBackend> Drop for VirtualIpv6Routes<B> {
     }
 }
 
-pub(crate) fn prepare(if_index: u32) -> std::io::Result<SystemRouteReconciler> {
+pub(crate) fn prepare(
+    if_index: u32,
+    #[cfg(any(target_os = "linux", windows))] transport_route_active: Option<Arc<AtomicBool>>,
+) -> std::io::Result<SystemRouteReconciler> {
     Ok(SystemRouteReconciler {
         inner: RouteReconciler::new(if_index)?,
+        #[cfg(any(target_os = "linux", windows))]
+        transport_route_active,
+        #[cfg(target_os = "linux")]
+        default_route: None,
+        #[cfg(windows)]
+        default_route: None,
     })
 }
 
 pub(crate) struct SystemRouteReconciler {
     inner: RouteReconciler<SystemRouteBackend>,
+    #[cfg(any(target_os = "linux", windows))]
+    transport_route_active: Option<Arc<AtomicBool>>,
+    #[cfg(target_os = "linux")]
+    default_route: Option<linux_default::DefaultRoute>,
+    #[cfg(windows)]
+    default_route: Option<windows_default::DefaultRoute>,
 }
 
 impl SystemRouteReconciler {
     pub(crate) fn apply(&mut self, desired: Vec<NetInput>) {
+        #[cfg(any(target_os = "linux", windows))]
+        let desired = {
+            let mut desired = desired;
+            let gateway = desired
+                .iter()
+                .find(|input| input.net.prefix_len() == 0)
+                .map(|input| input.target_ip);
+            desired.retain(|input| input.net.prefix_len() != 0);
+            self.apply_default(gateway);
+            desired
+        };
         self.inner.reconcile(desired)
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn apply_default(&mut self, gateway: Option<std::net::Ipv4Addr>) {
+        if self.default_route.as_ref().map(|route| route.gateway()) == gateway {
+            return;
+        }
+        if let (Some(route), Some(gateway)) = (&mut self.default_route, gateway) {
+            if let Err(error) = route.replace_gateway(gateway) {
+                log::error!("cannot update VNT default route: {error}");
+            }
+            return;
+        }
+        self.default_route = None;
+        let Some(active) = &self.transport_route_active else {
+            log::error!(
+                "cannot install VNT default route: transport exit protection is unavailable"
+            );
+            return;
+        };
+        let Some(gateway) = gateway else {
+            active.store(false, Ordering::Release);
+            return;
+        };
+        // Resolve bootstrap traffic through its protected sockets even if it
+        // starts concurrently with installation of the OS default route.
+        active.store(true, Ordering::Release);
+        #[cfg(target_os = "linux")]
+        use linux_default::DefaultRoute;
+        #[cfg(windows)]
+        use windows_default::DefaultRoute;
+        match DefaultRoute::install(gateway, self.inner.if_index) {
+            Ok(route) => self.default_route = Some(route),
+            Err(error) => {
+                active.store(false, Ordering::Release);
+                log::error!("cannot install VNT default route: {error}");
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+impl Drop for SystemRouteReconciler {
+    fn drop(&mut self) {
+        self.default_route = None;
+        if let Some(active) = &self.transport_route_active {
+            active.store(false, Ordering::Release);
+        }
     }
 }
 

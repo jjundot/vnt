@@ -57,6 +57,7 @@ path = "src/main_web.rs"
 required-features = ["vnt-web"]
 
 [workspace]
+exclude = ["vendor/rustp2p-core"]
 members = ["vnt-web", "vnt-ipc", "vnt-core", "vnt-jni", "vnt-desktop/src-tauri"]
 
 [workspace.dependencies]
