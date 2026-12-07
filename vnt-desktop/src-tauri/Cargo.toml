@@ -1,6 +1,6 @@
 [package]
 name = "vnt-desktop"
-version = "2.0.13"
+version = "2.0.14"
 description = "VNT virtual network desktop client"
 edition = "2024"
 license = "Apache-2.0"
@@ -25,8 +25,6 @@ anyhow.workspace = true
 reqwest = { version = "0.13.4", default-features = false, features = ["json", "rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 rand = "0.10"
-tauri-plugin-updater = "2"
-tauri-plugin-process = "2"
 
 [target.'cfg(windows)'.dependencies]
 runas = "1.2.0"

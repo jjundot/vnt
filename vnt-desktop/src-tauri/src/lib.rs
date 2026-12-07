@@ -683,36 +683,6 @@ async fn uninstall_kernel_service(
 }
 
 #[tauri::command]
-async fn prepare_app_update(state: tauri::State<'_, DesktopState>) -> Result<bool, String> {
-    if !service_snapshot().installed {
-        return Ok(false);
-    }
-
-    let config_path = state.config_path.clone();
-    tokio::task::spawn_blocking(move || elevated_service_command("stop", &config_path))
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| format!("更新前停止 VNT Web 服务失败：{error:#}"))?;
-    Ok(true)
-}
-
-#[tauri::command]
-async fn restore_service_after_update(state: tauri::State<'_, DesktopState>) -> Result<(), String> {
-    if !service_snapshot().installed {
-        return Ok(());
-    }
-
-    let config_path = state.config_path.clone();
-    tokio::task::spawn_blocking(move || elevated_service_command("restart", &config_path))
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| format!("恢复 VNT Web 服务失败：{error:#}"))?;
-    wait_until_ready(&state)
-        .await
-        .map_err(|error| error.to_string())
-}
-
-#[tauri::command]
 fn generate_web_token() -> String {
     generate_token()
 }
@@ -763,14 +733,10 @@ pub fn run() -> Result<(), tauri::Error> {
             save_and_restart_kernel,
             install_kernel_service,
             uninstall_kernel_service,
-            prepare_app_update,
-            restore_service_after_update,
             generate_web_token,
             open_web_url
         ])
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }))

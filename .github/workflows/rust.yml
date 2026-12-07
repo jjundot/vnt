@@ -474,8 +474,6 @@ jobs:
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: vnt-desktop
           tagName: ${{ github.ref_name }}
@@ -483,6 +481,8 @@ jobs:
           releaseDraft: false
           prerelease: false
           releaseAssetNamePattern: 'VNT.Desktop_[version]_windows_[arch][setup][ext]'
+          uploadUpdaterJson: false
+          uploadUpdaterSignatures: false
           args: --bundles nsis,msi
 
   release-notes:
@@ -493,7 +493,7 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v5
-      - name: Update updater metadata and release notes
+      - name: Update release notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node .github/scripts/update-release-downloads.mjs
