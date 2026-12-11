@@ -73,6 +73,9 @@ pub fn merge_present_config(
     overlay!("tcp_stun", tcp_stun);
     // 网络类（虚拟地址之外的入站路由配置）
     overlay!("input", input);
+    overlay!("direct_route", direct_route);
+    overlay!("geoip_url", geoip_url);
+    overlay!("geoip_update_interval_hours", geoip_update_interval_hours);
     // 重建类（触发实例重建后生效）
     overlay!("password", password);
     overlay!("cert_mode", cert_mode);

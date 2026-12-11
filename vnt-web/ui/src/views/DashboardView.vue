@@ -1,11 +1,16 @@
 <script setup>
-import { computed } from "vue";
+import { computed, ref } from "vue";
 import { useAppStore } from "../stores/app";
+import { useUiStore } from "../stores/ui";
+import { cleanRoutes, toggleRoutes, updateGeoip } from "../api";
 import StartPanel from "../components/StartPanel.vue";
 import InstanceCard from "../components/InstanceCard.vue";
 import EmptyState from "../components/EmptyState.vue";
 
 const app = useAppStore();
+const ui = useUiStore();
+const routeActionBusy = ref(false);
+const geoipUpdating = ref(false);
 
 // 在线设备数:汇总各 running 实例 info 的在线数
 const onlineDevices = computed(() =>
@@ -37,6 +42,58 @@ const dnsSummary = computed(() => {
   if (values.length === 0) return "系统 DNS";
   return values.map((v, i) => v + (i === 0 ? "（主）" : "（备）")).join("\n");
 });
+
+const routeControl = computed(() => app.selectedInfo?.route_control || null);
+
+const geoipSourceLabel = computed(() => {
+  const src = routeControl.value?.geoip?.source;
+  if (src === "dynamic") return "动态库";
+  if (src === "builtin") return "预置回退库";
+  return "未加载";
+});
+
+const handleToggleRoutes = async () => {
+  if (!app.selectedInstance || routeActionBusy.value) return;
+  const next = !(routeControl.value?.enabled ?? true);
+  routeActionBusy.value = true;
+  try {
+    await toggleRoutes(app.selectedInstance, next);
+    ui.toast.success(next ? "已开启分流路由与隧道 DNS" : "已暂停分流路由与隧道 DNS");
+    await app.fetchInstanceInfo(app.selectedInstance);
+  } catch (e) {
+    ui.toast.error(e.message);
+  } finally {
+    routeActionBusy.value = false;
+  }
+};
+
+const handleCleanRoutes = async () => {
+  if (routeActionBusy.value) return;
+  routeActionBusy.value = true;
+  try {
+    const report = await cleanRoutes(app.selectedInstance || null);
+    ui.toast.success(`已清理系统路由（清理条目: ${report.routes_removed}，DNS 恢复: ${report.dns_restored ? "是" : "否"}）`);
+    await app.fetchInstanceInfo(app.selectedInstance);
+  } catch (e) {
+    ui.toast.error(e.message);
+  } finally {
+    routeActionBusy.value = false;
+  }
+};
+
+const handleUpdateGeoip = async () => {
+  if (!app.selectedInstance || geoipUpdating.value) return;
+  geoipUpdating.value = true;
+  try {
+    const res = await updateGeoip(app.selectedInstance);
+    ui.toast.success(`GeoIP 更新成功（${res.source}，${res.cidr_count} 条 CIDR）`);
+    await app.fetchInstanceInfo(app.selectedInstance);
+  } catch (e) {
+    ui.toast.error(e.message);
+  } finally {
+    geoipUpdating.value = false;
+  }
+};
 
 </script>
 
@@ -202,7 +259,7 @@ const dnsSummary = computed(() => {
             >
           </div>
         </div>
-        <div class="mt-4 grid grid-cols-1 gap-3 lg:grid-cols-3">
+        <div class="mt-4 grid grid-cols-1 gap-3 lg:grid-cols-4">
           <div class="rounded-lg bg-slate-50 p-3 dark:bg-slate-800/50">
             <div class="mb-2 flex items-center justify-between gap-2">
               <span class="text-sm font-medium text-slate-700 dark:text-slate-200">入口路由</span>
@@ -216,6 +273,21 @@ const dnsSummary = computed(() => {
                 >{{ route }}</span
               >
               <span v-if="!app.selectedInfo.input?.length" class="text-xs text-slate-400">无</span>
+            </div>
+          </div>
+          <div class="rounded-lg bg-slate-50 p-3 dark:bg-slate-800/50">
+            <div class="mb-2 flex items-center justify-between gap-2">
+              <span class="text-sm font-medium text-slate-700 dark:text-slate-200">直连分流</span>
+              <span class="font-mono text-xs text-slate-400">direct</span>
+            </div>
+            <div class="flex flex-col gap-1.5">
+              <span
+                v-for="rule in app.selectedInfo.direct_route"
+                :key="rule"
+                class="break-all rounded border border-emerald-200 bg-white px-2 py-1 font-mono text-xs text-emerald-700 dark:border-emerald-900 dark:bg-slate-900/60 dark:text-emerald-300"
+                >{{ rule }}</span
+              >
+              <span v-if="!app.selectedInfo.direct_route?.length" class="text-xs text-slate-400">无</span>
             </div>
           </div>
           <div class="rounded-lg bg-slate-50 p-3 dark:bg-slate-800/50">
@@ -247,6 +319,61 @@ const dnsSummary = computed(() => {
               >
               <span v-if="!app.selectedInfo.output?.length" class="text-xs text-slate-400">无</span>
             </div>
+          </div>
+        </div>
+
+        <!-- 系统分流路由 & GeoIP 快捷控制 -->
+        <div
+          v-if="routeControl"
+          class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-800/50"
+        >
+          <div class="flex flex-wrap items-center gap-3 text-xs">
+            <span
+              class="rounded-full px-2.5 py-1 font-medium"
+              :class="
+                routeControl.enabled
+                  ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
+                  : 'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300'
+              "
+            >
+              分流路由：{{ routeControl.enabled ? "运行中" : "已暂停" }} ({{ routeControl.mode }})
+            </span>
+            <span class="text-slate-600 dark:text-slate-300">
+              系统路由 <strong class="font-mono">{{ routeControl.installed_system_route_count }}</strong> 条
+            </span>
+            <span v-if="routeControl.geoip_enabled && routeControl.geoip?.cidr_count" class="text-slate-600 dark:text-slate-300">
+              GeoIP(cn): <strong>{{ geoipSourceLabel }}</strong> ({{ routeControl.geoip.cidr_count }} CIDR)
+            </span>
+            <span v-if="routeControl.geoip_enabled && routeControl.geoip?.last_error" class="text-amber-600 dark:text-amber-400" :title="routeControl.geoip.last_error">
+              上次更新回退
+            </span>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              class="btn-secondary px-3 py-1.5 text-xs"
+              :disabled="routeActionBusy"
+              @click="handleToggleRoutes"
+            >
+              {{ routeControl.enabled ? "快速关闭路由" : "恢复分流路由" }}
+            </button>
+            <button
+              type="button"
+              class="btn-secondary px-3 py-1.5 text-xs"
+              :disabled="routeActionBusy"
+              @click="handleCleanRoutes"
+            >
+              一键清理路由
+            </button>
+            <button
+              v-if="routeControl.geoip_enabled"
+              type="button"
+              class="btn-secondary px-3 py-1.5 text-xs"
+              :disabled="geoipUpdating"
+              @click="handleUpdateGeoip"
+            >
+              {{ geoipUpdating ? "更新中…" : "更新 GeoIP" }}
+            </button>
           </div>
         </div>
       </div>

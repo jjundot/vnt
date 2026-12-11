@@ -1415,6 +1415,12 @@ fn parse_config_from_json(json_str: &str, managed: bool) -> anyhow::Result<Confi
         #[serde(default)]
         input: Vec<NetInput>,
         #[serde(default)]
+        direct_route: Vec<vnt_core::nat::DirectRouteRule>,
+        #[serde(default)]
+        geoip_url: Option<String>,
+        #[serde(default)]
+        geoip_update_interval_hours: Option<u32>,
+        #[serde(default)]
         subnet_mapping: Vec<SubnetMapping>,
         #[serde(default)]
         output: Vec<ipnet::Ipv4Net>,
@@ -1570,6 +1576,9 @@ fn parse_config_from_json(json_str: &str, managed: bool) -> anyhow::Result<Confi
         password: cfg.password,
         cert_mode,
         input: cfg.input,
+        direct_route: cfg.direct_route,
+        geoip_url: cfg.geoip_url,
+        geoip_update_interval_hours: cfg.geoip_update_interval_hours,
         subnet_mapping: cfg.subnet_mapping,
         output: cfg.output,
         auto_sync_subnet: cfg.auto_sync_subnet,

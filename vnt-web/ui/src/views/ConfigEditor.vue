@@ -69,6 +69,8 @@ const resetSections = (data) => {
   if (data.dns.length === 0) data.dns = [""];
   if (
     data.input.length ||
+    data.direct_route.length ||
+    data.geoip_url ||
     data.output.length ||
     data.subnet_mapping.length ||
     data.auto_sync_subnet ||
@@ -275,6 +277,23 @@ const removeDns = (index) => {
     formData.value.dns.splice(index, 1);
   }
 };
+
+// geoip:cn 快捷开关：在 direct_route 中增删 "geoip:cn"
+const geoipCnEnabled = computed({
+  get: () =>
+    (formData.value.direct_route || []).some(
+      (item) => String(item || "").trim().toLowerCase() === "geoip:cn",
+    ),
+  set: (checked) => {
+    const list = Array.isArray(formData.value.direct_route)
+      ? formData.value.direct_route.filter(
+          (item) => String(item || "").trim().toLowerCase() !== "geoip:cn",
+        )
+      : [];
+    if (checked) list.unshift("geoip:cn");
+    formData.value.direct_route = list;
+  },
+});
 const sectionTitleClass = "text-md flex items-center font-bold text-slate-900 dark:text-white";
 const sectionChevronClass = (expanded) =>
   `h-5 w-5 shrink-0 text-slate-400 transition-transform duration-200 ${expanded ? "rotate-180" : ""}`;
@@ -673,7 +692,7 @@ const sectionChevronClass = (expanded) =>
                     <svg class="mt-0.5 h-3.5 w-3.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
                     </svg>
-                    <span>建议填 VNT 对端（路由器）的隧道 IP，例如 <code class="rounded bg-slate-100 px-1 font-mono dark:bg-slate-800">10.26.0.3</code>；多条按顺序主备兜底。需为合法 IPv4 地址。</span>
+                    <span>支持 Windows / Linux；填写后自动通过隧道路由 DNS（优先级高于 <code class="rounded bg-slate-100 px-1 font-mono dark:bg-slate-800">geoip:cn</code> 直连），可填对端虚拟 IP（如 <code class="rounded bg-slate-100 px-1 font-mono dark:bg-slate-800">10.26.0.3</code>）或公网 DNS（如 <code class="rounded bg-slate-100 px-1 font-mono dark:bg-slate-800">8.8.8.8</code>）。</span>
                   </p>
                 </div>
               </div>
@@ -854,6 +873,74 @@ const sectionChevronClass = (expanded) =>
                     >
                       + 添加入栈网段
                     </button>
+                  </div>
+                </div>
+
+                <!-- 直连分流与 GeoIP -->
+                <div class="rounded-lg border border-slate-200 p-4 dark:border-slate-700">
+                  <div class="mb-3 flex items-center justify-between gap-2">
+                    <span class="flex items-center text-sm font-semibold text-slate-900 dark:text-white">
+                      直连分流与 GeoIP
+                      <ConfigHelp :help="configHelp.direct_route" />
+                    </span>
+                    <span class="text-xs text-slate-400">自动识别默认网关直连</span>
+                  </div>
+                  <label :class="toggleLabelClass" class="mb-3">
+                    <div class="flex-1">
+                      <div class="text-sm font-medium text-slate-800 dark:text-white">
+                        启用 <code class="rounded bg-slate-200/70 px-1 font-mono text-xs dark:bg-slate-700">geoip:cn</code> 国内直连
+                      </div>
+                      <div class="mt-0.5 text-xs text-slate-400">
+                        搭配 0.0.0.0/0 出口路由使用，中国大陆 IPv4 自动走默认网关出口（默认动态更新，失败回退预置库）
+                      </div>
+                    </div>
+                    <input v-model="geoipCnEnabled" type="checkbox" :class="checkboxClass" />
+                  </label>
+                  <div class="space-y-2">
+                    <label class="block text-xs font-medium text-slate-500 dark:text-slate-400">
+                      直连规则列表（支持 <code class="font-mono">geoip:cn</code> 或 IPv4 CIDR）
+                    </label>
+                    <div v-for="(item, idx) in formData.direct_route" :key="idx" class="flex gap-2">
+                      <input
+                        v-model="formData.direct_route[idx]"
+                        type="text"
+                        placeholder="例如: geoip:cn 或 192.168.0.0/16"
+                        class="input flex-1 font-mono"
+                      />
+                      <button @click="formData.direct_route.splice(idx, 1)" :class="removeBtnClass">
+                        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                        </svg>
+                      </button>
+                    </div>
+                    <button @click="formData.direct_route.push('')" :class="addBtnClass">
+                      + 添加直连规则
+                    </button>
+                  </div>
+                  <div class="mt-4 grid grid-cols-1 gap-4 md:grid-cols-3">
+                    <div class="md:col-span-2">
+                      <label class="mb-2 flex items-center text-sm font-medium text-slate-600 dark:text-slate-300">
+                        GeoIP 动态更新地址 <ConfigHelp :help="configHelp.geoip_url" />
+                      </label>
+                      <input
+                        v-model="formData.geoip_url"
+                        type="text"
+                        placeholder="默认: https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/cn.txt"
+                        class="input font-mono text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label class="mb-2 flex items-center text-sm font-medium text-slate-600 dark:text-slate-300">
+                        自动更新间隔(小时) <ConfigHelp :help="configHelp.geoip_update_interval_hours" />
+                      </label>
+                      <input
+                        v-model.number="formData.geoip_update_interval_hours"
+                        type="number"
+                        min="0"
+                        placeholder="24"
+                        class="input"
+                      />
+                    </div>
                   </div>
                 </div>
                 <div>

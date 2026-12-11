@@ -1,6 +1,6 @@
 [package]
 name = "vnt2"
-version = "2.0.15"
+version = "2.0.16"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -30,13 +30,14 @@ sha2 = "0.11"
 windows-service.workspace = true
 
 [features]
-default = ["rolling-logs", "quic", "wss", "dynamic-http", "route-manager", "fec"]
+default = ["rolling-logs", "quic", "wss", "dynamic-http", "route-manager", "fec", "builtin-geoip"]
 rolling-logs = ["dep:log4rs"]
 quic = ["vnt-core/quic"]
 wss = ["vnt-core/wss"]
 dynamic-http = ["vnt-core/dynamic-http"]
 route-manager = ["vnt-core/route-manager"]
 fec = ["vnt-core/fec"]
+builtin-geoip = ["vnt-core/builtin-geoip"]
 mini = []
 vnt-ipc = ["dep:vnt-ipc"]
 vnt-web = ["dep:vnt-web", "dep:form_urlencoded"]

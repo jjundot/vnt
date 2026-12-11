@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use vnt_ipc::message::StopCmd;
+use vnt_ipc::message::{GeoIpUpdateCmd, RouteControlCmd, RouteStatusCmd, StopCmd};
 use vnt_ipc::message::ipc_request::IpcCmd;
 
 /// 操作vnt进程
@@ -24,6 +24,16 @@ enum Commands {
     Clients,
     /// 输出IP路由信息
     Route,
+    /// 查看分流路由、GeoIP 与隧道 DNS 状态
+    RouteStatus,
+    /// 快速开启分流路由与隧道 DNS
+    RouteOn,
+    /// 快速关闭分流路由与隧道 DNS（不断开组网）
+    RouteOff,
+    /// 清理 VNT 系统路由与残留 DNS（即使主进程未运行也可执行）
+    RouteClean,
+    /// 立即更新 geoip:cn 动态数据库并热刷新分流路由
+    GeoipUpdate,
     /// 正常停止 CLI 实例，需要在两端设置 VNT_IPC_STOP_TOKEN
     Stop,
 }
@@ -39,6 +49,41 @@ pub async fn main() {
         Commands::Ips => IpcCmd::ClientIps(Default::default()),
         Commands::Clients => IpcCmd::ClientList(Default::default()),
         Commands::Route => IpcCmd::AllRoute(Default::default()),
+        Commands::RouteStatus => IpcCmd::RouteStatus(RouteStatusCmd {}),
+        Commands::RouteOn => IpcCmd::RouteControl(RouteControlCmd {
+            action: "enable".to_string(),
+        }),
+        Commands::RouteOff => IpcCmd::RouteControl(RouteControlCmd {
+            action: "disable".to_string(),
+        }),
+        Commands::RouteClean => {
+            let cmd = IpcCmd::RouteControl(RouteControlCmd {
+                action: "clean".to_string(),
+            });
+            if let Err(ipc_err) = vnt_ipc::client::run_client(cmd, port).await {
+                #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+                match vnt_ipc::cleanup_stale_system_routes() {
+                    Ok(report) => {
+                        println!(
+                            "未连接到运行中实例，已直接清理残留系统路由（清理条目: {}，DNS 恢复: {}）",
+                            report.routes_removed, report.dns_restored
+                        );
+                        return;
+                    }
+                    Err(clean_err) => {
+                        eprintln!("IPC failed: {ipc_err:?}; standalone cleanup failed: {clean_err:?}");
+                        std::process::exit(1);
+                    }
+                }
+                #[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
+                {
+                    eprintln!("{ipc_err:?}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        Commands::GeoipUpdate => IpcCmd::GeoipUpdate(GeoIpUpdateCmd {}),
         Commands::Stop => {
             let token = match vnt_ipc::stop_token() {
                 Ok(Some(token)) => token,

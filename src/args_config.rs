@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use vnt_core::context::config::{Config, DeviceMode, PeerAddress, PunchRule, TurnRule, VirtualIp};
-use vnt_core::nat::{NetInput, SubnetMapping};
+use vnt_core::nat::{DirectRouteRule, NetInput, SubnetMapping};
 use vnt_core::tls::verifier::CertValidationMode;
 use vnt_core::tunnel_core::server::transport::config::ProtocolAddress;
 use vnt_ipc as vnt_core;
@@ -43,6 +43,9 @@ pub struct FileConfig {
     pub compress: Option<bool>,
     pub fec: Option<bool>,
     pub input: Option<Vec<NetInput>>,
+    pub direct_route: Option<Vec<DirectRouteRule>>,
+    pub geoip_url: Option<String>,
+    pub geoip_update_interval_hours: Option<u32>,
     pub subnet_mapping: Option<Vec<SubnetMapping>>,
     pub output: Option<Vec<Ipv4Net>>,
     pub auto_sync_subnet: Option<bool>,
@@ -123,6 +126,9 @@ impl FileConfig {
             compress,
             fec,
             input,
+            direct_route,
+            geoip_url,
+            geoip_update_interval_hours,
             subnet_mapping,
             output,
             auto_sync_subnet,
@@ -266,6 +272,18 @@ pub struct Args {
     /// 入栈监听网段
     #[clap(short, long)]
     pub input: Vec<NetInput>,
+    /// 直连分流规则，可重复指定（支持 geoip:cn 或 IPv4 CIDR，命中后自动走系统默认网关直连）
+    #[clap(long)]
+    pub direct_route: Vec<DirectRouteRule>,
+    /// 自定义 geoip:cn 动态数据库上游 URL（留空使用内置默认公用地址）
+    #[clap(long)]
+    pub geoip_url: Option<String>,
+    /// geoip:cn 动态数据库自动更新间隔（小时），默认 24，设为 0 关闭定时更新
+    #[clap(long)]
+    pub geoip_update_interval_hours: Option<u32>,
+    /// 清理本机残留的 VNT 系统路由与隧道 DNS 并退出
+    #[clap(long)]
+    pub clean_routes: bool,
     /// 出栈网段映射，可重复指定，格式为 mapped_cidr,actual_cidr；真实网段必须由 output 允许
     #[clap(long)]
     pub subnet_mapping: Vec<SubnetMapping>,
@@ -438,6 +456,11 @@ fn build_from_args_and_file(args: Args, file: FileConfig) -> anyhow::Result<(Con
     } else {
         args.input
     };
+    let direct_route = if args.direct_route.is_empty() {
+        file.direct_route.unwrap_or_default()
+    } else {
+        args.direct_route
+    };
 
     let output = if args.output.is_empty() {
         file.output.unwrap_or_default()
@@ -475,6 +498,11 @@ fn build_from_args_and_file(args: Args, file: FileConfig) -> anyhow::Result<(Con
         password: args.password.or_else(|| file.password.clone()),
         cert_mode,
         input,
+        direct_route,
+        geoip_url: args.geoip_url.or_else(|| file.geoip_url.clone()),
+        geoip_update_interval_hours: args
+            .geoip_update_interval_hours
+            .or(file.geoip_update_interval_hours),
         subnet_mapping,
         output,
         auto_sync_subnet: args.auto_sync_subnet || file.auto_sync_subnet.unwrap_or(false),
@@ -527,6 +555,9 @@ fn build_from_args_only(args: Args) -> anyhow::Result<(Config, CtrlConfig)> {
         allow_wireguard: args.allow_wireguard,
         rtx: args.rtx,
         input: args.input,
+        direct_route: args.direct_route,
+        geoip_url: args.geoip_url,
+        geoip_update_interval_hours: args.geoip_update_interval_hours,
         subnet_mapping: args.subnet_mapping,
         compress: args.compress,
         fec: args.fec,
@@ -597,6 +628,9 @@ fn build_from_file_only(file: FileConfig) -> anyhow::Result<(Config, CtrlConfig)
         allow_wireguard: file.allow_wireguard.unwrap_or(false),
         rtx: file.rtx.unwrap_or(false),
         input: file.input.unwrap_or_default(),
+        direct_route: file.direct_route.unwrap_or_default(),
+        geoip_url: file.geoip_url.clone(),
+        geoip_update_interval_hours: file.geoip_update_interval_hours,
         subnet_mapping: file.subnet_mapping.unwrap_or_default(),
         compress: file.compress.unwrap_or(false),
         fec: file.fec.unwrap_or(false),
@@ -748,6 +782,16 @@ server = ["{example_protocol}://1.2.3.4:29872"]
 
 # 入栈监听网段 (逗号分隔的 CIDR 和目标 IP)，用于点对网，将指定网段的流量发送到目标节点
 # input = ["192.168.0.0/24,10.26.0.2", "192.168.1.0/24,10.26.0.3"]
+
+# 直连分流规则（搭配 0.0.0.0/0 出口路由使用）：命中后自动走系统默认物理网关直连
+# 支持 "geoip:cn"（中国大陆 IPv4）与自定义 IPv4 CIDR/IP
+# direct_route = ["geoip:cn", "192.168.0.0/16"]
+
+# geoip:cn 动态数据库上游 URL（默认优先动态拉取与缓存，失败自动回退内置预置库）
+# geoip_url = "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/cn.txt"
+
+# geoip:cn 动态数据库后台更新间隔（小时，默认 24；设为 0 仅在启动或手动触发时更新）
+# geoip_update_interval_hours = 24
 
 # 出栈网段映射，将访问端使用的映射网段转换为真实网段；两侧掩码必须相同
 # 多条规则按最长前缀匹配，真实 CIDR 必须由本机 output 完整覆盖

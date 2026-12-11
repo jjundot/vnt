@@ -49,6 +49,9 @@ impl NetworkManager {
         let (_, address) = self.runtime_address(change.config.ip);
         let structural_change = address.is_some()
             || change.config.input != self.config.input
+            || change.config.direct_route != self.config.direct_route
+            || change.config.geoip_url != self.config.geoip_url
+            || change.config.geoip_update_interval_hours != self.config.geoip_update_interval_hours
             || normalized_routes(self.app_state.subnet_route.applied_routes())
                 != normalized_routes(change.routes.clone());
         // 桌面平台 MTU 可热更新（tun-rs set_mtu），纳入网络变更判断；
@@ -255,6 +258,10 @@ impl NetworkManager {
                 .network
                 .set(NetworkAddr { gateway, ..address });
         }
+        self.route_controller.geoip().update_config(
+            change.config.geoip_url.clone(),
+            change.config.geoip_update_interval_hours,
+        );
         // 变更动作：应用到虚拟网卡与系统路由（失败上抛，不回滚配置）
         if self.device_mode().has_device() {
             if let Some(address) = desired {
@@ -262,16 +269,19 @@ impl NetworkManager {
                     .set_network(address.ip, address.prefix_len)
                     .await?;
             }
-            self.device_io_manager
-                .apply_system_routes(change.routes.clone())
+            let virtual_network = self.app_state.network.network();
+            self.route_controller
+                .apply_snapshot(
+                    change.routes.clone(),
+                    change.config.direct_route.clone(),
+                    change.config.dns.clone(),
+                    virtual_network,
+                    &self.config.server_addr,
+                )
                 .await;
             // MTU 热更新：桌面平台 tun-rs 支持动态修改，无需重建设备
             let mtu = change.config.mtu.or(self.config.mtu).unwrap_or(DEFAULT_MTU);
             self.device_io_manager.set_mtu(mtu).await?;
-            // 列表为空时清空接口 DNS，恢复系统解析。
-            if let Err(error) = self.device_io_manager.set_dns(&change.config.dns).await {
-                log::warn!("应用隧道 DNS 失败，保留待重试状态: {error:#}");
-            }
             // 网卡名热更新：Windows/Linux/FreeBSD 由 tun-rs 支持，无需重建
             #[cfg(any(windows, target_os = "linux", target_os = "freebsd"))]
             if let Some(tun_name) = &change.config.tun_name {
@@ -637,6 +647,9 @@ impl NetworkManager {
                 .set_route_table(change.config.input.clone());
         }
         self.config.dns = change.config.dns.clone();
+        self.config.direct_route = change.config.direct_route.clone();
+        self.config.geoip_url = change.config.geoip_url.clone();
+        self.config.geoip_update_interval_hours = change.config.geoip_update_interval_hours;
     }
 
     pub(crate) fn publish_runtime_config(&self) {

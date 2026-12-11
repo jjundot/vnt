@@ -31,10 +31,11 @@ use vnt_core::api::VntApi;
 use vnt_core::context::config::{
     Config as CoreConfig, DeviceMode, PeerAddress, PunchRule, TurnRule, VirtualIp,
 };
-use vnt_core::core::DEFAULT_MTU;
+use vnt_core::core::{DEFAULT_MTU, RouteControlStatus};
+use vnt_core::geoip::GeoIpStatus;
 use vnt_core::log_manager::{LogEntry, LogManager};
 use vnt_core::managed_config::Subscription;
-use vnt_core::nat::{NetInput, SubnetMapping};
+use vnt_core::nat::{DirectRouteRule, NetInput, SubnetMapping};
 use vnt_core::network_info::{ChangeOutcome, RuntimeChangeManager, RuntimeEvent};
 use vnt_core::port_mapping::PortMapping;
 use vnt_core::tls::verifier::CertValidationMode;
@@ -540,6 +541,12 @@ pub struct StartConfig {
     #[serde(default)]
     pub input: Vec<NetInput>,
     #[serde(default)]
+    pub direct_route: Vec<DirectRouteRule>,
+    #[serde(default)]
+    pub geoip_url: Option<String>,
+    #[serde(default)]
+    pub geoip_update_interval_hours: Option<u32>,
+    #[serde(default)]
     pub subnet_mapping: Vec<SubnetMapping>,
     #[serde(default)]
     pub output: Vec<Ipv4Net>,
@@ -580,6 +587,16 @@ impl StartConfig {
         }
         validate_tunnel_binding(&self.tunnel_addr, self.tunnel_port)?;
         parse_dns_servers(&self.dns)?;
+        if let Some(url) = self
+            .geoip_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            && !url.starts_with("http://")
+            && !url.starts_with("https://")
+        {
+            bail!("geoip_url 必须以 http:// 或 https:// 开头: '{url}'");
+        }
         Ok(())
     }
 
@@ -884,8 +901,10 @@ struct HttpAppInfo {
     allow_wireguard: bool,
     tunnel_listen_addrs: Vec<HttpTunnelListenAddr>,
     input: Vec<NetInput>,
+    direct_route: Vec<DirectRouteRule>,
     output: Vec<Ipv4Net>,
     automatic_input: Vec<NetInput>,
+    route_control: RouteControlStatus,
     /// 启动后配置文件是否发生过变化(与启动时的配置快照对比)
     config_changed: bool,
 }
@@ -1182,6 +1201,9 @@ fn api_router(state: HttpAppState, runtime: ServiceRuntime) -> Router {
         .route("/api/info", get(get_info))
         .route("/api/peers", get(get_peers))
         .route("/api/routes", get(get_routes))
+        .route("/api/routes/toggle", post(toggle_routes_handler))
+        .route("/api/routes/clean", post(clean_routes_handler))
+        .route("/api/geoip/update", post(update_geoip_handler))
         .route("/api/start/status", get(get_start_status))
         .route("/api/instance/logs", get(get_instance_logs))
         .route("/api/instance/config", get(get_instance_config))
@@ -2062,11 +2084,16 @@ async fn get_info(
                 })
                 .collect(),
             input: config.as_ref().map(|v| v.input.clone()).unwrap_or_default(),
+            direct_route: config
+                .as_ref()
+                .map(|v| v.direct_route.clone())
+                .unwrap_or_default(),
             output: config
                 .as_ref()
                 .map(|v| v.output.clone())
                 .unwrap_or_default(),
             automatic_input: api.automatic_subnet_routes(),
+            route_control: api.route_control_status(),
             config_changed,
         }
     } else {
@@ -2698,6 +2725,9 @@ fn convert_config(cfg: StartConfig) -> anyhow::Result<CoreConfig> {
         password: cfg.password,
         cert_mode,
         input: cfg.input,
+        direct_route: cfg.direct_route,
+        geoip_url: cfg.geoip_url,
+        geoip_update_interval_hours: cfg.geoip_update_interval_hours,
         subnet_mapping: cfg.subnet_mapping,
         output: cfg.output,
         auto_sync_subnet: cfg.auto_sync_subnet,
@@ -2954,6 +2984,61 @@ async fn get_routes(
         .collect();
 
     Json(ApiResponse::success(items))
+}
+
+#[derive(Deserialize)]
+struct RouteToggleReq {
+    file_name: String,
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct RouteCleanReq {
+    file_name: Option<String>,
+}
+
+async fn toggle_routes_handler(
+    State(state): State<HttpAppState>,
+    Json(req): Json<RouteToggleReq>,
+) -> Json<ApiResponse<RouteControlStatus>> {
+    let Some(api) = state.api(&req.file_name) else {
+        return Json(ApiResponse::error("VNT not running"));
+    };
+    match api.set_routes_enabled(req.enabled).await {
+        Ok(status) => Json(ApiResponse::success(status)),
+        Err(error) => Json(ApiResponse::error(format!("切换分流路由失败: {error:#}"))),
+    }
+}
+
+async fn clean_routes_handler(
+    State(state): State<HttpAppState>,
+    Json(req): Json<RouteCleanReq>,
+) -> Json<ApiResponse<vnt_core::CleanupReport>> {
+    if let Some(file_name) = req.file_name.as_deref()
+        && let Some(api) = state.api(file_name)
+    {
+        return match api.clean_system_routes().await {
+            Ok(report) => Json(ApiResponse::success(report)),
+            Err(error) => Json(ApiResponse::error(format!("清理系统路由失败: {error:#}"))),
+        };
+    }
+    match vnt_core::cleanup_stale_system_routes() {
+        Ok(report) => Json(ApiResponse::success(report)),
+        Err(error) => Json(ApiResponse::error(format!("清理残留系统路由失败: {error:#}"))),
+    }
+}
+
+async fn update_geoip_handler(
+    State(state): State<HttpAppState>,
+    Json(req): Json<FileReq>,
+) -> Json<ApiResponse<GeoIpStatus>> {
+    let Some(api) = state.api(&req.file_name) else {
+        return Json(ApiResponse::error("VNT not running"));
+    };
+    match api.update_geoip_now().await {
+        Ok(status) => Json(ApiResponse::success(status)),
+        Err(error) => Json(ApiResponse::error(format!("更新 GeoIP 失败: {error:#}"))),
+    }
 }
 
 #[cfg(test)]
@@ -3275,6 +3360,9 @@ config_name = "local-label"
             rtx: false,
             fec: false,
             input: Vec::new(),
+            direct_route: Vec::new(),
+            geoip_url: None,
+            geoip_update_interval_hours: None,
             subnet_mapping: Vec::new(),
             output: Vec::new(),
             auto_sync_subnet: false,
@@ -3312,6 +3400,28 @@ network_code = "test"
 
         let legacy_false: StartConfig = toml::from_str(&format!("{base}no_tun = false\n")).unwrap();
         assert!(legacy_false.validate().is_ok());
+    }
+
+    #[test]
+    fn direct_route_geoip_and_url_validation() {
+        let mut cfg = new_test_config();
+        cfg.direct_route = vec![
+            "geoip:cn".parse().unwrap(),
+            "192.168.0.0/16".parse().unwrap(),
+        ];
+        cfg.geoip_url = Some("https://mirror.example.com/cn.txt".to_string());
+        cfg.geoip_update_interval_hours = Some(12);
+        cfg.validate().unwrap();
+        let core = convert_config(cfg.clone()).unwrap();
+        assert_eq!(core.direct_route.len(), 2);
+        assert_eq!(
+            core.geoip_url.as_deref(),
+            Some("https://mirror.example.com/cn.txt")
+        );
+        assert_eq!(core.geoip_update_interval_hours, Some(12));
+
+        cfg.geoip_url = Some("ftp://invalid.example.com/cn.txt".to_string());
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

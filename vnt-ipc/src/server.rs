@@ -4,7 +4,8 @@ use crate::message::ipc_request::IpcCmd;
 use crate::message::ipc_response::ResponsePayload;
 use crate::message::{
     AppInfo, ClientInfoItem, ClientInfoList, ClientIpItem, ClientIpList, ClientRouteItem,
-    ClientRouteList, IpcRequest, IpcResponse, PacketLoss, Route, ServerInfo, StopResult,
+    ClientRouteList, GeoIpStatusInfo, IpcRequest, IpcResponse, PacketLoss, Route, RouteStatus,
+    ServerInfo, StopResult,
 };
 use anyhow::bail;
 use futures::{SinkExt, StreamExt};
@@ -127,6 +128,52 @@ async fn handle_connection(
                     accepted: stop.is_some(),
                 })
             }
+            IpcCmd::RouteStatus(_) => {
+                let status = vnt_api.route_control_status();
+                ResponsePayload::RouteStatus(to_ipc_route_status(status, None))
+            }
+            IpcCmd::RouteControl(request) => match request.action.to_ascii_lowercase().as_str() {
+                "enable" | "on" => {
+                    let status = vnt_api.set_routes_enabled(true).await?;
+                    ResponsePayload::RouteStatus(to_ipc_route_status(
+                        status,
+                        Some("已开启分流路由与隧道 DNS".to_string()),
+                    ))
+                }
+                "disable" | "off" => {
+                    let status = vnt_api.set_routes_enabled(false).await?;
+                    ResponsePayload::RouteStatus(to_ipc_route_status(
+                        status,
+                        Some("已关闭分流路由与隧道 DNS".to_string()),
+                    ))
+                }
+                "clean" => {
+                    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+                    let msg = {
+                        let report = vnt_api.clean_system_routes().await?;
+                        format!(
+                            "已清理系统路由（清理条目: {}，DNS 恢复: {}）",
+                            report.routes_removed, report.dns_restored
+                        )
+                    };
+                    #[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
+                    let msg = "当前平台无需清理系统路由".to_string();
+                    let status = vnt_api.route_control_status();
+                    ResponsePayload::RouteStatus(to_ipc_route_status(status, Some(msg)))
+                }
+                other => bail!("不支持的路由控制指令: {other}"),
+            },
+            IpcCmd::GeoipUpdate(_) => {
+                let msg = match vnt_api.update_geoip_now().await {
+                    Ok(geoip) => format!(
+                        "GeoIP 更新成功（来源: {}, 条目: {}）",
+                        geoip.source, geoip.cidr_count
+                    ),
+                    Err(error) => format!("GeoIP 动态更新失败（已保留/回退当前库）: {error:#}"),
+                };
+                let status = vnt_api.route_control_status();
+                ResponsePayload::RouteStatus(to_ipc_route_status(status, Some(msg)))
+            }
         };
         let rs = IpcResponse {
             response_payload: Some(rs),
@@ -142,6 +189,41 @@ async fn handle_connection(
 
     Ok(())
 }
+fn to_ipc_route_status(
+    status: vnt_core::core::RouteControlStatus,
+    message: Option<String>,
+) -> RouteStatus {
+    RouteStatus {
+        enabled: status.enabled,
+        mode: status.mode,
+        geoip_enabled: status.geoip_enabled,
+        tunnel_route_count: status.tunnel_route_count as u32,
+        direct_rule_count: status.direct_rule_count as u32,
+        direct_cidr_count: status.direct_cidr_count as u32,
+        installed_system_route_count: status.installed_system_route_count as u32,
+        dns_servers: status
+            .dns_servers
+            .into_iter()
+            .map(|ip| ip.to_string())
+            .collect(),
+        tunnel_dns_routed: status
+            .tunnel_dns_routed
+            .into_iter()
+            .map(|ip| ip.to_string())
+            .collect(),
+        geoip: Some(GeoIpStatusInfo {
+            source: status.geoip.source.to_string(),
+            cidr_count: status.geoip.cidr_count as u32,
+            updated_at: status.geoip.updated_at,
+            builtin_date: status.geoip.builtin_date,
+            url: status.geoip.url,
+            last_error: status.geoip.last_error,
+            updating: status.geoip.updating,
+        }),
+        message,
+    }
+}
+
 fn app_info(vnt_api: &VntApi) -> AppInfo {
     let config = vnt_api.get_config();
     let ips = vnt_api.client_ips();
@@ -319,6 +401,51 @@ mod tests {
             assert_eq!(client.is_ok(), should_stop);
             assert_eq!(cancellation.is_cancelled(), should_stop);
         }
+        drop(api);
+        manager.stop().await;
+    }
+
+    #[tokio::test]
+    async fn route_status_and_toggle_ipc_round_trip() {
+        let config = Config {
+            network_code: "ipc-route-ctrl-test".into(),
+            device_id: "ipc-route-ctrl-test".into(),
+            ip: Some("10.26.0.2/24".parse().unwrap()),
+            device_mode: DeviceMode::No,
+            no_punch: true,
+            direct_route: vec!["geoip:cn".parse().unwrap()],
+            tunnel_addr: vec!["127.0.0.1:0".parse().unwrap()],
+            ..Default::default()
+        };
+        let mut manager = RuntimeChangeManager::new(
+            config,
+            None,
+            Arc::new(InstanceLog::new("ipc-route-ctrl-test")),
+        )
+        .await
+        .unwrap();
+        let api = manager.api().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        for cmd in [
+            IpcCmd::RouteStatus(crate::message::RouteStatusCmd {}),
+            IpcCmd::RouteControl(crate::message::RouteControlCmd {
+                action: "disable".into(),
+            }),
+            IpcCmd::RouteControl(crate::message::RouteControlCmd {
+                action: "enable".into(),
+            }),
+        ] {
+            let server = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                handle_connection(stream, api.clone(), None).await
+            };
+            let (server, client) = tokio::join!(server, crate::client::run_client(cmd, Some(port)));
+            server.unwrap();
+            client.unwrap();
+        }
+        assert!(api.route_control_status().enabled);
         drop(api);
         manager.stop().await;
     }

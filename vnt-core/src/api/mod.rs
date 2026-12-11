@@ -2,6 +2,8 @@ use crate::context::config::Config;
 use crate::context::{
     AppState, NetworkAddr, PacketLossInfo, ServerNodeInfo, TrafficInfo, TunnelListenAddr,
 };
+use crate::core::route_controller::RouteControlStatus;
+use crate::geoip::GeoIpStatus;
 use crate::nat::NetInput;
 use crate::protocol::control_message::{
     ClientSimpleInfo, SubscriptionConfigAck, SubscriptionConfigEnvelope,
@@ -83,6 +85,46 @@ impl VntApi {
     /// 获取服务器自动同步得到的子网路由
     pub fn automatic_subnet_routes(&self) -> Vec<NetInput> {
         self.app_state.subnet_route.automatic_routes()
+    }
+    /// 获取当前系统分流路由、隧道 DNS 与 GeoIP 数据库状态
+    pub fn route_control_status(&self) -> RouteControlStatus {
+        self.app_state
+            .route_controller
+            .lock()
+            .as_ref()
+            .map(|controller| controller.status())
+            .unwrap_or_default()
+    }
+    /// 运行期一键开启或关闭系统外部路由与隧道 DNS（不断开组网）
+    pub async fn set_routes_enabled(&self, enabled: bool) -> anyhow::Result<RouteControlStatus> {
+        let controller = self
+            .app_state
+            .route_controller
+            .lock()
+            .clone()
+            .context("route controller is unavailable")?;
+        Ok(controller.set_enabled(enabled).await)
+    }
+    /// 关闭并清理当前及残留的 VNT 系统路由与隧道 DNS
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+    pub async fn clean_system_routes(&self) -> anyhow::Result<crate::CleanupReport> {
+        let controller = self
+            .app_state
+            .route_controller
+            .lock()
+            .clone()
+            .context("route controller is unavailable")?;
+        controller.clean().await
+    }
+    /// 手动触发一次 `geoip:cn` 动态数据库拉取并热更新分流路由
+    pub async fn update_geoip_now(&self) -> anyhow::Result<GeoIpStatus> {
+        let controller = self
+            .app_state
+            .route_controller
+            .lock()
+            .clone()
+            .context("route controller is unavailable")?;
+        controller.update_geoip_now().await
     }
     /// 获取服务器节点
     pub fn server_node_list(&self) -> Vec<ServerNodeInfo> {

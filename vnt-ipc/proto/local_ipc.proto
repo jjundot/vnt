@@ -9,6 +9,9 @@ message IpcRequest{
     ClientListCMD client_list = 3;
     AllRouteCMD all_route = 4;
     StopCMD stop = 5;
+    RouteStatusCMD route_status = 6;
+    RouteControlCMD route_control = 7;
+    GeoIpUpdateCMD geoip_update = 8;
   }
 }
 message AppInfoCMD{
@@ -33,6 +36,43 @@ message StopResult {
   bool accepted = 1;
 }
 
+message RouteStatusCMD {
+
+}
+
+message RouteControlCMD {
+  // "enable", "disable", or "clean"
+  string action = 1;
+}
+
+message GeoIpUpdateCMD {
+
+}
+
+message GeoIpStatusInfo {
+  string source = 1;
+  uint32 cidr_count = 2;
+  optional int64 updated_at = 3;
+  optional uint32 builtin_date = 4;
+  string url = 5;
+  optional string last_error = 6;
+  bool updating = 7;
+}
+
+message RouteStatus {
+  bool enabled = 1;
+  string mode = 2;
+  uint32 tunnel_route_count = 3;
+  uint32 direct_rule_count = 4;
+  uint32 direct_cidr_count = 5;
+  uint32 installed_system_route_count = 6;
+  repeated string dns_servers = 7;
+  repeated string tunnel_dns_routed = 8;
+  GeoIpStatusInfo geoip = 9;
+  optional string message = 10;
+  bool geoip_enabled = 11;
+}
+
 message IpcResponse{
   oneof response_payload{
     AppInfo app_info = 1;
@@ -40,6 +80,7 @@ message IpcResponse{
     ClientInfoList client_list = 3;
     ClientRouteList all_route = 4;
     StopResult stop = 5;
+    RouteStatus route_status = 6;
   }
 }
 

@@ -303,6 +303,7 @@ pub(crate) struct AppState {
     pub(crate) route_table: RouteTable,
     pub(crate) node_info_map: NodeInfoMap,
     pub(crate) subnet_route: SubnetExternalRoute,
+    pub(crate) route_controller: Arc<Mutex<Option<crate::core::route_controller::RouteController>>>,
     pub(crate) nat_info: MyNatInfo,
     pub(crate) punch_backoff: PunchBackoff,
     pub(crate) packet_loss_stats: PacketLossStats,

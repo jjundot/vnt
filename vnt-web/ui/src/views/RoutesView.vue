@@ -1,13 +1,68 @@
 <script setup>
-import { ref, onMounted, onUnmounted, watch } from "vue";
+import { computed, ref, onMounted, onUnmounted, watch } from "vue";
 import { useAppStore } from "../stores/app";
-import { getRoutes } from "../api";
+import { useUiStore } from "../stores/ui";
+import { cleanRoutes, getRoutes, toggleRoutes, updateGeoip } from "../api";
 import StatusDot from "../components/StatusDot.vue";
 import EmptyState from "../components/EmptyState.vue";
 
 const app = useAppStore();
+const ui = useUiStore();
 const routes = ref([]);
+const routeActionBusy = ref(false);
+const geoipUpdating = ref(false);
 let timer = null;
+
+const routeControl = computed(() => app.selectedInfo?.route_control || null);
+const geoipSourceLabel = computed(() => {
+  const src = routeControl.value?.geoip?.source;
+  if (src === "dynamic") return "动态库";
+  if (src === "builtin") return "预置回退库";
+  return "未加载";
+});
+
+const handleToggleRoutes = async () => {
+  if (!app.selectedInstance || routeActionBusy.value) return;
+  const next = !(routeControl.value?.enabled ?? true);
+  routeActionBusy.value = true;
+  try {
+    await toggleRoutes(app.selectedInstance, next);
+    ui.toast.success(next ? "已开启分流路由与隧道 DNS" : "已暂停分流路由与隧道 DNS");
+    await app.fetchInstanceInfo(app.selectedInstance);
+  } catch (e) {
+    ui.toast.error(e.message);
+  } finally {
+    routeActionBusy.value = false;
+  }
+};
+
+const handleCleanRoutes = async () => {
+  if (routeActionBusy.value) return;
+  routeActionBusy.value = true;
+  try {
+    const report = await cleanRoutes(app.selectedInstance || null);
+    ui.toast.success(`已清理系统路由（清理条目: ${report.routes_removed}，DNS 恢复: ${report.dns_restored ? "是" : "否"}）`);
+    if (app.selectedInstance) await app.fetchInstanceInfo(app.selectedInstance);
+  } catch (e) {
+    ui.toast.error(e.message);
+  } finally {
+    routeActionBusy.value = false;
+  }
+};
+
+const handleUpdateGeoip = async () => {
+  if (!app.selectedInstance || geoipUpdating.value) return;
+  geoipUpdating.value = true;
+  try {
+    const res = await updateGeoip(app.selectedInstance);
+    ui.toast.success(`GeoIP 更新成功（${res.source}，${res.cidr_count} 条 CIDR）`);
+    await app.fetchInstanceInfo(app.selectedInstance);
+  } catch (e) {
+    ui.toast.error(e.message);
+  } finally {
+    geoipUpdating.value = false;
+  }
+};
 
 const currentStatus = () => {
   const inst = app.instanceList.find((i) => i.file_name === app.selectedInstance);
@@ -76,9 +131,59 @@ const switcherClass = (fileName) =>
 
     <EmptyState v-if="!app.selectedInstance" text="暂无运行中的组网实例" />
 
-    <div v-else class="card overflow-hidden p-0">
+    <div v-else class="space-y-4">
+      <div v-if="routeControl" class="card flex flex-wrap items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-3 text-sm">
+          <span
+            class="rounded-full px-3 py-1 text-xs font-medium"
+            :class="
+              routeControl.enabled
+                ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
+                : 'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300'
+            "
+          >
+            系统分流路由：{{ routeControl.enabled ? "运行中" : "已暂停" }} ({{ routeControl.mode }})
+          </span>
+          <span class="text-xs text-slate-600 dark:text-slate-300">
+            已安装系统路由 <strong class="font-mono">{{ routeControl.installed_system_route_count }}</strong> 条 ·
+            直连 CIDR <strong class="font-mono">{{ routeControl.direct_cidr_count }}</strong> 条
+          </span>
+          <span v-if="routeControl.geoip_enabled && routeControl.geoip?.cidr_count" class="text-xs text-slate-600 dark:text-slate-300">
+            GeoIP(cn): <strong>{{ geoipSourceLabel }}</strong> ({{ routeControl.geoip.cidr_count }} CIDR)
+          </span>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            class="btn-secondary px-3 py-1.5 text-xs"
+            :disabled="routeActionBusy"
+            @click="handleToggleRoutes"
+          >
+            {{ routeControl.enabled ? "快速关闭路由" : "恢复分流路由" }}
+          </button>
+          <button
+            type="button"
+            class="btn-secondary px-3 py-1.5 text-xs"
+            :disabled="routeActionBusy"
+            @click="handleCleanRoutes"
+          >
+            一键清理路由
+          </button>
+          <button
+            v-if="routeControl.geoip_enabled"
+            type="button"
+            class="btn-secondary px-3 py-1.5 text-xs"
+            :disabled="geoipUpdating"
+            @click="handleUpdateGeoip"
+          >
+            {{ geoipUpdating ? "更新中…" : "更新 GeoIP" }}
+          </button>
+        </div>
+      </div>
+
+      <div class="card overflow-hidden p-0">
       <div class="border-b border-slate-200 px-6 py-4 dark:border-slate-700">
-        <h2 class="text-base font-bold text-slate-900 dark:text-white">路由表</h2>
+        <h2 class="text-base font-bold text-slate-900 dark:text-white">节点路由表</h2>
       </div>
       <div class="custom-scrollbar max-h-[600px] overflow-x-auto">
         <table class="table">
@@ -111,6 +216,7 @@ const switcherClass = (fileName) =>
             </template>
           </tbody>
         </table>
+      </div>
       </div>
     </div>
   </div>

@@ -20,6 +20,9 @@ export const emptyFormData = () => ({
   allow_ikev2: false,
   allow_wireguard: false,
   input: [],
+  direct_route: [],
+  geoip_url: "",
+  geoip_update_interval_hours: null,
   subnet_mapping: [],
   output: [],
   auto_sync_subnet: false,
@@ -209,6 +212,16 @@ server = ["tcp://1.2.3.4:29872"]
 
 # 入栈监听网段 (逗号分隔的 CIDR 和目标 IP)，用于点对网，将指定网段的流量发送到目标节点
 # input = ["192.168.0.0/24,10.26.0.2", "192.168.1.0/24,10.26.0.3"]
+
+# 直连分流规则（搭配 0.0.0.0/0 出口路由使用）：命中后自动走系统默认物理网关直连
+# 支持 "geoip:cn"（中国大陆 IPv4）与自定义 IPv4 CIDR
+# direct_route = ["geoip:cn", "192.168.0.0/16"]
+
+# geoip:cn 动态数据库上游 URL（默认动态拉取与缓存，更新失败自动回退内置预置库）
+# geoip_url = "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/cn.txt"
+
+# geoip:cn 动态数据库自动更新间隔（小时，默认 24；设为 0 关闭定时刷新）
+# geoip_update_interval_hours = 24
 
 # 出栈允许网段，用于点对网，允许指定网段的转发
 # output = ["0.0.0.0/0"]

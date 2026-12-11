@@ -169,6 +169,13 @@ fn system_hosts() -> String {
 
 #[cfg(target_os = "linux")]
 fn transport_name_servers() -> io::Result<Vec<String>> {
+    // Prefer the physical upstream DNS snapshotted before VNT installed tunnel DNS
+    // so bootstrap/reconnect queries never loop back into the tunnel.
+    if let Some(snapshot) = crate::tun::dns::physical_dns_snapshot()
+        && !snapshot.is_empty()
+    {
+        return Ok(snapshot);
+    }
     // The local systemd-resolved stub opens its own sockets without our mark.
     // Prefer its upstream resolver list when resolv.conf points at that stub.
     let config = std::fs::read_to_string("/etc/resolv.conf")?;

@@ -7,13 +7,15 @@ use std::net::Ipv4Addr;
 use std::str::FromStr;
 use std::sync::Arc;
 
+pub mod cidr_set;
 pub(crate) mod internal_nat;
 pub(crate) mod subnet_mapping;
 pub(crate) mod subnet_packet;
 
+pub use cidr_set::DirectRouteRule;
 pub use subnet_mapping::{SubnetMapping, SubnetMappingTable, advertised_subnets};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct NetInput {
     pub net: Ipv4Net,
     pub target_ip: Ipv4Addr,
@@ -63,6 +65,7 @@ impl<'de> Deserialize<'de> for NetInput {
 pub struct SubnetExternalRoute {
     route_table: Arc<Mutex<SubnetRouteTables>>,
     applied_routes: Arc<ArcSwap<Vec<NetInput>>>,
+    fast_lookup: Arc<ArcSwap<cidr_set::FastIpv4RouteTable>>,
     changes: tokio::sync::watch::Sender<Vec<NetInput>>,
 }
 
@@ -80,6 +83,9 @@ impl Default for SubnetExternalRoute {
         Self {
             route_table: Arc::new(Mutex::new(SubnetRouteTables::default())),
             applied_routes: Arc::new(ArcSwap::from_pointee(Vec::new())),
+            fast_lookup: Arc::new(ArcSwap::from_pointee(
+                cidr_set::FastIpv4RouteTable::default(),
+            )),
             changes,
         }
     }
@@ -109,13 +115,7 @@ impl SubnetExternalRoute {
         self.publish(routes);
     }
     pub fn route(&self, ip: &Ipv4Addr) -> Option<Ipv4Addr> {
-        let route_table = self.applied_routes.load();
-        for net in route_table.iter() {
-            if net.net.contains(ip) {
-                return Some(net.target_ip);
-            }
-        }
-        None
+        self.fast_lookup.load().lookup(ip)
     }
     pub fn all_route(&self) -> Vec<NetInput> {
         self.route_table.lock().effective_routes.clone()
@@ -160,6 +160,12 @@ impl SubnetExternalRoute {
             )
         });
         routes.dedup();
+        let pairs: Vec<(Ipv4Net, Ipv4Addr)> = routes
+            .iter()
+            .map(|route| (route.net, route.target_ip))
+            .collect();
+        self.fast_lookup
+            .store(Arc::new(cidr_set::FastIpv4RouteTable::build(&pairs)));
         self.applied_routes.store(Arc::new(routes));
     }
 

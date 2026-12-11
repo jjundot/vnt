@@ -42,6 +42,9 @@ pub mod change_runtime;
 mod ip_update;
 #[cfg(test)]
 mod ipv6_tests;
+pub mod route_controller;
+
+pub use route_controller::RouteControlStatus;
 
 use ip_update::IpUpdateContext;
 pub const DEFAULT_MTU: u16 = 1380;
@@ -121,6 +124,8 @@ pub struct NetworkManager {
     task_group: TaskGroup,
     mtu_task_group: TaskGroup,
     device_io_manager: DeviceIOManager,
+    #[cfg_attr(any(target_os = "android", target_os = "ios", target_os = "tvos"), allow(dead_code))]
+    route_controller: route_controller::RouteController,
     ip_update: IpUpdateContext,
     /// 运行期事件脚本句柄：网卡被（重新）应用时触发 device_applied
     event_script: EventScript,
@@ -171,6 +176,12 @@ impl NetworkManager {
     }
 
     pub async fn stop(self) {
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+        {
+            let _ = self.device_io_manager.set_dns(&[]).await;
+            self.device_io_manager.clear_applied_system_routes().await;
+        }
+        *self.app_state.route_controller.lock() = None;
         self.server_task_group.stop_and_join().await;
         // MTU-scoped NAT workers can own the P2P UDP socket pool. Wait
         // for them before allowing a replacement to reuse tunnel_port.
@@ -318,6 +329,19 @@ impl NetworkManager {
         let device_io_manager = DeviceIOManager::new(task_group.clone());
         #[cfg(any(target_os = "linux", windows))]
         let device_io_manager = device_io_manager.with_transport_interface(default_interface.clone());
+        let geoip_manager = crate::geoip::GeoIpManager::new(
+            config.geoip_url.clone(),
+            config.geoip_update_interval_hours,
+            default_interface.clone(),
+        );
+        let route_controller = route_controller::RouteController::new(
+            device_io_manager.clone(),
+            geoip_manager,
+            task_group.clone(),
+            config.device_mode.has_device(),
+        );
+        *app_state.route_controller.lock() = Some(route_controller.clone());
+        route_controller.spawn_geoip_watcher();
         let ip_update = IpUpdateContext::new(tunnel_to_server.clone());
         // Keep the listener resident so no_punch/peer/turn can be changed
         // without replacing the instance or its virtual network device.
@@ -567,6 +591,7 @@ impl NetworkManager {
             task_group: task_group.clone(),
             mtu_task_group,
             device_io_manager,
+            route_controller,
             ip_update,
             event_script,
             enhanced_outbound,
@@ -780,8 +805,6 @@ impl NetworkManager {
         if let Some(tun_name) = self.config.tun_name.clone() {
             config = config.set_tun_name(tun_name);
         }
-        // 隧道 DNS：建卡时按当前生效配置应用接口 DNS（桌面平台）。
-        config = config.set_dns(self.config.dns.clone());
         // 失败时 tun_receiver/enhanced_outbound 不会被消耗，可以重试
         if let Err(e) = self
             .device_io_manager
@@ -851,15 +874,15 @@ impl NetworkManager {
                 .set_network(network.ip, network.prefix_len)
                 .await?;
             #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
-            self.device_io_manager.apply_system_routes(routes).await;
-            #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
-            if let Err(error) = self
-                .device_io_manager
-                .set_dns(&self.config.dns)
-                .await
-            {
-                log::warn!("应用隧道 DNS 失败，保留待重试状态: {error:#}");
-            }
+            self.route_controller
+                .apply_snapshot(
+                    routes,
+                    self.config.direct_route.clone(),
+                    self.config.dns.clone(),
+                    Some(network.network()),
+                    &self.config.server_addr,
+                )
+                .await;
         }
         Ok(())
     }

@@ -64,6 +64,17 @@ async fn main0() -> anyhow::Result<()> {
     log::info!("version: {:?}", env!("CARGO_PKG_VERSION"));
     #[cfg(windows)]
     extract_wintun_dll::extract_wintun();
+    if args.clean_routes {
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+        {
+            let report = vnt_core::cleanup_stale_system_routes()?;
+            println!(
+                "已清理残留 VNT 系统路由（清理条目: {}，DNS 恢复: {}）",
+                report.routes_removed, report.dns_restored
+            );
+        }
+        return Ok(());
+    }
     if args.conf_example {
         FileConfig::print_example(Some(Path::new("example_config.toml")))?;
         return Ok(());

@@ -70,10 +70,10 @@ export const configHelp = {
   },
   dns: {
     param: "dns",
-    summary: "虚拟网卡 DNS 服务器地址列表（主备顺序）。",
-    usage: "填写后按顺序写入虚拟网卡接口 DNS，第 1 条主用、其余备用。清空列表使用系统 DNS。建议填 VNT 对端（路由器）的隧道 IP（如 10.26.0.3）。",
+    summary: "虚拟网卡隧道 DNS 服务器地址列表（主备顺序，支持 Windows / Linux）。",
+    usage: "填写后自动接管系统/虚拟网卡 DNS，并为公网 DNS 注入高优先级 /32 隧道路由（优先级高于 geoip:cn 直连），确保 DNS 解析走隧道。清空列表恢复系统 DNS。",
     format: "IPv4 点分十进制地址数组；每条 0–255，非法地址保存时会被拒绝。",
-    example: '["10.26.0.3", "223.5.5.5"]',
+    example: '["8.8.8.8", "1.1.1.1"]',
   },
   tunnel_addr: {
     param: "tunnel_addr / --tunnel-addr",
@@ -153,6 +153,28 @@ export const configHelp = {
     format: "目标CIDR,出口节点虚拟IP",
     example: "192.168.2.0/24,10.26.0.2",
     notes: ["出口节点还必须用 output 授权真实目标网段。", "同一 CIDR 不能同时指向不同出口节点。"],
+  },
+  direct_route: {
+    param: "direct_route / --direct-route",
+    summary: "配置绕过隧道、自动走系统默认物理网关直连的规则。",
+    usage: "常与 0.0.0.0/0 出口路由配合使用。填写 geoip:cn 可让中国大陆 IPv4 走默认网关直连，其余流量走隧道；也可追加自定义 IPv4 CIDR。Linux 使用独立策略路由表 + throw 路由，Windows 使用 Wintun 补集路由，支持快速关闭与零残留清理。",
+    format: "geoip:cn 或 IPv4 CIDR / 单 IP 数组",
+    example: '["geoip:cn", "192.168.0.0/16"]',
+    notes: ["配置了隧道 DNS 时，DNS 服务器 /32 优先级高于直连规则，确保 DNS 始终走隧道。"],
+  },
+  geoip_url: {
+    param: "geoip_url / --geoip-url",
+    summary: "自定义 geoip:cn 动态 IPv4 数据库的上游下载地址。",
+    usage: "默认优先使用动态数据库并缓存到本地，后续定时动态更新；若拉取或校验失败自动回退到内置预置数据库。",
+    format: "http:// 或 https:// 链接，返回换行分隔的 IPv4 CIDR 文本；留空使用内置默认公用地址。",
+    example: "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/cn.txt",
+  },
+  geoip_update_interval_hours: {
+    param: "geoip_update_interval_hours",
+    summary: "geoip:cn 动态数据库后台自动更新间隔（单位：小时）。",
+    usage: "到期后在后台静默拉取并热刷新系统分流路由；留空默认 24 小时，填 0 关闭定时更新（仍可手动触发更新）。",
+    format: "非负整数（小时）",
+    example: "24",
   },
   subnet_mapping: {
     param: "subnet_mapping / --subnet-mapping",

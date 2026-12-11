@@ -38,6 +38,25 @@ export const getPeers = (fileName) =>
 export const getRoutes = (fileName) =>
   request(`/api/routes?file_name=${encodeURIComponent(fileName)}`);
 
+// POST /api/routes/toggle
+export const toggleRoutes = (fileName, enabled) =>
+  request("/api/routes/toggle", {
+    method: "POST",
+    headers: jsonHeaders,
+    body: JSON.stringify({ file_name: fileName, enabled }),
+  });
+
+// POST /api/routes/clean
+export const cleanRoutes = (fileName = null) =>
+  request("/api/routes/clean", {
+    method: "POST",
+    headers: jsonHeaders,
+    body: JSON.stringify({ file_name: fileName || null }),
+  });
+
+// POST /api/geoip/update
+export const updateGeoip = (fileName) => postAction("/api/geoip/update", fileName);
+
 // GET /api/start/status?file_name=
 export const getStartStatus = (fileName) =>
   request(`/api/start/status?file_name=${encodeURIComponent(fileName)}`);

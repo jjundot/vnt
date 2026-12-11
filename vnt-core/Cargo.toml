@@ -1,16 +1,17 @@
 [package]
 name = "vnt-core"
-version = "2.0.15"
+version = "2.0.16"
 edition = "2024"
 license = "Apache-2.0"
 
 [features]
-default = ["quic", "wss", "dynamic-http", "route-manager", "fec"]
+default = ["quic", "wss", "dynamic-http", "route-manager", "fec", "builtin-geoip"]
 quic = ["dep:quinn", "dep:rcgen"]
 wss = ["dep:tokio-tungstenite", "dep:tungstenite"]
 dynamic-http = ["dep:reqwest", "dep:webpki-roots", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:rustls-platform-verifier", "dep:percent-encoding"]
 route-manager = ["dep:route_manager"]
 fec = ["dep:reed-solomon-erasure"]
+builtin-geoip = []
 internal-bench = []
 
 [dependencies]

@@ -1,11 +1,16 @@
 #![cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
 
-use crate::nat::NetInput;
+use crate::nat::{NetInput, cidr_set};
+use ipnet::Ipv4Net;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::net::Ipv4Addr;
 #[cfg(any(target_os = "linux", windows))]
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+
 #[cfg(target_os = "linux")]
 mod linux_default;
 #[cfg(windows)]
@@ -19,6 +24,47 @@ use route_manager::{Route, RouteManager};
 mod ip_command;
 #[cfg(all(target_os = "linux", not(feature = "route-manager")))]
 use ip_command::{Route, SystemRouteBackend};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SystemRoutePlan {
+    pub enabled: bool,
+    pub tunnel_routes: Vec<NetInput>,
+    pub direct_cidrs: Vec<Ipv4Net>,
+    pub tunnel_dns: Vec<Ipv4Addr>,
+    pub virtual_network: Option<Ipv4Net>,
+    pub protected_server_ips: Vec<Ipv4Addr>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SystemRouteSummary {
+    pub enabled: bool,
+    /// `"disabled"`, `"none"`, `"subnet"`, `"full-tunnel"`, or `"split-direct"`.
+    pub mode: String,
+    pub tunnel_route_count: usize,
+    pub direct_cidr_count: usize,
+    pub installed_system_route_count: usize,
+    pub tunnel_dns_routed: Vec<Ipv4Addr>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CleanupReport {
+    pub routes_removed: usize,
+    pub dns_restored: bool,
+}
+
+/// Cleans up stale VNT system routes (e.g. Linux policy rules & routing table `40226`)
+/// and any VNT-managed `/etc/resolv.conf` backup left behind by an unclean exit.
+pub fn cleanup_stale_system_routes() -> anyhow::Result<CleanupReport> {
+    #[cfg(target_os = "linux")]
+    let routes_removed = linux_default::cleanup_stale_policy_routes()?;
+    #[cfg(not(target_os = "linux"))]
+    let routes_removed = 0usize;
+    let dns_restored = crate::tun::dns::cleanup_stale_dns()?;
+    Ok(CleanupReport {
+        routes_removed,
+        dns_restored,
+    })
+}
 
 /// Own only routes actually added by VNT; connected/system routes are left untouched.
 pub(crate) struct VirtualIpv6Routes<B: RouteBackend = SystemRouteBackend> {
@@ -77,6 +123,11 @@ pub(crate) fn prepare(
         default_route: None,
         #[cfg(windows)]
         default_route: None,
+        last_summary: SystemRouteSummary {
+            enabled: true,
+            mode: "none".to_string(),
+            ..Default::default()
+        },
     })
 }
 
@@ -88,61 +139,331 @@ pub(crate) struct SystemRouteReconciler {
     default_route: Option<linux_default::DefaultRoute>,
     #[cfg(windows)]
     default_route: Option<windows_default::DefaultRoute>,
+    last_summary: SystemRouteSummary,
 }
 
 impl SystemRouteReconciler {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn apply(&mut self, desired: Vec<NetInput>) {
-        #[cfg(any(target_os = "linux", windows))]
-        let desired = {
-            let mut desired = desired;
-            let gateway = desired
-                .iter()
-                .find(|input| input.net.prefix_len() == 0)
-                .map(|input| input.target_ip);
-            desired.retain(|input| input.net.prefix_len() != 0);
-            self.apply_default(gateway);
-            desired
-        };
-        self.inner.reconcile(desired)
+        let _ = self.apply_plan(SystemRoutePlan {
+            enabled: true,
+            tunnel_routes: desired,
+            ..Default::default()
+        });
     }
 
-    #[cfg(any(target_os = "linux", windows))]
-    fn apply_default(&mut self, gateway: Option<std::net::Ipv4Addr>) {
-        if self.default_route.as_ref().map(|route| route.gateway()) == gateway {
-            return;
+    pub(crate) fn apply_plan(&mut self, plan: SystemRoutePlan) -> SystemRouteSummary {
+        if !plan.enabled {
+            #[cfg(any(target_os = "linux", windows))]
+            {
+                self.default_route = None;
+                if let Some(active) = &self.transport_route_active {
+                    active.store(false, Ordering::Release);
+                }
+            }
+            self.inner.reconcile(Vec::new());
+            let summary = SystemRouteSummary {
+                enabled: false,
+                mode: "disabled".to_string(),
+                tunnel_route_count: 0,
+                direct_cidr_count: 0,
+                installed_system_route_count: 0,
+                tunnel_dns_routed: Vec::new(),
+            };
+            self.last_summary = summary.clone();
+            return summary;
         }
-        if let (Some(route), Some(gateway)) = (&mut self.default_route, gateway) {
-            if let Err(error) = route.replace_gateway(gateway) {
+
+        let mut non_default = plan.tunnel_routes.clone();
+        let default_gateway = non_default
+            .iter()
+            .find(|input| input.net.prefix_len() == 0)
+            .map(|input| input.target_ip);
+        non_default.retain(|input| input.net.prefix_len() != 0);
+
+        let forced_dns_cidrs = select_default_exit_dns_cidrs(
+            &plan.tunnel_dns,
+            plan.virtual_network,
+            &non_default,
+            default_gateway,
+        );
+
+        // Record which configured DNS servers have a tunnel path (virtual overlay,
+        // user-specified explicit tunnel route, or default tunnel exit).
+        let mut dns_routed_via_tunnel = Vec::new();
+        for &dns_ip in &plan.tunnel_dns {
+            if plan
+                .virtual_network
+                .is_some_and(|virtual_net| virtual_net.contains(&dns_ip))
+                || non_default.iter().any(|route| route.net.contains(&dns_ip))
+                || default_gateway.is_some()
+            {
+                dns_routed_via_tunnel.push(dns_ip);
+            } else {
+                log::warn!(
+                    "已配置公网 DNS {dns_ip}，但当前未配置 0.0.0.0/0 出口路由或覆盖该 DNS 的入栈路由，DNS 流量将按系统路由表转发"
+                );
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        let direct_count = self.apply_linux_default(
+            default_gateway,
+            &plan.direct_cidrs,
+            &forced_dns_cidrs,
+            &non_default,
+            plan.virtual_network,
+        );
+
+        #[cfg(windows)]
+        let direct_count = self.apply_windows_default(
+            default_gateway,
+            &plan.direct_cidrs,
+            &forced_dns_cidrs,
+            &non_default,
+            plan.virtual_network,
+            &plan.protected_server_ips,
+        );
+
+        #[cfg(not(any(target_os = "linux", windows)))]
+        let direct_count = {
+            let _ = &forced_dns_cidrs;
+            0usize
+        };
+
+        self.inner.reconcile(non_default.clone());
+
+        #[cfg(any(target_os = "linux", windows))]
+        let default_installed_count = self
+            .default_route
+            .as_ref()
+            .map(|route| route.installed_route_count())
+            .unwrap_or(0);
+        #[cfg(not(any(target_os = "linux", windows)))]
+        let default_installed_count = 0usize;
+
+        let mode = if default_gateway.is_some() {
+            if direct_count > 0 {
+                "split-direct"
+            } else {
+                "full-tunnel"
+            }
+        } else if !non_default.is_empty() {
+            "subnet"
+        } else {
+            "none"
+        };
+
+        let summary = SystemRouteSummary {
+            enabled: true,
+            mode: mode.to_string(),
+            tunnel_route_count: plan.tunnel_routes.len(),
+            direct_cidr_count: direct_count,
+            installed_system_route_count: default_installed_count + self.inner.installed.len(),
+            tunnel_dns_routed: dns_routed_via_tunnel,
+        };
+        self.last_summary = summary.clone();
+        summary
+    }
+
+    #[cfg(target_os = "linux")]
+    fn apply_linux_default(
+        &mut self,
+        gateway: Option<Ipv4Addr>,
+        direct_cidrs: &[Ipv4Net],
+        forced_dns_cidrs: &[Ipv4Net],
+        explicit_tunnel_routes: &[NetInput],
+        virtual_network: Option<Ipv4Net>,
+    ) -> usize {
+        let Some(gateway) = gateway else {
+            self.default_route = None;
+            if let Some(active) = &self.transport_route_active {
+                active.store(false, Ordering::Release);
+            }
+            return 0;
+        };
+
+        let effective_direct = compute_effective_direct_cidrs(
+            direct_cidrs,
+            forced_dns_cidrs,
+            explicit_tunnel_routes,
+            virtual_network,
+        );
+
+        if let Some(route) = &mut self.default_route {
+            if route.gateway() != gateway
+                && let Err(error) = route.replace_gateway(gateway)
+            {
                 log::error!("cannot update VNT default route: {error}");
             }
-            return;
+            if let Err(error) = route.reconcile_split(&effective_direct, forced_dns_cidrs) {
+                log::error!("cannot reconcile VNT Linux split routes: {error}");
+            }
+            return effective_direct.len();
         }
-        self.default_route = None;
+
         let Some(active) = &self.transport_route_active else {
             log::error!(
                 "cannot install VNT default route: transport exit protection is unavailable"
             );
-            return;
-        };
-        let Some(gateway) = gateway else {
-            active.store(false, Ordering::Release);
-            return;
+            return 0;
         };
         // Resolve bootstrap traffic through its protected sockets even if it
         // starts concurrently with installation of the OS default route.
         active.store(true, Ordering::Release);
-        #[cfg(target_os = "linux")]
-        use linux_default::DefaultRoute;
-        #[cfg(windows)]
-        use windows_default::DefaultRoute;
-        match DefaultRoute::install(gateway, self.inner.if_index) {
-            Ok(route) => self.default_route = Some(route),
+        match linux_default::DefaultRoute::install(gateway, self.inner.if_index) {
+            Ok(mut route) => {
+                if let Err(error) = route.reconcile_split(&effective_direct, forced_dns_cidrs) {
+                    log::error!("cannot install VNT Linux split routes: {error}");
+                }
+                self.default_route = Some(route);
+                effective_direct.len()
+            }
             Err(error) => {
                 active.store(false, Ordering::Release);
                 log::error!("cannot install VNT default route: {error}");
+                0
             }
         }
     }
+
+    #[cfg(windows)]
+    fn apply_windows_default(
+        &mut self,
+        gateway: Option<Ipv4Addr>,
+        direct_cidrs: &[Ipv4Net],
+        forced_dns_cidrs: &[Ipv4Net],
+        explicit_tunnel_routes: &[NetInput],
+        virtual_network: Option<Ipv4Net>,
+        protected_server_ips: &[Ipv4Addr],
+    ) -> usize {
+        let Some(gateway) = gateway else {
+            self.default_route = None;
+            if let Some(active) = &self.transport_route_active {
+                active.store(false, Ordering::Release);
+            }
+            return 0;
+        };
+
+        let use_split_w1 = !direct_cidrs.is_empty();
+        let complement = if use_split_w1 {
+            let mut exclude: Vec<Ipv4Net> = direct_cidrs.to_vec();
+            exclude.extend(cidr_set::reserved_non_routable_cidrs());
+            if let Some(vnet) = virtual_network {
+                exclude.push(vnet);
+            }
+            // Carve out explicit non-default tunnel routes so `self.inner` installs
+            // them with their exact user-configured exit peer (including explicit DNS exits).
+            for route in explicit_tunnel_routes {
+                exclude.push(route.net);
+            }
+            for &ip in protected_server_ips {
+                if !ip.is_loopback() && !ip.is_unspecified() {
+                    exclude.push(Ipv4Net::new_assert(ip, 32));
+                }
+            }
+            cidr_set::compute_complement_cidrs(exclude, forced_dns_cidrs.iter().copied())
+        } else {
+            Vec::new()
+        };
+
+        if let Some(route) = &mut self.default_route {
+            if route.gateway() != gateway
+                && let Err(error) = route.replace_gateway(gateway)
+            {
+                log::error!("cannot update VNT default route: {error}");
+            }
+            if use_split_w1 {
+                if let Err(error) = route.reconcile_split(&complement) {
+                    log::error!("cannot reconcile Wintun W1 split routes: {error}");
+                }
+            } else if route.is_split()
+                && let Err(error) = route.switch_to_full()
+            {
+                log::error!("cannot switch Wintun route back to full tunnel: {error}");
+            }
+            return if use_split_w1 { direct_cidrs.len() } else { 0 };
+        }
+
+        let Some(active) = &self.transport_route_active else {
+            log::error!(
+                "cannot install VNT default route: transport exit protection is unavailable"
+            );
+            return 0;
+        };
+        active.store(true, Ordering::Release);
+        let install_result = if use_split_w1 {
+            windows_default::DefaultRoute::install_split(gateway, self.inner.if_index, &complement)
+        } else {
+            windows_default::DefaultRoute::install(gateway, self.inner.if_index)
+        };
+        match install_result {
+            Ok(route) => {
+                self.default_route = Some(route);
+                if use_split_w1 { direct_cidrs.len() } else { 0 }
+            }
+            Err(error) => {
+                active.store(false, Ordering::Release);
+                log::error!("cannot install VNT default route: {error}");
+                0
+            }
+        }
+    }
+}
+
+/// Selects DNS `/32` routes that should be steered to the default tunnel exit.
+/// Respects user configuration strictly:
+/// - Empty `tunnel_dns` (DNS takeover disabled): returns empty.
+/// - DNS inside VNT virtual network: already reachable over TUN, no extra route.
+/// - DNS already covered by an explicit `input` route: respect the user's explicit
+///   VNT exit node rather than overriding it with the default exit.
+fn select_default_exit_dns_cidrs(
+    tunnel_dns: &[Ipv4Addr],
+    virtual_network: Option<Ipv4Net>,
+    explicit_tunnel_routes: &[NetInput],
+    default_gateway: Option<Ipv4Addr>,
+) -> Vec<Ipv4Net> {
+    if tunnel_dns.is_empty() || default_gateway.is_none() {
+        return Vec::new();
+    }
+    tunnel_dns
+        .iter()
+        .copied()
+        .filter(|ip| {
+            !ip.is_loopback()
+                && !virtual_network.is_some_and(|vnet| vnet.contains(ip))
+                && !explicit_tunnel_routes
+                    .iter()
+                    .any(|route| route.net.contains(ip))
+        })
+        .map(|ip| Ipv4Net::new_assert(ip, 32))
+        .collect()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn compute_effective_direct_cidrs(
+    direct_cidrs: &[Ipv4Net],
+    forced_dns_cidrs: &[Ipv4Net],
+    explicit_tunnel_routes: &[NetInput],
+    virtual_network: Option<Ipv4Net>,
+) -> Vec<Ipv4Net> {
+    if direct_cidrs.is_empty() {
+        return Vec::new();
+    }
+    let base = cidr_set::cidrs_to_intervals(direct_cidrs.iter().copied());
+    let mut exclude = Vec::with_capacity(
+        forced_dns_cidrs.len() + explicit_tunnel_routes.len() + usize::from(virtual_network.is_some()),
+    );
+    exclude.extend_from_slice(forced_dns_cidrs);
+    for route in explicit_tunnel_routes {
+        exclude.push(route.net);
+    }
+    if let Some(vnet) = virtual_network {
+        exclude.push(vnet);
+    }
+    let exclude_intervals = cidr_set::cidrs_to_intervals(exclude);
+    let kept = cidr_set::subtract_intervals(&base, &exclude_intervals);
+    cidr_set::intervals_to_cidrs(&kept)
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -192,7 +513,7 @@ impl RouteBackend for SystemRouteBackend {
 struct RouteReconciler<B: RouteBackend> {
     backend: B,
     if_index: u32,
-    installed: Vec<NetInput>,
+    installed: HashSet<NetInput>,
 }
 
 impl RouteReconciler<SystemRouteBackend> {
@@ -200,7 +521,7 @@ impl RouteReconciler<SystemRouteBackend> {
         Ok(Self {
             backend: SystemRouteBackend::new()?,
             if_index,
-            installed: Vec::new(),
+            installed: HashSet::new(),
         })
     }
 }
@@ -216,17 +537,18 @@ impl<B: RouteBackend> RouteReconciler<B> {
     /// 不应让组网启动失败。失败条目不记入 installed，后续 reconcile 会重试；
     /// 删除失败的条目保留在 installed 中，供重试与 Drop 清理。
     fn reconcile(&mut self, desired: Vec<NetInput>) {
-        let stale = self
+        let desired_set: HashSet<NetInput> = desired.iter().cloned().collect();
+        let stale: Vec<NetInput> = self
             .installed
             .iter()
-            .filter(|route| !desired.contains(route))
+            .filter(|route| !desired_set.contains(*route))
             .cloned()
-            .collect::<Vec<_>>();
+            .collect();
         for input in stale {
             let route = self.route(&input);
             match self.backend.delete(&route) {
                 Ok(()) => {
-                    self.installed.retain(|installed| installed != &input);
+                    self.installed.remove(&input);
                     log::info!("delete route [{route}] successful");
                 }
                 Err(error) => log::warn!("delete route [{route}] error: {error:?}"),
@@ -240,7 +562,7 @@ impl<B: RouteBackend> RouteReconciler<B> {
             let route = self.route(&input);
             match self.backend.add(&route) {
                 Ok(()) => {
-                    self.installed.push(input);
+                    self.installed.insert(input);
                     log::info!("add route [{route}] successful");
                 }
                 Err(error) => log::warn!("add route [{route}] error: {error:?}"),
@@ -355,7 +677,7 @@ mod tests {
         let mut reconciler = RouteReconciler {
             backend,
             if_index: 7,
-            installed: Vec::new(),
+            installed: HashSet::new(),
         };
         let old = input("192.168.0.0/24", [10, 26, 0, 2]);
         let new = input("172.16.0.0/16", [10, 26, 0, 3]);
@@ -363,9 +685,9 @@ mod tests {
         reconciler.reconcile(vec![old.clone()]);
         assert!(reconciler.installed.is_empty());
         reconciler.reconcile(vec![old.clone()]);
-        assert_eq!(reconciler.installed, vec![old]);
+        assert_eq!(reconciler.installed, HashSet::from([old]));
         reconciler.reconcile(vec![new.clone()]);
-        assert_eq!(reconciler.installed, vec![new]);
+        assert_eq!(reconciler.installed, HashSet::from([new]));
 
         let events = events.lock().unwrap();
         assert_eq!(events.len(), 4);
@@ -375,8 +697,6 @@ mod tests {
         assert!(events[3].starts_with("add "));
     }
 
-    /// 单条路由添加失败（如内核已存在同前缀路由产生的 EEXIST）不能中断
-    /// 其余路由的安装，也不能让调用方拿到错误
     #[test]
     fn failed_add_does_not_block_remaining_routes() {
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -387,17 +707,16 @@ mod tests {
         let mut reconciler = RouteReconciler {
             backend,
             if_index: 7,
-            installed: Vec::new(),
+            installed: HashSet::new(),
         };
         let first = input("192.168.0.0/24", [10, 26, 0, 2]);
         let second = input("172.16.0.0/16", [10, 26, 0, 3]);
 
         reconciler.reconcile(vec![first.clone(), second.clone()]);
-        assert_eq!(reconciler.installed, vec![second.clone()]);
+        assert_eq!(reconciler.installed, HashSet::from([second.clone()]));
 
-        // 失败条目在下一次 reconcile 重试成功
         reconciler.reconcile(vec![first.clone(), second.clone()]);
-        assert_eq!(reconciler.installed, vec![second, first]);
+        assert_eq!(reconciler.installed, HashSet::from([second, first]));
 
         let events = events.lock().unwrap();
         assert_eq!(events.len(), 3);
@@ -413,7 +732,7 @@ mod tests {
                     fail_next_add: false,
                 },
                 if_index: 9,
-                installed: Vec::new(),
+                installed: HashSet::new(),
             };
             reconciler.reconcile(vec![input("192.168.1.0/24", [10, 26, 0, 2])]);
         }
@@ -421,5 +740,52 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert!(events[0].starts_with("add "));
         assert!(events[1].starts_with("delete "));
+    }
+
+    #[test]
+    fn effective_direct_cidrs_carve_out_tunnel_dns_and_explicit_tunnel_subnets() {
+        let direct = vec!["223.5.0.0/16".parse::<Ipv4Net>().unwrap()];
+        let dns = vec!["223.5.5.5/32".parse::<Ipv4Net>().unwrap()];
+        let explicit = vec![input("223.5.10.0/24", [10, 26, 0, 2])];
+        let vnet = Some("10.26.0.0/24".parse().unwrap());
+        let effective = compute_effective_direct_cidrs(&direct, &dns, &explicit, vnet);
+        let contains = |ip: &str| {
+            let ip: Ipv4Addr = ip.parse().unwrap();
+            effective.iter().any(|net| net.contains(&ip))
+        };
+        assert!(!contains("223.5.5.5"));
+        assert!(!contains("223.5.10.42"));
+        assert!(contains("223.5.5.6"));
+        assert!(contains("223.5.11.1"));
+    }
+
+    #[test]
+    fn explicit_dns_exit_route_is_respected_and_not_overridden_by_default_exit() {
+        let vnet = Some("10.26.0.0/24".parse().unwrap());
+        let explicit = vec![input("8.8.8.8/32", [10, 26, 0, 5])];
+        let dns = vec![
+            Ipv4Addr::new(10, 26, 0, 3),   // overlay IP -> already on TUN
+            Ipv4Addr::new(8, 8, 8, 8),     // explicit exit 10.26.0.5 -> must not be forced to default
+            Ipv4Addr::new(1, 1, 1, 1),     // no explicit route -> force to default exit
+            Ipv4Addr::new(223, 5, 5, 5),   // inside geoip:cn, no explicit route -> force to default exit
+        ];
+        let forced = select_default_exit_dns_cidrs(
+            &dns,
+            vnet,
+            &explicit,
+            Some(Ipv4Addr::new(10, 26, 0, 2)),
+        );
+        assert_eq!(
+            forced,
+            vec![
+                "1.1.1.1/32".parse::<Ipv4Net>().unwrap(),
+                "223.5.5.5/32".parse::<Ipv4Net>().unwrap(),
+            ]
+        );
+        // When DNS takeover is disabled (empty), nothing is forced.
+        assert!(
+            select_default_exit_dns_cidrs(&[], vnet, &explicit, Some(Ipv4Addr::new(10, 26, 0, 2)))
+                .is_empty()
+        );
     }
 }

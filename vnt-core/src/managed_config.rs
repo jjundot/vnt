@@ -533,6 +533,9 @@ fn parse_envelope_config(update: &SubscriptionConfigEnvelope) -> EnvelopeConfig 
         udp_stun: parse_envelope_string_list(&table, "udp_stun"),
         tcp_stun: parse_envelope_string_list(&table, "tcp_stun"),
         input: parse_typed_list(&table, "input"),
+        direct_route: parse_typed_list(&table, "direct_route"),
+        geoip_url: parse_envelope_string(&table, "geoip_url").filter(|value| !value.trim().is_empty()),
+        geoip_update_interval_hours: parse_envelope_u32(&table, "geoip_update_interval_hours"),
         // 重建类字段：出现即触发实例重建（密码/证书/出口网卡/隧道监听/
         // 设备模式/映射表）。event_script 服务端禁止下发，保持本地配置
         password: parse_envelope_string(&table, "password").filter(|value| !value.is_empty()),
@@ -595,6 +598,13 @@ fn parse_envelope_u16(table: &toml::Table, key: &str) -> Option<u16> {
         .get(key)
         .and_then(toml::Value::as_integer)
         .and_then(|value| u16::try_from(value).ok())
+}
+
+fn parse_envelope_u32(table: &toml::Table, key: &str) -> Option<u32> {
+    table
+        .get(key)
+        .and_then(toml::Value::as_integer)
+        .and_then(|value| u32::try_from(value).ok())
 }
 
 fn parse_envelope_string_list(table: &toml::Table, key: &str) -> Vec<String> {

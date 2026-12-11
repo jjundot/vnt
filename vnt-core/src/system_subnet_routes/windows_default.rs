@@ -1,7 +1,8 @@
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net};
 use route_manager::{Route, RouteManager};
 use rustp2p_core::socket::LocalInterface;
 use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -198,11 +199,11 @@ fn result(code: u32) -> io::Result<()> {
 
 pub(super) struct DefaultRoute {
     manager: RouteManager,
-    route: Route,
+    default_route: Option<Route>,
+    installed_complement: HashSet<Ipv4Net>,
     gateway: Ipv4Addr,
     if_index: u32,
     prior_metric: Option<(bool, u32)>,
-    installed: bool,
 }
 
 impl DefaultRoute {
@@ -220,21 +221,48 @@ impl DefaultRoute {
                 Some(u64::from(route.metric().unwrap_or_default()) + u64::from(row.Metric))
             })
             .min();
-        let route = default_route(gateway, if_index);
-        let mut state = Self {
-            manager,
-            route,
-            gateway,
-            if_index,
-            prior_metric: None,
-            installed: false,
-        };
-        let mut row = interface_row(if_index, true)?;
         if competing_metric.is_some_and(|cost| cost <= 1) {
             return Err(io::Error::other(
                 "existing default route has minimum metric",
             ));
         }
+        let mut state = Self::new_with_metric(manager, gateway, if_index)?;
+        let route = default_route(gateway, if_index);
+        state.manager.add(&route)?;
+        state.default_route = Some(route);
+        Ok(state)
+    }
+
+    /// Strategy W1: installs complement (non-direct) CIDRs anchored directly on
+    /// the Wintun interface without touching the OS physical default route.
+    /// Direct traffic (`geoip:cn`, LAN, etc.) naturally follows the physical
+    /// default gateway across network/DHCP changes, and Wintun teardown cleans
+    /// all routes automatically with zero residual risk.
+    pub(super) fn install_split(
+        gateway: Ipv4Addr,
+        if_index: u32,
+        complement_cidrs: &[Ipv4Net],
+    ) -> io::Result<Self> {
+        let manager = RouteManager::new()?;
+        let mut state = Self::new_with_metric(manager, gateway, if_index)?;
+        state.reconcile_split(complement_cidrs)?;
+        Ok(state)
+    }
+
+    fn new_with_metric(
+        manager: RouteManager,
+        gateway: Ipv4Addr,
+        if_index: u32,
+    ) -> io::Result<Self> {
+        let mut state = Self {
+            manager,
+            default_route: None,
+            installed_complement: HashSet::new(),
+            gateway,
+            if_index,
+            prior_metric: None,
+        };
+        let mut row = interface_row(if_index, true)?;
         if row.UseAutomaticMetric || row.Metric != 1 {
             let prior = (row.UseAutomaticMetric, row.Metric);
             row.UseAutomaticMetric = false;
@@ -242,21 +270,97 @@ impl DefaultRoute {
             result(unsafe { SetIpInterfaceEntry(&mut row) })?;
             state.prior_metric = Some(prior);
         }
-        state.manager.add(&state.route)?;
-        state.installed = true;
         Ok(state)
     }
 
-    pub(super) fn replace_gateway(&mut self, gateway: Ipv4Addr) -> io::Result<()> {
-        let replacement = default_route(gateway, self.if_index);
-        self.manager.add(&replacement)?;
-        if let Err(error) = self.manager.delete(&self.route) {
-            if let Err(rollback) = self.manager.delete(&replacement) {
-                log::warn!("cannot roll back VNT default-route update: {rollback}");
-            }
-            return Err(error);
+    pub(super) fn installed_route_count(&self) -> usize {
+        usize::from(self.default_route.is_some()) + self.installed_complement.len()
+    }
+
+    pub(super) fn is_split(&self) -> bool {
+        self.default_route.is_none()
+    }
+
+    pub(super) fn reconcile_split(&mut self, complement_cidrs: &[Ipv4Net]) -> io::Result<()> {
+        if let Some(old_default) = self.default_route.take()
+            && let Err(error) = self.manager.delete(&old_default)
+        {
+            log::warn!("cannot remove previous VNT default route when switching to split mode: {error}");
         }
-        self.route = replacement;
+        let desired: HashSet<Ipv4Net> = complement_cidrs.iter().map(|net| net.trunc()).collect();
+        if desired == self.installed_complement {
+            return Ok(());
+        }
+        let stale: Vec<Ipv4Net> = self
+            .installed_complement
+            .difference(&desired)
+            .copied()
+            .collect();
+        for net in stale {
+            let route = complement_route(net, self.gateway, self.if_index);
+            match self.manager.delete(&route) {
+                Ok(()) => {
+                    self.installed_complement.remove(&net);
+                }
+                Err(error) => {
+                    log::debug!("delete Wintun complement route [{route}] error: {error}");
+                    self.installed_complement.remove(&net);
+                }
+            }
+        }
+        for net in desired.difference(&self.installed_complement).copied().collect::<Vec<_>>() {
+            let route = complement_route(net, self.gateway, self.if_index);
+            match self.manager.add(&route) {
+                Ok(()) => {
+                    self.installed_complement.insert(net);
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    self.installed_complement.insert(net);
+                }
+                Err(error) => {
+                    log::debug!("add Wintun complement route [{route}] error: {error}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn switch_to_full(&mut self) -> io::Result<()> {
+        if self.default_route.is_none() {
+            let route = default_route(self.gateway, self.if_index);
+            self.manager.add(&route)?;
+            self.default_route = Some(route);
+        }
+        let stale: Vec<Ipv4Net> = self.installed_complement.drain().collect();
+        for net in stale {
+            let route = complement_route(net, self.gateway, self.if_index);
+            let _ = self.manager.delete(&route);
+        }
+        Ok(())
+    }
+
+    pub(super) fn replace_gateway(&mut self, gateway: Ipv4Addr) -> io::Result<()> {
+        if let Some(old_default) = self.default_route.clone() {
+            let replacement = default_route(gateway, self.if_index);
+            self.manager.add(&replacement)?;
+            if let Err(error) = self.manager.delete(&old_default) {
+                if let Err(rollback) = self.manager.delete(&replacement) {
+                    log::warn!("cannot roll back VNT default-route update: {rollback}");
+                }
+                return Err(error);
+            }
+            self.default_route = Some(replacement);
+        }
+        if !self.installed_complement.is_empty() {
+            let old_gateway = self.gateway;
+            let nets: Vec<Ipv4Net> = self.installed_complement.iter().copied().collect();
+            for net in nets {
+                let old = complement_route(net, old_gateway, self.if_index);
+                let new = complement_route(net, gateway, self.if_index);
+                let _ = self.manager.add(&new);
+                let _ = self.manager.delete(&old);
+            }
+        }
         self.gateway = gateway;
         Ok(())
     }
@@ -273,12 +377,23 @@ fn default_route(gateway: Ipv4Addr, if_index: u32) -> Route {
         .with_metric(0)
 }
 
+fn complement_route(net: Ipv4Net, gateway: Ipv4Addr, if_index: u32) -> Route {
+    Route::new(net.network().into(), net.prefix_len())
+        .with_gateway(gateway.into())
+        .with_if_index(if_index)
+        .with_metric(0)
+}
+
 impl Drop for DefaultRoute {
     fn drop(&mut self) {
-        if self.installed
-            && let Err(error) = self.manager.delete(&self.route)
+        if let Some(route) = self.default_route.take()
+            && let Err(error) = self.manager.delete(&route)
         {
             log::warn!("cannot remove VNT default route: {error}");
+        }
+        for net in self.installed_complement.drain() {
+            let route = complement_route(net, self.gateway, self.if_index);
+            let _ = self.manager.delete(&route);
         }
         if let Some((automatic, metric)) = self.prior_metric {
             let restore = interface_row(self.if_index, true).and_then(|mut row| {

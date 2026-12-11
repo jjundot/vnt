@@ -94,3 +94,18 @@ test("edits the intended fields without rewriting comments or nested names", () 
   assert.match(updated, /\[\[extras\]\]\r\nsubscription = "leave me alone"/);
   assert.deepEqual(parseTomlToForm(updated).tunnel_addr, ["[::]:29874"]);
 });
+
+test("direct_route and geoip fields round-trip cleanly without breaking comments", () => {
+  const form = emptyFormData();
+  form.direct_route = ["geoip:cn", "192.168.0.0/16"];
+  form.geoip_url = "https://mirror.example.com/cn.txt";
+  form.geoip_update_interval_hours = 12;
+  const toml = formToToml(form);
+  assert.match(toml, /direct_route = \["geoip:cn", "192\.168\.0\.0\/16"\]/);
+  assert.match(toml, /geoip_url = "https:\/\/mirror\.example\.com\/cn\.txt"/);
+  assert.match(toml, /geoip_update_interval_hours = 12/);
+  const parsed = parseTomlToForm(toml);
+  assert.deepEqual(parsed.direct_route, ["geoip:cn", "192.168.0.0/16"]);
+  assert.equal(parsed.geoip_url, "https://mirror.example.com/cn.txt");
+  assert.equal(parsed.geoip_update_interval_hours, 12);
+});

@@ -1,16 +1,17 @@
 [package]
 name = "vnt-ipc"
-version = "2.0.15"
+version = "2.0.16"
 edition = "2024"
 license = "Apache-2.0"
 
 [features]
-default = ["quic", "wss", "dynamic-http", "route-manager", "fec"]
+default = ["quic", "wss", "dynamic-http", "route-manager", "fec", "builtin-geoip"]
 quic = ["vnt-core/quic"]
 wss = ["vnt-core/wss"]
 dynamic-http = ["vnt-core/dynamic-http"]
 route-manager = ["vnt-core/route-manager"]
 fec = ["vnt-core/fec"]
+builtin-geoip = ["vnt-core/builtin-geoip"]
 
 [dependencies]
 

@@ -6,13 +6,16 @@ pub(crate) mod ethernet;
 pub(crate) mod event_script;
 #[cfg(feature = "fec")]
 pub(crate) mod fec;
+pub mod geoip;
 pub mod log_manager;
 pub mod managed_config;
 pub mod nat;
 pub mod network_info;
 pub mod protocol;
 #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
-mod system_subnet_routes;
+pub mod system_subnet_routes;
+#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+pub use system_subnet_routes::{CleanupReport, SystemRouteSummary, cleanup_stale_system_routes};
 pub mod tls;
 pub(crate) mod tun;
 pub mod tunnel_core;

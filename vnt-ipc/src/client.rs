@@ -1,7 +1,7 @@
 use crate::message::ipc_request::IpcCmd;
 use crate::message::ipc_response::ResponsePayload;
 use crate::message::{
-    AppInfo, ClientInfoList, ClientIpList, ClientRouteList, IpcRequest, IpcResponse,
+    AppInfo, ClientInfoList, ClientIpList, ClientRouteList, IpcRequest, IpcResponse, RouteStatus,
 };
 use crate::{DEFAULT_PORT, get_port_file_path};
 use anyhow::Context;
@@ -40,6 +40,9 @@ pub async fn run_client(cmd: IpcCmd, port: Option<u16>) -> anyhow::Result<()> {
         ResponsePayload::Stop(_) => {
             anyhow::bail!("Stop denied: the instance has no stop token or the token is invalid");
         }
+        ResponsePayload::RouteStatus(status) => {
+            print_route_status(status);
+        }
     }
     Ok(())
 }
@@ -72,13 +75,19 @@ async fn request(cmd: IpcCmd, port: Option<u16>) -> anyhow::Result<ResponsePaylo
 
     let mut framed = Framed::new(stream, LengthDelimitedCodec::new());
 
+    let timeout = if matches!(cmd, IpcCmd::GeoipUpdate(_) | IpcCmd::RouteControl(_)) {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(5)
+    };
+
     framed
         .send(prost::bytes::Bytes::from(
             IpcRequest { ipc_cmd: Some(cmd) }.encode_to_vec(),
         ))
         .await?;
-    // 读响应加超时：服务端异常不回复时客户端不能永久挂起
-    let response = tokio::time::timeout(Duration::from_secs(5), framed.next())
+    // 读响应加超时：GeoIP 更新/路由清理可能需要更长时间，普通命令 5s，控制命令 30s
+    let response = tokio::time::timeout(timeout, framed.next())
         .await
         .context("Response timed out")?
         .context("Unexpected end of stream")??;
@@ -335,6 +344,84 @@ pub fn print_route_list(route_list: ClientRouteList) -> anyhow::Result<()> {
     print_stdout(table)?;
     println!("\n");
     Ok(())
+}
+
+pub fn print_route_status(status: RouteStatus) {
+    println!(
+        "\n{}",
+        style("--- Split Routing & DNS Status ---").italic().dim()
+    );
+    if let Some(msg) = &status.message {
+        println!("{}", style(msg).green().bright());
+    }
+    println!(
+        "{:24}{}",
+        key_style("Enabled:"),
+        if status.enabled {
+            style("Yes").green().bright().to_string()
+        } else {
+            style("No (Paused)").yellow().bright().to_string()
+        }
+    );
+    println!("{:24}{}", key_style("Mode:"), style(&status.mode).white());
+    println!(
+        "{:24}{}",
+        key_style("Tunnel Routes:"),
+        status.tunnel_route_count
+    );
+    println!(
+        "{:24}{} rules ({} CIDRs)",
+        key_style("Direct Bypass:"),
+        status.direct_rule_count,
+        status.direct_cidr_count
+    );
+    println!(
+        "{:24}{}",
+        key_style("System Routes:"),
+        status.installed_system_route_count
+    );
+    let dns_text = if status.dns_servers.is_empty() {
+        "System DNS".to_string()
+    } else {
+        status.dns_servers.join(", ")
+    };
+    println!("{:24}{}", key_style("Tunnel DNS:"), dns_text);
+    if !status.tunnel_dns_routed.is_empty() {
+        println!(
+            "{:24}{}",
+            key_style("DNS Routed via TUN:"),
+            status.tunnel_dns_routed.join(", ")
+        );
+    }
+    if !status.geoip_enabled {
+        println!("{:24}{}", key_style("GeoIP (cn):"), style("Disabled").dim());
+    } else if let Some(geoip) = status.geoip {
+        println!(
+            "{:24}{} ({} CIDRs)",
+            key_style("GeoIP (cn):"),
+            geoip.source,
+            geoip.cidr_count
+        );
+        if let Some(ts) = geoip.updated_at {
+            println!("{:24}{}", key_style("GeoIP Updated:"), ts_to_string(ts));
+        } else if let Some(date) = geoip.builtin_date {
+            println!("{:24}builtin ({})", key_style("GeoIP Updated:"), date);
+        }
+        if !geoip.url.is_empty() {
+            println!("{:24}{}", key_style("GeoIP URL:"), geoip.url);
+        }
+        if let Some(err) = geoip.last_error {
+            println!(
+                "{:24}{}",
+                key_style("GeoIP Last Error:"),
+                style(err).yellow()
+            );
+        }
+    }
+    println!(
+        "{}",
+        style("----------------------------------").italic().dim()
+    );
 }
 
 pub fn ts_to_string(ts_secs: i64) -> String {

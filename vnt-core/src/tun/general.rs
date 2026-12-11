@@ -1,7 +1,5 @@
 use crate::context::config::DeviceMode;
 use crate::enhanced_tunnel::outbound::EnhancedOutbound;
-#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
-use crate::nat::NetInput;
 use crate::protocol::ip_packet_protocol::HEAD_LENGTH;
 use crate::protocol::transmission::TransmissionBytes;
 use crate::utils::task_control::{SubTask, TaskGroup};
@@ -41,6 +39,8 @@ struct DeviceState {
     tun_name: Option<String>,
     /// 当前已应用到网卡接口的隧道 DNS 服务器（主备顺序）。
     dns: Option<Vec<Ipv4Addr>>,
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+    dns_alias: Option<String>,
     #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
     ipv6_routes: Option<crate::system_subnet_routes::VirtualIpv6Routes>,
     /// 虚拟 IPv6 配置失败后跳过后续尝试，网卡重建后重新检测。
@@ -202,14 +202,21 @@ impl DeviceIOManager {
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
-    pub async fn apply_system_routes(&self, routes: Vec<NetInput>) {
+    pub(crate) async fn apply_system_route_plan(
+        &self,
+        plan: crate::system_subnet_routes::SystemRoutePlan,
+    ) -> crate::system_subnet_routes::SystemRouteSummary {
         let mut binding = self.applied_system_routes.lock().await;
         if binding.is_none() {
             let if_index = match self.device_if_index().await {
                 Ok(if_index) => if_index,
                 Err(error) => {
                     log::warn!("skip system routes, query device if_index failed: {error:#}");
-                    return;
+                    return crate::system_subnet_routes::SystemRouteSummary {
+                        enabled: plan.enabled,
+                        mode: if plan.enabled { "none" } else { "disabled" }.to_string(),
+                        ..Default::default()
+                    };
                 }
             };
             #[cfg(windows)]
@@ -232,14 +239,18 @@ impl DeviceIOManager {
                 Ok(reconciler) => *binding = Some(reconciler),
                 Err(error) => {
                     log::warn!("skip system routes, create route manager failed: {error:#}");
-                    return;
+                    return crate::system_subnet_routes::SystemRouteSummary {
+                        enabled: plan.enabled,
+                        mode: if plan.enabled { "none" } else { "disabled" }.to_string(),
+                        ..Default::default()
+                    };
                 }
             }
         }
         binding
             .as_mut()
             .expect("route reconciler initialized")
-            .apply(routes);
+            .apply_plan(plan)
     }
 
     #[cfg(not(target_os = "android"))]
@@ -401,17 +412,15 @@ impl DeviceIOManager {
         else {
             bail!("虚拟网卡尚未启动")
         };
-        #[cfg(windows)]
         let alias = task.device.name()?;
-        #[cfg(not(windows))]
-        let _ = task;
         apply_dns_update(&mut guard.dns, servers, || {
-            #[cfg(windows)]
-            apply_interface_dns(&alias, servers)?;
-            #[cfg(not(windows))]
-            log::debug!("当前平台暂不支持设置虚拟网卡接口 DNS，跳过（仅 Windows）");
-            Ok(())
+            crate::tun::dns::apply_interface_dns(&alias, servers)
         })?;
+        guard.dns_alias = if servers.is_empty() {
+            None
+        } else {
+            Some(alias)
+        };
         self.dns_update_pending.store(false, Ordering::Release);
         Ok(())
     }
@@ -668,6 +677,7 @@ fn device_creation_error_context(mode: DeviceMode, error: &io::Error) -> &'stati
     }
 }
 /// 仅缓存完整成功的 DNS 更新；失败可能已部分修改网卡，必须使旧缓存失效。
+/// 首次启动且配置为空时直接标记为空，不主动改动系统默认 DNS。
 #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
 fn apply_dns_update(
     applied: &mut Option<Vec<Ipv4Addr>>,
@@ -677,80 +687,26 @@ fn apply_dns_update(
     if applied.as_deref() == Some(servers) {
         return Ok(());
     }
+    if applied.is_none() && servers.is_empty() {
+        *applied = Some(Vec::new());
+        return Ok(());
+    }
     *applied = None;
     apply()?;
     *applied = Some(servers.to_vec());
     Ok(())
 }
 
-/// 向指定虚拟网卡应用隧道 DNS 服务器。按接口别名（网卡名）通过 `netsh`
-/// 设置该接口的静态 DNS 服务器列表：第 1 条为主用（`primary`），其余依次
-/// `add` 为备用。`servers` 为空表示清空接口 DNS（恢复按 DHCP/系统解析）。
-///
-/// 仅 Windows 实现（采用 netsh 而非 IP Helper API：winapi 0.3 未导出
-/// `SetInterfaceDnsSettings`，netsh 语义等价、随系统自带，无需额外依赖）。
-/// 其他平台不调用本函数：移动平台由宿主 VPN 接口（VpnService）配置 DNS，
-/// 其他桌面平台为无操作。
-#[cfg(windows)]
-fn apply_interface_dns(alias: &str, servers: &[Ipv4Addr]) -> anyhow::Result<()> {
-    if alias.trim().is_empty() {
-        anyhow::bail!("虚拟网卡名为空，无法设置接口 DNS");
-    }
-    apply_interface_dns_windows(alias, servers)
-}
-
-#[cfg(windows)]
-fn apply_interface_dns_windows(alias: &str, servers: &[Ipv4Addr]) -> anyhow::Result<()> {
-    use std::process::Command;
-
-    // 清空接口 DNS（无服务器时也走这里，恢复系统解析）。
-    let run = |args: &[&str]| -> anyhow::Result<()> {
-        let output = Command::new("netsh")
-            .args(args)
-            .output()
-            .map_err(|error| anyhow::anyhow!("执行 netsh 失败: {error}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            anyhow::bail!("netsh {args:?} 失败: {stdout}{stderr}");
+#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+impl Drop for DeviceState {
+    fn drop(&mut self) {
+        if let Some(alias) = self.dns_alias.take()
+            && self.dns.as_ref().is_some_and(|servers| !servers.is_empty())
+            && let Err(error) = crate::tun::dns::apply_interface_dns(&alias, &[])
+        {
+            log::warn!("退出时恢复虚拟网卡 {alias} DNS 失败: {error:#}");
         }
-        Ok(())
-    };
-
-    if servers.is_empty() {
-        // 恢复为 DHCP 自动获取的 DNS（清空静态配置）。
-        run(&["interface", "ip", "set", "dns", alias, "dhcp"])?;
-        return Ok(());
     }
-    // 不进行联网校验：DNS 对端可能尚未上线，地址格式已由配置层校验。
-    // 第一条：主用（会覆盖旧静态配置）。
-    run(&[
-        "interface",
-        "ip",
-        "set",
-        "dns",
-        alias,
-        "static",
-        &servers[0].to_string(),
-        "primary",
-        "validate=no",
-    ])?;
-    // 其余：追加为备用（index 递增）。
-    for (index, server) in servers.iter().enumerate().skip(1) {
-        run(&[
-            "interface",
-            "ip",
-            "add",
-            "dns",
-            alias,
-            &server.to_string(),
-            &format!("index={}", index + 1),
-            "validate=no",
-        ])?;
-    }
-    // 刷新 DNS 缓存（失败仅记录，不影响接口建立）。
-    let _ = Command::new("ipconfig").arg("/flushdns").output();
-    Ok(())
 }
 
 fn create(

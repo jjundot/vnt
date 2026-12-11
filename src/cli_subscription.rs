@@ -32,9 +32,21 @@ pub(crate) async fn run(
     );
     let mut ipc = IpcPublisher::new(ctrl_port, ipc_shutdown);
     ipc.publish(manager.api());
+    #[cfg(unix)]
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .context("install SIGTERM handler")?;
     loop {
+        #[cfg(unix)]
+        let terminate = sigterm.recv();
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<Option<()>>();
         tokio::select! {
             _ = shutdown.cancelled() => break,
+            _ = terminate => {
+                log::info!("SIGTERM received!");
+                break;
+            }
             result = tokio::signal::ctrl_c() => {
                 result.context("install Ctrl+C handler")?;
                 log::info!("Ctrl+c received!");

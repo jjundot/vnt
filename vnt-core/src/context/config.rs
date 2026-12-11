@@ -1,5 +1,5 @@
 use crate::crypto::PacketCrypto;
-use crate::nat::{NetInput, SubnetMapping};
+use crate::nat::{DirectRouteRule, NetInput, SubnetMapping};
 use crate::port_mapping::PortMapping;
 use crate::tls::verifier::CertValidationMode;
 #[cfg(not(feature = "dynamic-http"))]
@@ -552,6 +552,12 @@ pub struct Config {
     pub rtx: bool,
     pub fec: bool,
     pub input: Vec<NetInput>,
+    /// 直连分流规则（如 `geoip:cn` 或 IPv4 CIDR），命中规则自动走默认物理网关直连。
+    pub direct_route: Vec<DirectRouteRule>,
+    /// 自定义 `geoip:cn` 动态数据库上游 URL；留空使用内置默认公用地址。
+    pub geoip_url: Option<String>,
+    /// `geoip:cn` 动态数据库后台刷新间隔（小时），默认 24；设为 0 关闭定时刷新。
+    pub geoip_update_interval_hours: Option<u32>,
     pub subnet_mapping: Vec<SubnetMapping>,
     pub output: Vec<Ipv4Net>,
     pub auto_sync_subnet: bool,
@@ -719,6 +725,21 @@ impl Config {
         }
         insert_string_array(&mut table, "tunnel_addr", &self.tunnel_addr);
         insert_string_array(&mut table, "input", &self.input);
+        insert_string_array(&mut table, "direct_route", &self.direct_route);
+        if let Some(geoip_url) = self
+            .geoip_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        {
+            table.insert("geoip_url".into(), geoip_url.into());
+        }
+        if let Some(hours) = self.geoip_update_interval_hours {
+            table.insert(
+                "geoip_update_interval_hours".into(),
+                i64::from(hours).into(),
+            );
+        }
         insert_string_array(&mut table, "subnet_mapping", &self.subnet_mapping);
         insert_string_array(&mut table, "output", &self.output);
         insert_string_array(&mut table, "port_mapping", &self.port_mapping);
@@ -763,6 +784,15 @@ impl Config {
 
     pub fn normalize(&mut self) -> anyhow::Result<()> {
         self.check_turn_rules()?;
+        if let Some(url) = self
+            .geoip_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            && !http_get::is_http_url(url)
+        {
+            bail!("geoip_url 必须以 http:// 或 https:// 开头: '{url}'");
+        }
         self.check_tunnel_addr()?;
         let mut seen = HashSet::new();
         self.turn.retain(|rule| seen.insert(rule.clone()));
@@ -775,6 +805,15 @@ impl Config {
             }
         }
         self.punch_model = merged;
+        let mut seen_direct = HashSet::new();
+        self.direct_route
+            .retain(|rule| seen_direct.insert(rule.clone()));
+        self.geoip_url = self
+            .geoip_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned);
         crate::nat::subnet_mapping::normalize_and_validate(&mut self.subnet_mapping, &self.output)?;
         Ok(())
     }
@@ -875,6 +914,15 @@ impl Config {
             }
         }
         self.check_turn_rules()?;
+        if let Some(url) = self
+            .geoip_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            && !http_get::is_http_url(url)
+        {
+            bail!("geoip_url 必须以 http:// 或 https:// 开头: '{url}'");
+        }
 
         if self.network_code.len() > MAX_NETWORK_CODE_LEN {
             bail!(
