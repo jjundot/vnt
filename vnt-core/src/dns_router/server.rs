@@ -3,13 +3,14 @@ use crate::dns_router::rules::{DomainRuleClass, DomainRules, is_bogus_or_non_pub
 use crate::dns_router::wire::{self, ParsedQuery, QTYPE_A, QTYPE_AAAA, RCODE_NOERROR, RCODE_SERVFAIL};
 use crate::dns_router::{DnsRouterMode, SplitDnsStats};
 use crate::geoip::GeoIpManager;
+use crate::utils::atomic64::AtomicU64;
 use arc_swap::ArcSwap;
 use ipnet::Ipv4Net;
 use rustp2p_core::socket::LocalInterface;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
