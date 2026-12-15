@@ -419,6 +419,27 @@ pub fn print_route_status(status: RouteStatus) {
             status.tunnel_dns_routed.join(", ")
         );
     }
+    if !status.lan_direct_src.is_empty() {
+        println!(
+            "{:24}{}",
+            key_style("LAN Direct Bypass:"),
+            status.lan_direct_src.join(", ")
+        );
+    }
+    if !status.lan_proxy_src.is_empty() {
+        println!(
+            "{:24}{}",
+            key_style("LAN Proxy Whitelist:"),
+            status.lan_proxy_src.join(", ")
+        );
+    }
+    if !status.lan_proxy_ifaces.is_empty() {
+        println!(
+            "{:24}{}",
+            key_style("LAN Proxy Ifaces:"),
+            status.lan_proxy_ifaces.join(", ")
+        );
+    }
     if !status.geoip_enabled {
         println!("{:24}{}", key_style("GeoIP (cn):"), style("Disabled").dim());
     } else if let Some(geoip) = status.geoip {

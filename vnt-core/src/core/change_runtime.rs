@@ -54,6 +54,9 @@ impl NetworkManager {
             || change.config.domestic_dns != self.config.domestic_dns
             || change.config.overseas_dns != self.config.overseas_dns
             || change.config.dns_listen != self.config.dns_listen
+            || change.config.lan_direct_src != self.config.lan_direct_src
+            || change.config.lan_proxy_src != self.config.lan_proxy_src
+            || change.config.lan_proxy_ifaces != self.config.lan_proxy_ifaces
             || change.config.geoip_url != self.config.geoip_url
             || change.config.geoip_update_interval_hours != self.config.geoip_update_interval_hours
             || normalized_routes(self.app_state.subnet_route.applied_routes())
@@ -284,6 +287,9 @@ impl NetworkManager {
                     domestic_dns: change.config.domestic_dns.clone(),
                     overseas_dns: change.config.overseas_dns.clone(),
                     dns_listen: change.config.dns_listen,
+                    lan_direct_src: change.config.lan_direct_src.clone(),
+                    lan_proxy_src: change.config.lan_proxy_src.clone(),
+                    lan_proxy_ifaces: change.config.lan_proxy_ifaces.clone(),
                     virtual_ip,
                     virtual_network,
                     server_addrs: self.config.server_addr.clone(),
@@ -663,6 +669,9 @@ impl NetworkManager {
         self.config.domestic_dns = change.config.domestic_dns.clone();
         self.config.overseas_dns = change.config.overseas_dns.clone();
         self.config.dns_listen = change.config.dns_listen;
+        self.config.lan_direct_src = change.config.lan_direct_src.clone();
+        self.config.lan_proxy_src = change.config.lan_proxy_src.clone();
+        self.config.lan_proxy_ifaces = change.config.lan_proxy_ifaces.clone();
         self.config.direct_route = change.config.direct_route.clone();
         self.config.geoip_url = change.config.geoip_url.clone();
         self.config.geoip_update_interval_hours = change.config.geoip_update_interval_hours;

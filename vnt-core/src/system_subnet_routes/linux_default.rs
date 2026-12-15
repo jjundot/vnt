@@ -6,8 +6,17 @@ use std::process::{Command, Output, Stdio};
 
 pub(crate) const TRANSPORT_MARK: u32 = 0x564e5400;
 const TABLE: &str = "40226";
+const DIRECT_SRC_PRIORITY: &str = "30223";
 const MAIN_PRIORITY: &str = "30224";
 const TUNNEL_PRIORITY: &str = "30225";
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct ClientPolicySpec {
+    pub lan_direct_src: Vec<Ipv4Net>,
+    pub lan_proxy_src: Vec<Ipv4Net>,
+    pub lan_proxy_ifaces: Vec<String>,
+    pub local_forced_tunnel_dns: Vec<Ipv4Net>,
+}
 
 /// Owns only entries successfully added by this instance. Rules are removed
 /// before the table is flushed so a subsequent instance can claim it safely
@@ -18,13 +27,13 @@ pub(super) struct DefaultRoute {
     installed: Vec<Entry>,
     installed_throw: HashSet<Ipv4Net>,
     installed_forced_tunnel: HashSet<Ipv4Net>,
+    installed_policy_rules: Vec<Vec<String>>,
 }
 
 #[derive(Clone, Copy)]
 enum Entry {
     Route,
     MainRule,
-    TunnelRule,
 }
 
 impl DefaultRoute {
@@ -33,15 +42,64 @@ impl DefaultRoute {
         let mut route = Self {
             gateway,
             if_index,
-            installed: Vec::with_capacity(3),
+            installed: Vec::with_capacity(2),
             installed_throw: HashSet::new(),
             installed_forced_tunnel: HashSet::new(),
+            installed_policy_rules: Vec::new(),
         };
-        for entry in [Entry::Route, Entry::MainRule, Entry::TunnelRule] {
+        for entry in [Entry::Route, Entry::MainRule] {
             route.apply(entry, "add")?;
             route.installed.push(entry);
         }
+        // Install default catch-all tunnel rule initially; `reconcile_client_policy`
+        // refines it immediately if LAN source/interface filters are configured.
+        route.reconcile_client_policy(&ClientPolicySpec::default())?;
         Ok(route)
+    }
+
+    pub(super) fn reconcile_client_policy(&mut self, spec: &ClientPolicySpec) -> io::Result<()> {
+        let desired = build_desired_policy_rules(spec);
+        if desired == self.installed_policy_rules {
+            return Ok(());
+        }
+        let existing_set: HashSet<&Vec<String>> = self.installed_policy_rules.iter().collect();
+        let desired_set: HashSet<&Vec<String>> = desired.iter().collect();
+
+        // Add newly required rules before removing old ones to avoid any routing gap.
+        let mut added_now: Vec<Vec<String>> = Vec::new();
+        for rule_args in &desired {
+            if !existing_set.contains(rule_args) {
+                let mut cmd = Vec::with_capacity(rule_args.len() + 2);
+                cmd.push("rule");
+                cmd.push("add");
+                cmd.extend(rule_args.iter().map(String::as_str));
+                if let Err(error) = run(&cmd) {
+                    // Roll back rules added in this batch on failure.
+                    for rollback in added_now {
+                        let mut del_cmd = vec!["rule", "del"];
+                        del_cmd.extend(rollback.iter().map(String::as_str));
+                        let _ = run(&del_cmd);
+                    }
+                    return Err(error);
+                }
+                added_now.push(rule_args.clone());
+            }
+        }
+
+        for old_args in &self.installed_policy_rules {
+            if !desired_set.contains(old_args) {
+                let mut cmd = Vec::with_capacity(old_args.len() + 2);
+                cmd.push("rule");
+                cmd.push("del");
+                cmd.extend(old_args.iter().map(String::as_str));
+                if let Err(error) = run(&cmd) {
+                    log::warn!("cannot remove stale VNT policy rule {old_args:?}: {error}");
+                }
+            }
+        }
+
+        self.installed_policy_rules = desired;
+        Ok(())
     }
 
     pub(super) fn gateway(&self) -> Ipv4Addr {
@@ -143,20 +201,6 @@ impl DefaultRoute {
                     "0",
                 ])?;
             }
-            Entry::TunnelRule => {
-                let mark = format!("{TRANSPORT_MARK:#x}");
-                run(&[
-                    "rule",
-                    operation,
-                    "priority",
-                    TUNNEL_PRIORITY,
-                    "not",
-                    "fwmark",
-                    &mark,
-                    "lookup",
-                    TABLE,
-                ])?;
-            }
         }
         Ok(())
     }
@@ -164,8 +208,17 @@ impl DefaultRoute {
 
 impl Drop for DefaultRoute {
     fn drop(&mut self) {
-        // Remove rules first so traffic immediately returns to the main table,
+        // Remove policy rules first so traffic immediately returns to the main table,
         // then flush the entire isolated table in a single O(1) kernel call.
+        for rule_args in self.installed_policy_rules.drain(..).rev() {
+            let mut cmd = Vec::with_capacity(rule_args.len() + 2);
+            cmd.push("rule");
+            cmd.push("del");
+            cmd.extend(rule_args.iter().map(String::as_str));
+            if let Err(error) = run(&cmd) {
+                log::warn!("cannot remove VNT policy rule {rule_args:?}: {error}");
+            }
+        }
         while let Some(entry) = self.installed.pop() {
             match entry {
                 Entry::Route => {
@@ -174,7 +227,7 @@ impl Drop for DefaultRoute {
                         let _ = self.apply(Entry::Route, "del");
                     }
                 }
-                Entry::MainRule | Entry::TunnelRule => {
+                Entry::MainRule => {
                     if let Err(error) = self.apply(entry, "del") {
                         log::warn!("cannot remove VNT default route rule: {error}");
                     }
@@ -184,47 +237,148 @@ impl Drop for DefaultRoute {
     }
 }
 
-/// Removes stale VNT policy rules (`priority 30224/30225` matching VNT's table/mark)
-/// and flushes VNT's dedicated routing table `40226`. Safe to invoke even if no
-/// VNT routes are currently installed.
+/// Builds the exact deterministic list of `ip -4 rule add ...` arguments for
+/// LAN client exclusion (`30223`), LAN source/interface whitelist (`30225`),
+/// and local host overseas-DNS routing protection (`iif lo to <dns>/32`).
+fn build_desired_policy_rules(spec: &ClientPolicySpec) -> Vec<Vec<String>> {
+    let mark = format!("{TRANSPORT_MARK:#x}");
+    let mut rules = Vec::new();
+
+    // 1. Explicit direct-only LAN source CIDRs (blacklist): bypass table 40226.
+    for net in &spec.lan_direct_src {
+        let cidr = net.trunc().to_string();
+        rules.push(vec![
+            "priority".into(),
+            DIRECT_SRC_PRIORITY.into(),
+            "from".into(),
+            cidr,
+            "lookup".into(),
+            "main".into(),
+        ]);
+    }
+
+    // 2. Tunnel routing rules at priority 30225.
+    let has_src = !spec.lan_proxy_src.is_empty();
+    let has_ifaces = !spec.lan_proxy_ifaces.is_empty();
+    match (has_src, has_ifaces) {
+        (false, false) => {
+            rules.push(vec![
+                "priority".into(),
+                TUNNEL_PRIORITY.into(),
+                "not".into(),
+                "fwmark".into(),
+                mark,
+                "lookup".into(),
+                TABLE.into(),
+            ]);
+        }
+        (true, false) => {
+            for net in &spec.lan_proxy_src {
+                rules.push(vec![
+                    "priority".into(),
+                    TUNNEL_PRIORITY.into(),
+                    "from".into(),
+                    net.trunc().to_string(),
+                    "not".into(),
+                    "fwmark".into(),
+                    mark.clone(),
+                    "lookup".into(),
+                    TABLE.into(),
+                ]);
+            }
+            push_local_dns_tunnel_rules(&mut rules, &spec.local_forced_tunnel_dns, &mark);
+        }
+        (false, true) => {
+            for iface in &spec.lan_proxy_ifaces {
+                rules.push(vec![
+                    "priority".into(),
+                    TUNNEL_PRIORITY.into(),
+                    "iif".into(),
+                    iface.clone(),
+                    "not".into(),
+                    "fwmark".into(),
+                    mark.clone(),
+                    "lookup".into(),
+                    TABLE.into(),
+                ]);
+            }
+            push_local_dns_tunnel_rules(&mut rules, &spec.local_forced_tunnel_dns, &mark);
+        }
+        (true, true) => {
+            for iface in &spec.lan_proxy_ifaces {
+                for net in &spec.lan_proxy_src {
+                    rules.push(vec![
+                        "priority".into(),
+                        TUNNEL_PRIORITY.into(),
+                        "iif".into(),
+                        iface.clone(),
+                        "from".into(),
+                        net.trunc().to_string(),
+                        "not".into(),
+                        "fwmark".into(),
+                        mark.clone(),
+                        "lookup".into(),
+                        TABLE.into(),
+                    ]);
+                }
+            }
+            push_local_dns_tunnel_rules(&mut rules, &spec.local_forced_tunnel_dns, &mark);
+        }
+    }
+
+    rules
+}
+
+fn push_local_dns_tunnel_rules(rules: &mut Vec<Vec<String>>, dns_cidrs: &[Ipv4Net], mark: &str) {
+    // When LAN forwarding is restricted to a whitelist or macvlan interface,
+    // ensure locally originated overseas DNS queries from VNT's built-in split DNS
+    // (`iif lo`) still enter table 40226 instead of leaking to the physical WAN.
+    for net in dns_cidrs {
+        rules.push(vec![
+            "priority".into(),
+            TUNNEL_PRIORITY.into(),
+            "iif".into(),
+            "lo".into(),
+            "to".into(),
+            net.trunc().to_string(),
+            "not".into(),
+            "fwmark".into(),
+            mark.to_owned(),
+            "lookup".into(),
+            TABLE.into(),
+        ]);
+    }
+}
+
+/// Removes stale VNT policy rules (`priority 30223/30224/30225` matching VNT's
+/// table/mark/direct-src rules) and flushes VNT's dedicated routing table `40226`.
+/// Safe to invoke even if no VNT routes are currently installed.
 pub(crate) fn cleanup_stale_policy_routes() -> io::Result<usize> {
     let mut cleaned = 0usize;
     let rules = run(&["rule", "show"])?;
     let rules = String::from_utf8_lossy(&rules.stdout);
-    let mark = format!("{TRANSPORT_MARK:#x}");
 
-    let mut remove_tunnel_rule = false;
-    let mut remove_main_rule = false;
+    let mut direct_src_count = 0usize;
+    let mut main_count = 0usize;
+    let mut tunnel_count = 0usize;
     for rule in rules.lines() {
-        let priority = rule.split_once(':').map(|(priority, _)| priority.trim());
-        if priority == Some(TUNNEL_PRIORITY)
-            && (rule.split_ascii_whitespace().any(|field| field == TABLE)
-                || has_transport_mark(rule))
-        {
-            remove_tunnel_rule = true;
-        }
-        if priority == Some(MAIN_PRIORITY) && rule.contains("suppress_prefixlength 0") {
-            remove_main_rule = true;
+        if is_vnt_direct_src_rule(rule) {
+            direct_src_count += 1;
+        } else if is_vnt_main_rule(rule) {
+            main_count += 1;
+        } else if is_vnt_tunnel_rule(rule) {
+            tunnel_count += 1;
         }
     }
-    if remove_tunnel_rule
-        && run(&[
-            "rule",
-            "del",
-            "priority",
-            TUNNEL_PRIORITY,
-            "not",
-            "fwmark",
-            &mark,
-            "lookup",
-            TABLE,
-        ])
-        .is_ok()
-    {
-        cleaned += 1;
+    for _ in 0..tunnel_count {
+        if run(&["rule", "del", "priority", TUNNEL_PRIORITY, "lookup", TABLE]).is_ok() {
+            cleaned += 1;
+        } else {
+            break;
+        }
     }
-    if remove_main_rule
-        && run(&[
+    for _ in 0..main_count {
+        if run(&[
             "rule",
             "del",
             "priority",
@@ -235,8 +389,27 @@ pub(crate) fn cleanup_stale_policy_routes() -> io::Result<usize> {
             "0",
         ])
         .is_ok()
-    {
-        cleaned += 1;
+        {
+            cleaned += 1;
+        } else {
+            break;
+        }
+    }
+    for _ in 0..direct_src_count {
+        if run(&[
+            "rule",
+            "del",
+            "priority",
+            DIRECT_SRC_PRIORITY,
+            "lookup",
+            "main",
+        ])
+        .is_ok()
+        {
+            cleaned += 1;
+        } else {
+            break;
+        }
     }
 
     let table = command(&["route", "show", "table", TABLE])?;
@@ -311,6 +484,11 @@ enum PolicyResourceState {
     Conflict,
 }
 
+fn is_vnt_direct_src_rule(rule: &str) -> bool {
+    let priority = rule.split_once(':').map(|(p, _)| p.trim());
+    priority == Some(DIRECT_SRC_PRIORITY) && rule.contains("from ") && rule.contains("lookup main")
+}
+
 fn is_vnt_main_rule(rule: &str) -> bool {
     let priority = rule.split_once(':').map(|(p, _)| p.trim());
     priority == Some(MAIN_PRIORITY)
@@ -330,13 +508,15 @@ fn classify_policy_resources(rules_output: &str, table_output: &str) -> PolicyRe
     let mut saw_vnt_rule = false;
     for rule in rules_output.lines() {
         let priority = rule.split_once(':').map(|(p, _)| p.trim());
-        let conflicts = matches!(priority, Some(MAIN_PRIORITY | TUNNEL_PRIORITY))
-            || rule.split_ascii_whitespace().any(|field| field == TABLE)
+        let conflicts = matches!(
+            priority,
+            Some(DIRECT_SRC_PRIORITY | MAIN_PRIORITY | TUNNEL_PRIORITY)
+        ) || rule.split_ascii_whitespace().any(|field| field == TABLE)
             || has_transport_mark(rule);
         if !conflicts {
             continue;
         }
-        if is_vnt_main_rule(rule) || is_vnt_tunnel_rule(rule) {
+        if is_vnt_direct_src_rule(rule) || is_vnt_main_rule(rule) || is_vnt_tunnel_rule(rule) {
             saw_vnt_rule = true;
         } else {
             return PolicyResourceState::Conflict;
@@ -572,5 +752,49 @@ mod tests {
         reconciler.apply(vec![input(1)]);
         drop(reconciler);
         assert_eq!(selected_route(peer, None)["dev"], "uplink");
+    }
+
+    #[test]
+    fn builds_lan_source_and_iif_policy_rules_with_local_dns_protection() {
+        let default_rules = build_desired_policy_rules(&ClientPolicySpec::default());
+        assert_eq!(default_rules.len(), 1);
+        assert_eq!(default_rules[0][1], TUNNEL_PRIORITY);
+        assert!(default_rules[0].contains(&"40226".to_string()));
+
+        // Blacklist + macvlan iif whitelist + local overseas DNS protection.
+        let spec = ClientPolicySpec {
+            lan_direct_src: vec!["192.168.60.10/32".parse().unwrap()],
+            lan_proxy_src: vec![],
+            lan_proxy_ifaces: vec!["vnt_lan".into()],
+            local_forced_tunnel_dns: vec!["1.1.1.1/32".parse().unwrap()],
+        };
+        let rules = build_desired_policy_rules(&spec);
+        assert_eq!(rules.len(), 3);
+        assert_eq!(
+            rules[0],
+            vec!["priority", "30223", "from", "192.168.60.10/32", "lookup", "main"]
+        );
+        assert_eq!(
+            rules[1],
+            vec!["priority", "30225", "iif", "vnt_lan", "not", "fwmark", "0x564e5400", "lookup", "40226"]
+        );
+        assert_eq!(
+            rules[2],
+            vec!["priority", "30225", "iif", "lo", "to", "1.1.1.1/32", "not", "fwmark", "0x564e5400", "lookup", "40226"]
+        );
+
+        // Stale leftover detection should recognize 30223 + multi-30225 rules.
+        let sample_rules = "\
+0:\tfrom all lookup local
+30223:\tfrom 192.168.60.10 lookup main
+30224:\tfrom all lookup main suppress_prefixlength 0
+30225:\tfrom all iif vnt_lan not fwmark 0x564e5400 lookup 40226
+30225:\tfrom all to 1.1.1.1 iif lo not fwmark 0x564e5400 lookup 40226
+32766:\tfrom all lookup main
+";
+        assert_eq!(
+            classify_policy_resources(sample_rules, ""),
+            PolicyResourceState::StaleVntLeftover
+        );
     }
 }

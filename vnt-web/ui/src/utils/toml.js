@@ -19,6 +19,9 @@ export const emptyFormData = () => ({
   domestic_dns: [],
   overseas_dns: [],
   dns_listen: "",
+  lan_direct_src: [],
+  lan_proxy_src: [],
+  lan_proxy_ifaces: [],
   rtx: false,
   fec: false,
   compress: false,
@@ -119,7 +122,16 @@ const formValue = (key, form) => {
   if (key === "cert_mode" && value === "finger") return `finger:${form.fingerprint}`;
   if (Array.isArray(value)) {
     const items = value.map((item) => item.trim()).filter(Boolean);
-    if ((key === "domestic_dns" || key === "overseas_dns") && items.length === 0) return undefined;
+    if (
+      (key === "domestic_dns" ||
+        key === "overseas_dns" ||
+        key === "lan_direct_src" ||
+        key === "lan_proxy_src" ||
+        key === "lan_proxy_ifaces") &&
+      items.length === 0
+    ) {
+      return undefined;
+    }
     return items;
   }
   return value === "" || value === null ? undefined : value;
@@ -240,6 +252,15 @@ server = ["tcp://1.2.3.4:29872"]
 
 # 可选本地分流 DNS 监听地址（留空自动虚拟网卡 IP:53，OpenWrt 可设 127.0.0.1:5353）
 # dns_listen = "127.0.0.1:5353"
+
+# 局域网客户端直连排除源 IP/CIDR（黑名单：如 NAS/下载机强制直连，且 DNS 走国内）
+# lan_direct_src = ["192.168.60.10", "192.168.60.128/25"]
+
+# 局域网客户端仅代理白名单源 IP/CIDR（非空时仅命中设备走 VNT 分流，其余默认直连）
+# lan_proxy_src = ["192.168.60.100/30"]
+
+# Linux/OpenWrt 可选入接口白名单（如 macvlan 接口名，仅该接口进来的流量走 VNT 分流）
+# lan_proxy_ifaces = ["vnt_lan"]
 
 # geoip:cn 动态数据库上游 URL（默认动态拉取与缓存，更新失败自动回退内置预置库）
 # geoip_url = "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/cn.txt"

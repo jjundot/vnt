@@ -65,6 +65,12 @@ pub struct FileConfig {
     pub overseas_dns: Option<Vec<String>>,
     /// 可选本地分流 DNS 监听地址
     pub dns_listen: Option<SocketAddr>,
+    /// 局域网客户端直连排除源 IP/CIDR（黑名单）
+    pub lan_direct_src: Option<Vec<String>>,
+    /// 局域网客户端仅代理白名单源 IP/CIDR
+    pub lan_proxy_src: Option<Vec<String>>,
+    /// Linux/OpenWrt 可选入接口白名单（如 macvlan 接口）
+    pub lan_proxy_ifaces: Option<Vec<String>>,
     pub ctrl_port: Option<u16>,
     pub port_mapping: Option<Vec<String>>,
     pub allow_mapping: Option<bool>,
@@ -150,6 +156,9 @@ impl FileConfig {
             domestic_dns,
             overseas_dns,
             dns_listen,
+            lan_direct_src,
+            lan_proxy_src,
+            lan_proxy_ifaces,
             ctrl_port,
             port_mapping,
             allow_mapping,
@@ -300,6 +309,15 @@ pub struct Args {
     /// 本地分流 DNS 监听地址（默认自动虚拟网卡 IP:53，如 127.0.0.1:5353 对接 dnsmasq）
     #[clap(long)]
     pub dns_listen: Option<SocketAddr>,
+    /// 局域网直连排除源 IP/CIDR（可重复指定，命中设备强制直连且 DNS 走国内）
+    #[clap(long)]
+    pub lan_direct_src: Vec<String>,
+    /// 局域网仅代理白名单源 IP/CIDR（可重复指定，非空时仅命中设备走 VNT 分流）
+    #[clap(long)]
+    pub lan_proxy_src: Vec<String>,
+    /// Linux/OpenWrt 入接口白名单（可重复指定，如 macvlan 接口名，仅该接口流量走 VNT 分流）
+    #[clap(long)]
+    pub lan_proxy_ifaces: Vec<String>,
     /// 自定义 geoip:cn 动态数据库上游 URL（留空使用内置默认公用地址）
     #[clap(long)]
     pub geoip_url: Option<String>,
@@ -557,6 +575,27 @@ fn build_from_args_and_file(args: Args, file: FileConfig) -> anyhow::Result<(Con
             },
         )?,
         dns_listen: args.dns_listen.or(file.dns_listen),
+        lan_direct_src: parse_lan_sources(
+            if args.lan_direct_src.is_empty() {
+                file.lan_direct_src.clone().unwrap_or_default()
+            } else {
+                args.lan_direct_src.clone()
+            },
+        )?,
+        lan_proxy_src: parse_lan_sources(
+            if args.lan_proxy_src.is_empty() {
+                file.lan_proxy_src.clone().unwrap_or_default()
+            } else {
+                args.lan_proxy_src.clone()
+            },
+        )?,
+        lan_proxy_ifaces: parse_lan_ifaces(
+            if args.lan_proxy_ifaces.is_empty() {
+                file.lan_proxy_ifaces.clone().unwrap_or_default()
+            } else {
+                args.lan_proxy_ifaces.clone()
+            },
+        )?,
         port_mapping,
         allow_port_mapping: args.allow_mapping || file.allow_mapping.unwrap_or(false),
         allow_reverse_proxy: args.allow_reverse_proxy || file.allow_reverse_proxy.unwrap_or(false),
@@ -620,6 +659,9 @@ fn build_from_args_only(args: Args) -> anyhow::Result<(Config, CtrlConfig)> {
         domestic_dns: parse_dns_servers(args.domestic_dns.clone())?,
         overseas_dns: parse_dns_servers(args.overseas_dns.clone())?,
         dns_listen: args.dns_listen,
+        lan_direct_src: parse_lan_sources(args.lan_direct_src.clone())?,
+        lan_proxy_src: parse_lan_sources(args.lan_proxy_src.clone())?,
+        lan_proxy_ifaces: parse_lan_ifaces(args.lan_proxy_ifaces.clone())?,
         port_mapping: args.port_mapping,
         allow_port_mapping: args.allow_mapping,
         allow_reverse_proxy: args.allow_reverse_proxy,
@@ -695,6 +737,9 @@ fn build_from_file_only(file: FileConfig) -> anyhow::Result<(Config, CtrlConfig)
         domestic_dns: parse_dns_servers(file.domestic_dns.clone().unwrap_or_default())?,
         overseas_dns: parse_dns_servers(file.overseas_dns.clone().unwrap_or_default())?,
         dns_listen: file.dns_listen,
+        lan_direct_src: parse_lan_sources(file.lan_direct_src.clone().unwrap_or_default())?,
+        lan_proxy_src: parse_lan_sources(file.lan_proxy_src.clone().unwrap_or_default())?,
+        lan_proxy_ifaces: parse_lan_ifaces(file.lan_proxy_ifaces.clone().unwrap_or_default())?,
         port_mapping,
         allow_port_mapping: file.allow_mapping.unwrap_or(false),
         allow_reverse_proxy: file.allow_reverse_proxy.unwrap_or(false),
@@ -735,6 +780,34 @@ fn parse_dns_servers(values: Vec<String>) -> anyhow::Result<Vec<std::net::Ipv4Ad
         servers.push(ip);
     }
     Ok(servers)
+}
+
+fn parse_lan_sources(values: Vec<String>) -> anyhow::Result<Vec<Ipv4Net>> {
+    let mut nets = Vec::with_capacity(values.len());
+    for raw in values {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let net = vnt_core::dns_router::parse_lan_source_cidr(trimmed)
+            .map_err(anyhow::Error::msg)?;
+        nets.push(net);
+    }
+    Ok(nets)
+}
+
+fn parse_lan_ifaces(values: Vec<String>) -> anyhow::Result<Vec<String>> {
+    let mut ifaces = Vec::with_capacity(values.len());
+    for raw in values {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let iface = vnt_core::dns_router::validate_lan_iface_name(trimmed)
+            .map_err(anyhow::Error::msg)?;
+        ifaces.push(iface);
+    }
+    Ok(ifaces)
 }
 
 fn resolve_tunnel_binding(
@@ -847,6 +920,15 @@ server = ["{example_protocol}://1.2.3.4:29872"]
 
 # 可选本地分流 DNS 监听地址（默认自动绑定虚拟网卡 IP:53，如 127.0.0.1:5353 对接 dnsmasq）
 # dns_listen = "127.0.0.1:5353"
+
+# 局域网客户端直连排除源 IP/CIDR（黑名单：NAS/下载机等强制直连物理口且 DNS 走国内）
+# lan_direct_src = ["192.168.60.10", "192.168.60.128/25"]
+
+# 局域网客户端仅代理白名单源 IP/CIDR（非空时仅命中设备走 VNT 分流，其余 LAN 设备默认直连）
+# lan_proxy_src = ["192.168.60.100/30"]
+
+# Linux/OpenWrt 可选入接口白名单（配合 OpenWrt macvlan 双网关，仅指定接口进入 VNT 分流）
+# lan_proxy_ifaces = ["vnt_lan"]
 
 # geoip:cn 动态数据库上游 URL（默认优先动态拉取与缓存，失败自动回退内置预置库）
 # geoip_url = "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/cn.txt"

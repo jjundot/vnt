@@ -33,6 +33,9 @@ pub struct RouteControlStatus {
     pub installed_system_route_count: usize,
     pub dns_servers: Vec<Ipv4Addr>,
     pub tunnel_dns_routed: Vec<Ipv4Addr>,
+    pub lan_direct_src: Vec<Ipv4Net>,
+    pub lan_proxy_src: Vec<Ipv4Net>,
+    pub lan_proxy_ifaces: Vec<String>,
     pub geoip: GeoIpStatus,
     pub split_dns: SplitDnsStats,
 }
@@ -46,6 +49,9 @@ pub(crate) struct RouteApplyConfig {
     pub domestic_dns: Vec<Ipv4Addr>,
     pub overseas_dns: Vec<Ipv4Addr>,
     pub dns_listen: Option<SocketAddr>,
+    pub lan_direct_src: Vec<Ipv4Net>,
+    pub lan_proxy_src: Vec<Ipv4Net>,
+    pub lan_proxy_ifaces: Vec<String>,
     pub virtual_ip: Option<Ipv4Addr>,
     pub virtual_network: Option<Ipv4Net>,
     pub server_addrs: Vec<ProtocolAddress>,
@@ -63,6 +69,9 @@ struct RouteSnapshot {
     domestic_dns: Vec<Ipv4Addr>,
     overseas_dns: Vec<Ipv4Addr>,
     dns_listen: Option<SocketAddr>,
+    lan_direct_src: Vec<Ipv4Net>,
+    lan_proxy_src: Vec<Ipv4Net>,
+    lan_proxy_ifaces: Vec<String>,
     #[cfg_attr(any(target_os = "android", target_os = "ios", target_os = "tvos"), allow(dead_code))]
     virtual_ip: Option<Ipv4Addr>,
     #[cfg_attr(any(target_os = "android", target_os = "ios", target_os = "tvos"), allow(dead_code))]
@@ -232,6 +241,9 @@ impl RouteController {
         state.domestic_dns = cfg.domestic_dns;
         state.overseas_dns = cfg.overseas_dns;
         state.dns_listen = cfg.dns_listen;
+        state.lan_direct_src = cfg.lan_direct_src;
+        state.lan_proxy_src = cfg.lan_proxy_src;
+        state.lan_proxy_ifaces = cfg.lan_proxy_ifaces;
         state.virtual_ip = cfg.virtual_ip;
         state.virtual_network = cfg.virtual_network;
         state.protected_server_ips = protected_server_ips;
@@ -340,6 +352,8 @@ impl RouteController {
             overseas_dns,
             physical_interface: self.inner.physical_interface.clone(),
             tunnel_local_ip: state.virtual_ip,
+            lan_direct_src: state.lan_direct_src.clone(),
+            lan_proxy_src: state.lan_proxy_src.clone(),
         };
 
         // Reuse existing listener if already bound on a compatible address.
@@ -420,6 +434,9 @@ impl RouteController {
                 tunnel_dns: plan_tunnel_dns.clone(),
                 virtual_network: state.virtual_network,
                 protected_server_ips: state.protected_server_ips.clone(),
+                lan_direct_src: state.lan_direct_src.clone(),
+                lan_proxy_src: state.lan_proxy_src.clone(),
+                lan_proxy_ifaces: state.lan_proxy_ifaces.clone(),
             };
             let summary = self.inner.device_io.apply_system_route_plan(plan).await;
 
@@ -437,7 +454,11 @@ impl RouteController {
             } else if let Some(addr) = listen_addr {
                 if addr.port() == 53 {
                     match addr.ip() {
-                        IpAddr::V4(v4) => vec![v4],
+                        IpAddr::V4(v4) if !v4.is_unspecified() => vec![v4],
+                        IpAddr::V4(_) => state
+                            .virtual_ip
+                            .map(|ip| vec![ip])
+                            .unwrap_or_else(|| vec![Ipv4Addr::LOCALHOST]),
                         IpAddr::V6(_) => Vec::new(),
                     }
                 } else {
@@ -524,6 +545,9 @@ impl RouteController {
             cached.installed_system_route_count = summary.installed_system_route_count;
             cached.dns_servers = effective_os_dns;
             cached.tunnel_dns_routed = summary.tunnel_dns_routed;
+            cached.lan_direct_src = state.lan_direct_src.clone();
+            cached.lan_proxy_src = state.lan_proxy_src.clone();
+            cached.lan_proxy_ifaces = state.lan_proxy_ifaces.clone();
             cached.geoip = self.inner.geoip.status();
             cached.split_dns = split_dns_stats;
         }
@@ -539,6 +563,9 @@ impl RouteController {
             cached.installed_system_route_count = summary.4;
             cached.dns_servers = effective_os_dns;
             cached.tunnel_dns_routed = summary.5;
+            cached.lan_direct_src = state.lan_direct_src.clone();
+            cached.lan_proxy_src = state.lan_proxy_src.clone();
+            cached.lan_proxy_ifaces = state.lan_proxy_ifaces.clone();
             cached.geoip = self.inner.geoip.status();
             cached.split_dns = split_dns_stats;
         }

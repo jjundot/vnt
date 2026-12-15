@@ -4,6 +4,7 @@ pub mod rules;
 pub(crate) mod server;
 pub mod wire;
 
+use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
 use std::fmt::{self, Display, Formatter};
 use std::net::Ipv4Addr;
@@ -118,4 +119,43 @@ pub fn effective_overseas_dns(configured: &[Ipv4Addr], legacy_dns: &[Ipv4Addr]) 
     } else {
         DEFAULT_OVERSEAS_DNS.to_vec()
     }
+}
+
+/// Parses an IPv4 CIDR (e.g. `192.168.60.0/24`) or a single host IPv4
+/// (e.g. `192.168.60.10`, normalized to `/32`). Rejects `0.0.0.0/0`.
+pub fn parse_lan_source_cidr(raw: &str) -> Result<Ipv4Net, String> {
+    let trimmed = raw.trim();
+    if trimmed.contains('/') {
+        let net = Ipv4Net::from_str(trimmed)
+            .map_err(|error| format!("局域网源网段格式错误 '{trimmed}': {error}"))?
+            .trunc();
+        if net.prefix_len() == 0 {
+            return Err("局域网源网段不允许填写 0.0.0.0/0".to_string());
+        }
+        return Ok(net);
+    }
+    if let Ok(ip) = Ipv4Addr::from_str(trimmed) {
+        return Ok(Ipv4Net::new_assert(ip, 32));
+    }
+    Err(format!(
+        "无效的局域网源 IP/CIDR '{trimmed}'，示例: 192.168.60.10 或 192.168.60.128/25"
+    ))
+}
+
+/// Validates a Linux network interface name for `ip rule iif <iface>` (IFNAMSIZ <= 15,
+/// restricted to safe interface characters to avoid shell/batch ambiguity).
+pub fn validate_lan_iface_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 15 {
+        return Err(format!("无效的入接口名称 '{trimmed}'（长度需为 1–15 字符）"));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(format!(
+            "无效的入接口名称 '{trimmed}'（仅允许字母、数字及 - _ . :）"
+        ));
+    }
+    Ok(trimmed.to_owned())
 }

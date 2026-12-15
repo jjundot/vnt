@@ -574,6 +574,15 @@ pub struct StartConfig {
     /// 可选本地分流 DNS 监听地址
     #[serde(default)]
     pub dns_listen: Option<SocketAddr>,
+    /// 局域网直连排除源 IP/CIDR（黑名单）
+    #[serde(default)]
+    pub lan_direct_src: Vec<String>,
+    /// 局域网仅代理白名单源 IP/CIDR
+    #[serde(default)]
+    pub lan_proxy_src: Vec<String>,
+    /// Linux/OpenWrt 可选入接口白名单（如 macvlan 接口）
+    #[serde(default)]
+    pub lan_proxy_ifaces: Vec<String>,
     #[serde(default)]
     pub port_mapping: Vec<String>,
     #[serde(default)]
@@ -601,6 +610,9 @@ impl StartConfig {
         parse_dns_servers(&self.dns)?;
         parse_dns_servers(&self.domestic_dns)?;
         parse_dns_servers(&self.overseas_dns)?;
+        parse_lan_source_cidrs(&self.lan_direct_src)?;
+        parse_lan_source_cidrs(&self.lan_proxy_src)?;
+        parse_lan_proxy_ifaces(&self.lan_proxy_ifaces)?;
         if let Some(url) = self
             .geoip_url
             .as_deref()
@@ -2635,6 +2647,28 @@ fn parse_dns_servers(values: &[String]) -> anyhow::Result<Vec<Ipv4Addr>> {
         .collect()
 }
 
+fn parse_lan_source_cidrs(values: &[String]) -> anyhow::Result<Vec<Ipv4Net>> {
+    values
+        .iter()
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            vnt_core::dns_router::parse_lan_source_cidr(value).map_err(anyhow::Error::msg)
+        })
+        .collect()
+}
+
+fn parse_lan_proxy_ifaces(values: &[String]) -> anyhow::Result<Vec<String>> {
+    values
+        .iter()
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            vnt_core::dns_router::validate_lan_iface_name(value).map_err(anyhow::Error::msg)
+        })
+        .collect()
+}
+
 fn convert_config(cfg: StartConfig) -> anyhow::Result<CoreConfig> {
     // 只做基础校验：服务器/虚拟 IP 的要求由调用方按订阅与否决定
     // （订阅模式下二者来自服务端首份配置），最终以合并后配置的
@@ -2722,6 +2756,9 @@ fn convert_config(cfg: StartConfig) -> anyhow::Result<CoreConfig> {
     let dns = parse_dns_servers(&cfg.dns)?;
     let domestic_dns = parse_dns_servers(&cfg.domestic_dns)?;
     let overseas_dns = parse_dns_servers(&cfg.overseas_dns)?;
+    let lan_direct_src = parse_lan_source_cidrs(&cfg.lan_direct_src)?;
+    let lan_proxy_src = parse_lan_source_cidrs(&cfg.lan_proxy_src)?;
+    let lan_proxy_ifaces = parse_lan_proxy_ifaces(&cfg.lan_proxy_ifaces)?;
     Ok(CoreConfig {
         server_addr: server_addrs,
         peer_address,
@@ -2756,6 +2793,9 @@ fn convert_config(cfg: StartConfig) -> anyhow::Result<CoreConfig> {
         domestic_dns,
         overseas_dns,
         dns_listen: cfg.dns_listen,
+        lan_direct_src,
+        lan_proxy_src,
+        lan_proxy_ifaces,
         port_mapping,
         allow_port_mapping: cfg.allow_mapping,
         allow_reverse_proxy: cfg.allow_reverse_proxy,
@@ -3416,6 +3456,9 @@ config_name = "local-label"
             domestic_dns: Vec::new(),
             overseas_dns: Vec::new(),
             dns_listen: None,
+            lan_direct_src: Vec::new(),
+            lan_proxy_src: Vec::new(),
+            lan_proxy_ifaces: Vec::new(),
             port_mapping: Vec::new(),
             allow_mapping: false,
             allow_reverse_proxy: false,
@@ -3487,6 +3530,19 @@ network_code = "test"
 
         cfg.domestic_dns = vec!["::1".into()];
         assert!(cfg.validate().is_err());
+
+        let mut lan_cfg = new_test_config();
+        lan_cfg.lan_direct_src = vec!["192.168.60.10".into(), "192.168.60.128/25".into()];
+        lan_cfg.lan_proxy_src = vec!["192.168.60.100/30".into()];
+        lan_cfg.lan_proxy_ifaces = vec!["vnt_lan".into()];
+        lan_cfg.validate().unwrap();
+        let lan_core = convert_config(lan_cfg.clone()).unwrap();
+        assert_eq!(lan_core.lan_direct_src.len(), 2);
+        assert_eq!(lan_core.lan_proxy_src.len(), 1);
+        assert_eq!(lan_core.lan_proxy_ifaces, vec!["vnt_lan"]);
+
+        lan_cfg.lan_proxy_ifaces = vec!["bad iface!".into()];
+        assert!(lan_cfg.validate().is_err());
     }
 
     #[test]

@@ -1443,6 +1443,12 @@ fn parse_config_from_json(json_str: &str, managed: bool) -> anyhow::Result<Confi
         #[serde(default)]
         dns_listen: Option<SocketAddr>,
         #[serde(default)]
+        lan_direct_src: Vec<String>,
+        #[serde(default)]
+        lan_proxy_src: Vec<String>,
+        #[serde(default)]
+        lan_proxy_ifaces: Vec<String>,
+        #[serde(default)]
         port_mapping: Vec<String>,
         #[serde(default)]
         allow_mapping: bool,
@@ -1587,6 +1593,36 @@ fn parse_config_from_json(json_str: &str, managed: bool) -> anyhow::Result<Confi
                 .map_err(|error| anyhow::anyhow!("invalid overseas DNS '{}': {}", value, error))?,
         );
     }
+    let mut lan_direct_src = Vec::with_capacity(cfg.lan_direct_src.len());
+    for raw in &cfg.lan_direct_src {
+        let value = raw.trim();
+        if value.is_empty() {
+            continue;
+        }
+        lan_direct_src.push(
+            vnt_core::dns_router::parse_lan_source_cidr(value).map_err(anyhow::Error::msg)?,
+        );
+    }
+    let mut lan_proxy_src = Vec::with_capacity(cfg.lan_proxy_src.len());
+    for raw in &cfg.lan_proxy_src {
+        let value = raw.trim();
+        if value.is_empty() {
+            continue;
+        }
+        lan_proxy_src.push(
+            vnt_core::dns_router::parse_lan_source_cidr(value).map_err(anyhow::Error::msg)?,
+        );
+    }
+    let mut lan_proxy_ifaces = Vec::with_capacity(cfg.lan_proxy_ifaces.len());
+    for raw in &cfg.lan_proxy_ifaces {
+        let value = raw.trim();
+        if value.is_empty() {
+            continue;
+        }
+        lan_proxy_ifaces.push(
+            vnt_core::dns_router::validate_lan_iface_name(value).map_err(anyhow::Error::msg)?,
+        );
+    }
 
     let config = Config {
         server_addr: server_addrs,
@@ -1622,6 +1658,9 @@ fn parse_config_from_json(json_str: &str, managed: bool) -> anyhow::Result<Confi
         domestic_dns,
         overseas_dns,
         dns_listen: cfg.dns_listen,
+        lan_direct_src,
+        lan_proxy_src,
+        lan_proxy_ifaces,
         port_mapping,
         allow_port_mapping: cfg.allow_mapping,
         allow_reverse_proxy: cfg.allow_reverse_proxy,

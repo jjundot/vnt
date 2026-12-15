@@ -82,9 +82,15 @@ const resetSections = (data) => {
   if (data.dns.length === 0) data.dns = [""];
   if (!Array.isArray(data.domestic_dns)) data.domestic_dns = [];
   if (!Array.isArray(data.overseas_dns)) data.overseas_dns = [];
+  if (!Array.isArray(data.lan_direct_src)) data.lan_direct_src = [];
+  if (!Array.isArray(data.lan_proxy_src)) data.lan_proxy_src = [];
+  if (!Array.isArray(data.lan_proxy_ifaces)) data.lan_proxy_ifaces = [];
   if (
     data.input.length ||
     data.direct_route.length ||
+    data.lan_direct_src.length ||
+    data.lan_proxy_src.length ||
+    data.lan_proxy_ifaces.length ||
     data.geoip_url ||
     data.output.length ||
     data.subnet_mapping.length ||
@@ -253,6 +259,10 @@ const handleSave = async () => {
       ) {
         return;
       }
+      if (defaultExitIp.value && !isValidIpv4(defaultExitIp.value)) {
+        ui.toast.error("远端出口节点 IP 无效（需为 IPv4）：" + defaultExitIp.value);
+        return;
+      }
       configContent = formToToml(formData.value, sourceToml.value);
     }
 
@@ -322,6 +332,50 @@ const removeOverseasDns = (index) => {
 const fillDefaultOverseasDns = () => {
   formData.value.overseas_dns = [...DEFAULT_OVERSEAS_DNS];
 };
+const addLanDirectSrc = () => {
+  if (!Array.isArray(formData.value.lan_direct_src)) formData.value.lan_direct_src = [];
+  formData.value.lan_direct_src.push("");
+};
+const removeLanDirectSrc = (index) => {
+  formData.value.lan_direct_src.splice(index, 1);
+};
+const addLanProxySrc = () => {
+  if (!Array.isArray(formData.value.lan_proxy_src)) formData.value.lan_proxy_src = [];
+  formData.value.lan_proxy_src.push("");
+};
+const removeLanProxySrc = (index) => {
+  formData.value.lan_proxy_src.splice(index, 1);
+};
+const addLanProxyIface = () => {
+  if (!Array.isArray(formData.value.lan_proxy_ifaces)) formData.value.lan_proxy_ifaces = [];
+  formData.value.lan_proxy_ifaces.push("");
+};
+const removeLanProxyIface = (index) => {
+  formData.value.lan_proxy_ifaces.splice(index, 1);
+};
+
+// 远端出口节点 IP：与 input 中的 "0.0.0.0/0,<IP>" 双向同步
+const isDefaultInputEntry = (item) => {
+  const [cidr] = String(item || "").split(",").map((s) => s.trim());
+  return cidr === "0.0.0.0/0";
+};
+const defaultExitIp = computed({
+  get: () => {
+    for (const item of formData.value.input || []) {
+      const [cidr, target] = String(item || "").split(",").map((s) => s.trim());
+      if (cidr === "0.0.0.0/0" && target) return target;
+    }
+    return "";
+  },
+  set: (value) => {
+    const trimmed = String(value || "").trim();
+    const rest = (formData.value.input || []).filter((item) => !isDefaultInputEntry(item));
+    if (trimmed) {
+      rest.unshift(`0.0.0.0/0,${trimmed}`);
+    }
+    formData.value.input = rest;
+  },
+});
 
 // geoip:cn 快捷开关：在 direct_route 中增删 "geoip:cn"
 const geoipCnEnabled = computed({
@@ -735,6 +789,33 @@ const sectionChevronClass = (expanded) =>
                   </template>
                 </p>
 
+                <!-- 远端出口节点 IP（与 input 的 0.0.0.0/0,<IP> 双向同步） -->
+                <div
+                  v-if="formData.route_policy === 'smart' || formData.route_policy === 'full'"
+                  class="mt-3 rounded-lg border border-indigo-200/80 bg-indigo-50/40 p-3 dark:border-indigo-800/60 dark:bg-indigo-950/20"
+                >
+                  <div class="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                    <label class="flex items-center text-xs font-semibold text-slate-700 dark:text-slate-200">
+                      远端出口节点 IP（虚拟网内 IP）
+                    </label>
+                    <span class="font-mono text-[11px] text-slate-400">自动同步至 input: 0.0.0.0/0,&lt;IP&gt;</span>
+                  </div>
+                  <input
+                    v-model="defaultExitIp"
+                    placeholder="填写远端 VNT 出口节点的虚拟 IP，例如：10.26.0.1"
+                    class="input font-mono text-xs"
+                  />
+                  <p v-if="defaultExitIp" class="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    已绑定默认出口 <code class="rounded bg-white px-1 font-mono dark:bg-slate-800">0.0.0.0/0,{{ defaultExitIp }}</code>（请确保远端节点配置了 <code class="rounded bg-white px-1 font-mono dark:bg-slate-800">output = ["0.0.0.0/0"]</code>）。
+                  </p>
+                  <p v-else-if="formData.auto_sync_subnet" class="mt-1.5 text-[11px] text-emerald-600 dark:text-emerald-400">
+                    已开启「自动同步子网」，将自动使用远端节点上报的 0.0.0.0/0 出口；也可在此手动指定固定出口。
+                  </p>
+                  <p v-else class="mt-1.5 text-[11px] text-amber-600 dark:text-amber-400">
+                    尚未指定远端出口节点：请填写上方远端虚拟 IP，或在下方「子网路由」开启「自动同步子网」，否则不会接管公网出口。
+                  </p>
+                </div>
+
                 <!-- 国内 DNS & 海外 DNS 配置 -->
                 <div v-if="formData.route_policy === 'smart' || formData.route_policy === 'full'" class="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
                   <!-- 国内直连 DNS -->
@@ -804,6 +885,80 @@ const sectionChevronClass = (expanded) =>
                     placeholder="留空自动绑定虚拟网卡 IP:53（OpenWrt 53 被占时可填 127.0.0.1:5353）"
                     class="input font-mono text-xs"
                   />
+                </div>
+
+                <!-- 局域网客户端源 IP / 入接口分流控制（Linux / OpenWrt 路由模式） -->
+                <div class="mt-4 border-t border-slate-200 pt-4 dark:border-slate-700">
+                  <div class="mb-2 flex items-center justify-between">
+                    <span class="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                      局域网客户端分流策略（Linux / OpenWrt 路由器生效）
+                    </span>
+                    <span class="text-[11px] text-slate-400">支持单 IP、CIDR 或 macvlan 入接口</span>
+                  </div>
+                  <div class="grid grid-cols-1 gap-3 md:grid-cols-3">
+                    <!-- 直连排除（黑名单） -->
+                    <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-700 dark:bg-slate-800/40">
+                      <label class="mb-1.5 flex items-center text-xs font-semibold text-slate-700 dark:text-slate-200">
+                        直连排除（黑名单） <ConfigHelp :help="configHelp.lan_direct_src" />
+                      </label>
+                      <p class="mb-2 text-[11px] text-slate-400">命中设备强制走物理直连且 DNS 走国内</p>
+                      <div class="space-y-1.5">
+                        <div v-for="(entry, index) in formData.lan_direct_src" :key="index" class="flex items-center gap-1.5">
+                          <input
+                            v-model="formData.lan_direct_src[index]"
+                            placeholder="如 192.168.60.10"
+                            class="input flex-1 font-mono text-xs"
+                          />
+                          <button type="button" :class="removeBtnClass" @click="removeLanDirectSrc(index)">✕</button>
+                        </div>
+                      </div>
+                      <button type="button" :class="addBtnClass" class="mt-2 text-xs" @click="addLanDirectSrc">
+                        ＋ 添加直连 IP/网段
+                      </button>
+                    </div>
+
+                    <!-- 仅代理白名单 -->
+                    <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-700 dark:bg-slate-800/40">
+                      <label class="mb-1.5 flex items-center text-xs font-semibold text-slate-700 dark:text-slate-200">
+                        仅代理白名单 <ConfigHelp :help="configHelp.lan_proxy_src" />
+                      </label>
+                      <p class="mb-2 text-[11px] text-slate-400">非空时仅命中设备走 VNT，其余默认直连</p>
+                      <div class="space-y-1.5">
+                        <div v-for="(entry, index) in formData.lan_proxy_src" :key="index" class="flex items-center gap-1.5">
+                          <input
+                            v-model="formData.lan_proxy_src[index]"
+                            placeholder="如 192.168.60.100/30"
+                            class="input flex-1 font-mono text-xs"
+                          />
+                          <button type="button" :class="removeBtnClass" @click="removeLanProxySrc(index)">✕</button>
+                        </div>
+                      </div>
+                      <button type="button" :class="addBtnClass" class="mt-2 text-xs" @click="addLanProxySrc">
+                        ＋ 添加白名单 IP/网段
+                      </button>
+                    </div>
+
+                    <!-- 可选入接口白名单（macvlan 多网关） -->
+                    <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-700 dark:bg-slate-800/40">
+                      <label class="mb-1.5 flex items-center text-xs font-semibold text-slate-700 dark:text-slate-200">
+                        入接口白名单（可选） <ConfigHelp :help="configHelp.lan_proxy_ifaces" />
+                      </label>
+                      <p class="mb-2 text-[11px] text-slate-400">兼容 OpenWrt macvlan 双网关（iif）</p>
+                      <div class="space-y-1.5">
+                        <div v-for="(entry, index) in formData.lan_proxy_ifaces" :key="index" class="flex items-center gap-1.5">
+                          <input
+                            v-model="formData.lan_proxy_ifaces[index]"
+                            placeholder="如 vnt_lan"
+                            class="input flex-1 font-mono text-xs"
+                          />
+                          <button type="button" :class="removeBtnClass" @click="removeLanProxyIface(index)">✕</button>
+                        </div>
+                      </div>
+                      <button type="button" :class="addBtnClass" class="mt-2 text-xs" @click="addLanProxyIface">
+                        ＋ 添加入接口名
+                      </button>
+                    </div>
+                  </div>
                 </div>
 
                 <!-- 传统网卡 DNS（未启用一键策略时显示，保持兼容） -->

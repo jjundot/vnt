@@ -127,3 +127,18 @@ test("route_policy and domestic/overseas DNS round-trip cleanly", () => {
   assert.deepEqual(parsed.overseas_dns, form.overseas_dns);
   assert.equal(parsed.dns_listen, "127.0.0.1:5353");
 });
+
+test("LAN client source and interface policy fields round-trip cleanly", () => {
+  const form = emptyFormData();
+  form.lan_direct_src = ["192.168.60.10", "192.168.60.128/25"];
+  form.lan_proxy_src = ["192.168.60.100/30"];
+  form.lan_proxy_ifaces = ["vnt_lan"];
+  const toml = formToToml(form);
+  assert.match(toml, /lan_direct_src = \["192\.168\.60\.10", "192\.168\.60\.128\/25"\]/);
+  assert.match(toml, /lan_proxy_src = \["192\.168\.60\.100\/30"\]/);
+  assert.match(toml, /lan_proxy_ifaces = \["vnt_lan"\]/);
+  const parsed = parseTomlToForm(toml);
+  assert.deepEqual(parsed.lan_direct_src, form.lan_direct_src);
+  assert.deepEqual(parsed.lan_proxy_src, form.lan_proxy_src);
+  assert.deepEqual(parsed.lan_proxy_ifaces, form.lan_proxy_ifaces);
+});

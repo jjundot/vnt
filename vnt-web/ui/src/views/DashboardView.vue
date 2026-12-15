@@ -45,6 +45,22 @@ const dnsSummary = computed(() => {
 
 const routeControl = computed(() => app.selectedInfo?.route_control || null);
 
+const extractDefaultExit = (list) => {
+  for (const item of list || []) {
+    const [cidr, target] = String(item || "").split(",").map((s) => s.trim());
+    if (cidr === "0.0.0.0/0" && target) return target;
+  }
+  return "";
+};
+
+const activeExitGateway = computed(() => {
+  const manual = extractDefaultExit(app.selectedInfo?.input);
+  if (manual) return { ip: manual, auto: false };
+  const auto = extractDefaultExit(app.selectedInfo?.automatic_input);
+  if (auto) return { ip: auto, auto: true };
+  return null;
+});
+
 const geoipSourceLabel = computed(() => {
   const src = routeControl.value?.geoip?.source;
   if (src === "dynamic") return "动态库";
@@ -363,6 +379,15 @@ const handleUpdateGeoip = async () => {
               <span class="text-slate-600 dark:text-slate-300">
                 系统路由 <strong class="font-mono">{{ routeControl.installed_system_route_count }}</strong> 条
               </span>
+              <span v-if="activeExitGateway" class="text-slate-600 dark:text-slate-300">
+                远端出口 <strong class="font-mono text-indigo-600 dark:text-indigo-400">{{ activeExitGateway.ip }}</strong><span v-if="activeExitGateway.auto" class="ml-0.5 text-[10px] text-slate-400">(自动)</span>
+              </span>
+              <span
+                v-else-if="routeControl.policy_mode === 'smart' || routeControl.policy_mode === 'full'"
+                class="text-amber-600 dark:text-amber-400"
+              >
+                未配置远端出口 (0.0.0.0/0)
+              </span>
               <span v-if="routeControl.geoip_enabled && routeControl.geoip?.cidr_count" class="text-slate-600 dark:text-slate-300">
                 GeoIP(cn): <strong>{{ geoipSourceLabel }}</strong> ({{ routeControl.geoip.cidr_count }} CIDR)
               </span>
@@ -424,6 +449,14 @@ const handleUpdateGeoip = async () => {
             <span>海外 <strong class="font-mono">{{ routeControl.split_dns.overseas_queries }}</strong></span>
             <span>缓存命中 <strong class="font-mono">{{ routeControl.split_dns.cache_hits }}</strong> ({{ routeControl.split_dns.cache_entries }} 条)</span>
             <span>屏蔽 IPv6 <strong class="font-mono">{{ routeControl.split_dns.ipv6_blocked }}</strong></span>
+          </div>
+          <div
+            v-if="routeControl.lan_direct_src?.length || routeControl.lan_proxy_src?.length || routeControl.lan_proxy_ifaces?.length"
+            class="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-slate-200/80 pt-2 text-[11px] text-slate-600 dark:border-slate-700 dark:text-slate-300"
+          >
+            <span v-if="routeControl.lan_direct_src?.length">LAN 直连排除: <strong class="font-mono">{{ routeControl.lan_direct_src.join(", ") }}</strong></span>
+            <span v-if="routeControl.lan_proxy_src?.length">LAN 仅代理: <strong class="font-mono">{{ routeControl.lan_proxy_src.join(", ") }}</strong></span>
+            <span v-if="routeControl.lan_proxy_ifaces?.length">入接口白名单: <strong class="font-mono">{{ routeControl.lan_proxy_ifaces.join(", ") }}</strong></span>
           </div>
         </div>
       </div>

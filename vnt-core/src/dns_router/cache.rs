@@ -16,8 +16,15 @@ pub enum DomainVerdict {
     Overseas,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum CacheScope {
+    Split,
+    DirectOnly,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 struct CacheKey {
+    scope: CacheScope,
     qname: String,
     qtype: u16,
     qclass: u16,
@@ -54,9 +61,17 @@ impl DnsCache {
         Self::default()
     }
 
-    pub fn get_response(&self, qname: &str, qtype: u16, qclass: u16, tx_id: u16) -> Option<Vec<u8>> {
+    pub fn get_response(
+        &self,
+        scope: CacheScope,
+        qname: &str,
+        qtype: u16,
+        qclass: u16,
+        tx_id: u16,
+    ) -> Option<Vec<u8>> {
         let now = Instant::now();
         let key = CacheKey {
+            scope,
             qname: qname.to_owned(),
             qtype,
             qclass,
@@ -75,6 +90,7 @@ impl DnsCache {
 
     pub fn insert_response(
         &self,
+        scope: CacheScope,
         qname: &str,
         qtype: u16,
         qclass: u16,
@@ -88,6 +104,7 @@ impl DnsCache {
         };
         let expires_at = now + Duration::from_secs(u64::from(ttl_secs));
         let key = CacheKey {
+            scope,
             qname: qname.to_owned(),
             qtype,
             qclass,
@@ -187,11 +204,35 @@ mod tests {
         let parsed = wire::parse_query(&query).unwrap();
         let resp = wire::build_empty_response(&query, &parsed, wire::RCODE_NOERROR);
 
-        cache.insert_response("example.com", wire::QTYPE_A, wire::QCLASS_IN, resp, Some(60));
+        cache.insert_response(
+            CacheScope::Split,
+            "example.com",
+            wire::QTYPE_A,
+            wire::QCLASS_IN,
+            resp,
+            Some(60),
+        );
         let hit = cache
-            .get_response("example.com", wire::QTYPE_A, wire::QCLASS_IN, 0x9988)
+            .get_response(
+                CacheScope::Split,
+                "example.com",
+                wire::QTYPE_A,
+                wire::QCLASS_IN,
+                0x9988,
+            )
             .unwrap();
         assert_eq!(u16::from_be_bytes([hit[0], hit[1]]), 0x9988);
+        assert!(
+            cache
+                .get_response(
+                    CacheScope::DirectOnly,
+                    "example.com",
+                    wire::QTYPE_A,
+                    wire::QCLASS_IN,
+                    0x9988,
+                )
+                .is_none()
+        );
         assert_eq!(cache.len(), 1);
     }
 

@@ -58,6 +58,9 @@ pub fn merge_present_config(
     overlay!("domestic_dns", domestic_dns);
     overlay!("overseas_dns", overseas_dns);
     overlay!("dns_listen", dns_listen);
+    overlay!("lan_direct_src", lan_direct_src);
+    overlay!("lan_proxy_src", lan_proxy_src);
+    overlay!("lan_proxy_ifaces", lan_proxy_ifaces);
     // 策略类（apply_policy_change 热应用）
     overlay!("peer_address", peer_address);
     overlay!("turn", turn);

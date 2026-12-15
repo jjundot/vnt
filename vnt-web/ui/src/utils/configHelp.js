@@ -103,6 +103,27 @@ export const configHelp = {
     format: "IPv4:端口",
     example: "127.0.0.1:5353",
   },
+  lan_direct_src: {
+    param: "lan_direct_src / --lan-direct-src",
+    summary: "局域网直连排除源 IP / 网段（黑名单，Linux/OpenWrt 路由器生效）。",
+    usage: "命中的局域网设备（如 NAS、下载机、电视/IoT）通过高优先级 ip rule 强制走物理宽带直连，且内置分流 DNS 自动将其查询全部走国内 DNS，避免与直连路由错配。",
+    format: "IPv4 或 IPv4/前缀 数组（不允许 0.0.0.0/0）。",
+    example: '["192.168.60.10", "192.168.60.128/25"]',
+  },
+  lan_proxy_src: {
+    param: "lan_proxy_src / --lan-proxy-src",
+    summary: "局域网仅代理白名单源 IP / 网段（Linux/OpenWrt 路由器生效）。",
+    usage: "留空表示默认全部 LAN 设备参与分流；填写后仅命中列表的局域网设备才进入 VNT 分流表，其余设备全部默认走物理直连且内置分流 DNS 走国内解析。",
+    format: "IPv4 或 IPv4/前缀 数组（不允许 0.0.0.0/0）。",
+    example: '["192.168.60.100/30"]',
+  },
+  lan_proxy_ifaces: {
+    param: "lan_proxy_ifaces / --lan-proxy-ifaces",
+    summary: "可选的 Linux/OpenWrt 入接口白名单（ip rule iif，兼容 macvlan 多网关）。",
+    usage: "例如在 OpenWrt 上已有 60.1（直连）与 60.2（macvlan 口 vnt_lan）双网关时，填写入接口名后，仅从该接口进入的流量才会进入 VNT 分流策略表，自动保护本机分流 DNS 走隧道。",
+    format: "Linux 网络接口名称数组（1–15 字符）。",
+    example: '["vnt_lan"]',
+  },
   tunnel_addr: {
     param: "tunnel_addr / --tunnel-addr",
     summary: "指定本机监听 P2P 隧道的 IP 和端口。",

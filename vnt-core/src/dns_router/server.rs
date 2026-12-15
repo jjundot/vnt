@@ -1,12 +1,13 @@
-use crate::dns_router::cache::{DnsCache, DomainVerdict};
+use crate::dns_router::cache::{CacheScope, DnsCache, DomainVerdict};
 use crate::dns_router::rules::{DomainRuleClass, DomainRules, is_bogus_or_non_public_ipv4};
 use crate::dns_router::wire::{self, ParsedQuery, QTYPE_A, QTYPE_AAAA, RCODE_NOERROR, RCODE_SERVFAIL};
 use crate::dns_router::{DnsRouterMode, SplitDnsStats};
 use crate::geoip::GeoIpManager;
 use arc_swap::ArcSwap;
+use ipnet::Ipv4Net;
 use rustp2p_core::socket::LocalInterface;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -33,6 +34,8 @@ pub(crate) struct RuntimeDnsConfig {
     pub overseas_dns: Vec<Ipv4Addr>,
     pub physical_interface: Option<LocalInterface>,
     pub tunnel_local_ip: Option<Ipv4Addr>,
+    pub lan_direct_src: Vec<Ipv4Net>,
+    pub lan_proxy_src: Vec<Ipv4Net>,
 }
 
 #[derive(Default)]
@@ -106,8 +109,16 @@ impl SplitDnsRuntime {
                 let metrics = task_metrics.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Some(resp) =
-                        handle_dns_packet(&req, &cfg.load(), &rules, &geoip, &cache, &metrics).await
+                    if let Some(resp) = handle_dns_packet(
+                        peer.ip(),
+                        &req,
+                        &cfg.load(),
+                        &rules,
+                        &geoip,
+                        &cache,
+                        &metrics,
+                    )
+                    .await
                     {
                         let _ = sock.send_to(&resp, peer).await;
                     }
@@ -135,7 +146,9 @@ impl SplitDnsRuntime {
         let changed = prev.mode != next.mode
             || prev.domestic_dns != next.domestic_dns
             || prev.overseas_dns != next.overseas_dns
-            || prev.tunnel_local_ip != next.tunnel_local_ip;
+            || prev.tunnel_local_ip != next.tunnel_local_ip
+            || prev.lan_direct_src != next.lan_direct_src
+            || prev.lan_proxy_src != next.lan_proxy_src;
         self.config.store(Arc::new(next));
         if changed {
             self.cache.clear();
@@ -213,7 +226,27 @@ fn bind_listener(
     Err(last_err.unwrap_or_else(|| io::Error::other("no bind address for split DNS")))
 }
 
+/// Returns `true` when `peer_ip` belongs to a direct-only LAN client (excluded via
+/// `lan_direct_src` or outside a non-empty `lan_proxy_src` whitelist). Loopback and
+/// the local VNT virtual IP remain eligible for split DNS unless explicitly excluded.
+fn is_direct_only_client(peer_ip: IpAddr, cfg: &RuntimeDnsConfig) -> bool {
+    let IpAddr::V4(v4) = peer_ip else {
+        return false;
+    };
+    if cfg.lan_direct_src.iter().any(|net| net.contains(&v4)) {
+        return true;
+    }
+    if !cfg.lan_proxy_src.is_empty() {
+        if v4.is_loopback() || cfg.tunnel_local_ip == Some(v4) {
+            return false;
+        }
+        return !cfg.lan_proxy_src.iter().any(|net| net.contains(&v4));
+    }
+    false
+}
+
 async fn handle_dns_packet(
+    peer_ip: IpAddr,
     req: &[u8],
     cfg: &RuntimeDnsConfig,
     rules: &DomainRules,
@@ -224,10 +257,39 @@ async fn handle_dns_packet(
     let parsed = wire::parse_query(req)?;
     metrics.total_queries.fetch_add(1, Ordering::Relaxed);
 
-    if let Some(cached) = cache.get_response(&parsed.qname, parsed.qtype, parsed.qclass, parsed.tx_id)
-    {
+    let direct_only_client = is_direct_only_client(peer_ip, cfg);
+    let cache_scope = if direct_only_client {
+        CacheScope::DirectOnly
+    } else {
+        CacheScope::Split
+    };
+
+    if let Some(cached) = cache.get_response(
+        cache_scope,
+        &parsed.qname,
+        parsed.qtype,
+        parsed.qclass,
+        parsed.tx_id,
+    ) {
         metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
         return Some(cached);
+    }
+
+    // Direct-only LAN clients always resolve via domestic DNS (preserving A & AAAA)
+    // so they never receive overseas CDN IPs that do not match their physical WAN route.
+    if direct_only_client {
+        metrics.direct_queries.fetch_add(1, Ordering::Relaxed);
+        return Some(
+            forward_and_cache(
+                req,
+                &parsed,
+                cfg,
+                UpstreamPath::Domestic,
+                CacheScope::DirectOnly,
+                cache,
+            )
+            .await,
+        );
     }
 
     match cfg.mode {
@@ -236,6 +298,7 @@ async fn handle_dns_packet(
                 metrics.ipv6_blocked.fetch_add(1, Ordering::Relaxed);
                 let empty = wire::build_empty_response(req, &parsed, RCODE_NOERROR);
                 cache.insert_response(
+                    CacheScope::Split,
                     &parsed.qname,
                     parsed.qtype,
                     parsed.qclass,
@@ -245,7 +308,17 @@ async fn handle_dns_packet(
                 return Some(empty);
             }
             metrics.overseas_queries.fetch_add(1, Ordering::Relaxed);
-            Some(forward_and_cache(req, &parsed, cfg, UpstreamPath::Overseas, cache).await)
+            Some(
+                forward_and_cache(
+                    req,
+                    &parsed,
+                    cfg,
+                    UpstreamPath::Overseas,
+                    CacheScope::Split,
+                    cache,
+                )
+                .await,
+            )
         }
         DnsRouterMode::SmartSplit => {
             handle_smart_split(req, &parsed, cfg, rules, geoip, cache, metrics).await
@@ -266,7 +339,17 @@ async fn handle_smart_split(
         // Stage 1: Explicit domestic / CN-CDN domains -> Domestic DNS direct.
         DomainRuleClass::Direct => {
             metrics.direct_queries.fetch_add(1, Ordering::Relaxed);
-            Some(forward_and_cache(req, parsed, cfg, UpstreamPath::Domestic, cache).await)
+            Some(
+                forward_and_cache(
+                    req,
+                    parsed,
+                    cfg,
+                    UpstreamPath::Domestic,
+                    CacheScope::Split,
+                    cache,
+                )
+                .await,
+            )
         }
         // Stage 2: Explicit overseas / poisoned domains -> Overseas DNS via tunnel, block AAAA.
         DomainRuleClass::Overseas => {
@@ -274,6 +357,7 @@ async fn handle_smart_split(
                 metrics.ipv6_blocked.fetch_add(1, Ordering::Relaxed);
                 let empty = wire::build_empty_response(req, parsed, RCODE_NOERROR);
                 cache.insert_response(
+                    CacheScope::Split,
                     &parsed.qname,
                     parsed.qtype,
                     parsed.qclass,
@@ -283,7 +367,17 @@ async fn handle_smart_split(
                 return Some(empty);
             }
             metrics.overseas_queries.fetch_add(1, Ordering::Relaxed);
-            Some(forward_and_cache(req, parsed, cfg, UpstreamPath::Overseas, cache).await)
+            Some(
+                forward_and_cache(
+                    req,
+                    parsed,
+                    cfg,
+                    UpstreamPath::Overseas,
+                    CacheScope::Split,
+                    cache,
+                )
+                .await,
+            )
         }
         // Stage 3: Unknown / hybrid domains -> Probe domestic DNS + verify geoip:cn.
         DomainRuleClass::Unknown => {
@@ -309,6 +403,7 @@ async fn handle_stage3_unknown(
             metrics.direct_queries.fetch_add(1, Ordering::Relaxed);
             cache.insert_verdict(&parsed.qname, DomainVerdict::Direct, resp_info.min_ttl);
             cache.insert_response(
+                CacheScope::Split,
                 &parsed.qname,
                 parsed.qtype,
                 parsed.qclass,
@@ -326,6 +421,7 @@ async fn handle_stage3_unknown(
             cache.insert_verdict(&parsed.qname, DomainVerdict::Overseas, resp_info.min_ttl);
             if resp_info.rcode == RCODE_NOERROR {
                 cache.insert_response(
+                    CacheScope::Split,
                     &parsed.qname,
                     parsed.qtype,
                     parsed.qclass,
@@ -348,6 +444,7 @@ async fn handle_stage3_unknown(
         metrics.ipv6_blocked.fetch_add(1, Ordering::Relaxed);
         let empty = wire::build_empty_response(req, parsed, RCODE_NOERROR);
         cache.insert_response(
+            CacheScope::Split,
             &parsed.qname,
             parsed.qtype,
             parsed.qclass,
@@ -360,11 +457,31 @@ async fn handle_stage3_unknown(
     match verdict {
         DomainVerdict::Direct => {
             metrics.direct_queries.fetch_add(1, Ordering::Relaxed);
-            Some(forward_and_cache(req, parsed, cfg, UpstreamPath::Domestic, cache).await)
+            Some(
+                forward_and_cache(
+                    req,
+                    parsed,
+                    cfg,
+                    UpstreamPath::Domestic,
+                    CacheScope::Split,
+                    cache,
+                )
+                .await,
+            )
         }
         DomainVerdict::Overseas => {
             metrics.overseas_queries.fetch_add(1, Ordering::Relaxed);
-            Some(forward_and_cache(req, parsed, cfg, UpstreamPath::Overseas, cache).await)
+            Some(
+                forward_and_cache(
+                    req,
+                    parsed,
+                    cfg,
+                    UpstreamPath::Overseas,
+                    CacheScope::Split,
+                    cache,
+                )
+                .await,
+            )
         }
     }
 }
@@ -383,7 +500,14 @@ async fn probe_unknown_domain_verdict(
         && is_trusted_cn_response(&resp_info, geoip)
     {
         cache.insert_verdict(qname, DomainVerdict::Direct, resp_info.min_ttl);
-        cache.insert_response(qname, QTYPE_A, wire::QCLASS_IN, resp_bytes, resp_info.min_ttl);
+        cache.insert_response(
+            CacheScope::Split,
+            qname,
+            QTYPE_A,
+            wire::QCLASS_IN,
+            resp_bytes,
+            resp_info.min_ttl,
+        );
         return DomainVerdict::Direct;
     }
     cache.insert_verdict(qname, DomainVerdict::Overseas, None);
@@ -404,11 +528,13 @@ async fn forward_and_cache(
     parsed: &ParsedQuery,
     cfg: &RuntimeDnsConfig,
     path: UpstreamPath,
+    scope: CacheScope,
     cache: &DnsCache,
 ) -> Vec<u8> {
     if let Some((resp_bytes, resp_info)) = query_upstream_group(req, cfg, path).await {
         if resp_info.rcode == RCODE_NOERROR {
             cache.insert_response(
+                scope,
                 &parsed.qname,
                 parsed.qtype,
                 parsed.qclass,
@@ -641,13 +767,16 @@ mod tests {
                 overseas_dns: vec![],
                 physical_interface: None,
                 tunnel_local_ip: None,
+                lan_direct_src: vec![],
+                lan_proxy_src: vec![],
             };
             let rules = DomainRules::builtin();
             let cache = DnsCache::new();
             let metrics = Metrics::default();
 
+            let client = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
             let req = wire::build_simple_query(0x4242, "example.com", QTYPE_AAAA).unwrap();
-            let resp = handle_dns_packet(&req, &cfg, &rules, &geoip, &cache, &metrics)
+            let resp = handle_dns_packet(client, &req, &cfg, &rules, &geoip, &cache, &metrics)
                 .await
                 .unwrap();
             let parsed = wire::parse_response(&resp).unwrap();
@@ -657,7 +786,7 @@ mod tests {
 
             // Second query with new tx_id should hit cache.
             let req2 = wire::build_simple_query(0x7777, "example.com", QTYPE_AAAA).unwrap();
-            let resp2 = handle_dns_packet(&req2, &cfg, &rules, &geoip, &cache, &metrics)
+            let resp2 = handle_dns_packet(client, &req2, &cfg, &rules, &geoip, &cache, &metrics)
                 .await
                 .unwrap();
             assert_eq!(u16::from_be_bytes([resp2[0], resp2[1]]), 0x7777);
@@ -681,13 +810,16 @@ mod tests {
                 overseas_dns: vec![],
                 physical_interface: None,
                 tunnel_local_ip: None,
+                lan_direct_src: vec![],
+                lan_proxy_src: vec![],
             };
             let rules = DomainRules::builtin();
             let cache = DnsCache::new();
             let metrics = Metrics::default();
 
+            let client = IpAddr::V4(Ipv4Addr::new(192, 168, 60, 50));
             let req = wire::build_simple_query(0x1357, "www.youtube.com", QTYPE_AAAA).unwrap();
-            let resp = handle_dns_packet(&req, &cfg, &rules, &geoip, &cache, &metrics)
+            let resp = handle_dns_packet(client, &req, &cfg, &rules, &geoip, &cache, &metrics)
                 .await
                 .unwrap();
             let parsed = wire::parse_response(&resp).unwrap();
@@ -696,6 +828,43 @@ mod tests {
             assert_eq!(metrics.ipv6_blocked.load(Ordering::Relaxed), 1);
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    #[test]
+    fn client_ip_policy_identifies_direct_only_lan_clients() {
+        let cfg = RuntimeDnsConfig {
+            mode: DnsRouterMode::SmartSplit,
+            domestic_dns: vec![],
+            overseas_dns: vec![],
+            physical_interface: None,
+            tunnel_local_ip: Some(Ipv4Addr::new(10, 26, 0, 2)),
+            lan_direct_src: vec!["192.168.60.10/32".parse().unwrap()],
+            lan_proxy_src: vec!["192.168.60.0/25".parse().unwrap()],
+        };
+        // Explicit blacklist beats whitelist.
+        assert!(is_direct_only_client(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 60, 10)),
+            &cfg
+        ));
+        // Inside whitelist -> split DNS.
+        assert!(!is_direct_only_client(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 60, 20)),
+            &cfg
+        ));
+        // Outside whitelist -> direct-only DNS.
+        assert!(is_direct_only_client(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 60, 200)),
+            &cfg
+        ));
+        // Host loopback & tunnel local IP stay split DNS.
+        assert!(!is_direct_only_client(
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            &cfg
+        ));
+        assert!(!is_direct_only_client(
+            IpAddr::V4(Ipv4Addr::new(10, 26, 0, 2)),
+            &cfg
+        ));
     }
 
     #[test]

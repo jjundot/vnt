@@ -33,6 +33,12 @@ pub(crate) struct SystemRoutePlan {
     pub tunnel_dns: Vec<Ipv4Addr>,
     pub virtual_network: Option<Ipv4Net>,
     pub protected_server_ips: Vec<Ipv4Addr>,
+    /// Linux LAN client policy: source CIDRs forced direct (bypass table 40226).
+    pub lan_direct_src: Vec<Ipv4Net>,
+    /// Linux LAN client policy: whitelist of source CIDRs allowed into table 40226.
+    pub lan_proxy_src: Vec<Ipv4Net>,
+    /// Linux LAN client policy: whitelist of incoming interfaces (`iif`, e.g. macvlan).
+    pub lan_proxy_ifaces: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -213,6 +219,9 @@ impl SystemRouteReconciler {
             &forced_dns_cidrs,
             &non_default,
             plan.virtual_network,
+            &plan.lan_direct_src,
+            &plan.lan_proxy_src,
+            &plan.lan_proxy_ifaces,
         );
 
         #[cfg(windows)]
@@ -267,6 +276,7 @@ impl SystemRouteReconciler {
     }
 
     #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
     fn apply_linux_default(
         &mut self,
         gateway: Option<Ipv4Addr>,
@@ -274,6 +284,9 @@ impl SystemRouteReconciler {
         forced_dns_cidrs: &[Ipv4Net],
         explicit_tunnel_routes: &[NetInput],
         virtual_network: Option<Ipv4Net>,
+        lan_direct_src: &[Ipv4Net],
+        lan_proxy_src: &[Ipv4Net],
+        lan_proxy_ifaces: &[String],
     ) -> usize {
         let Some(gateway) = gateway else {
             self.default_route = None;
@@ -289,6 +302,12 @@ impl SystemRouteReconciler {
             explicit_tunnel_routes,
             virtual_network,
         );
+        let client_policy = linux_default::ClientPolicySpec {
+            lan_direct_src: lan_direct_src.to_vec(),
+            lan_proxy_src: lan_proxy_src.to_vec(),
+            lan_proxy_ifaces: lan_proxy_ifaces.to_vec(),
+            local_forced_tunnel_dns: forced_dns_cidrs.to_vec(),
+        };
 
         if let Some(route) = &mut self.default_route {
             if route.gateway() != gateway
@@ -298,6 +317,9 @@ impl SystemRouteReconciler {
             }
             if let Err(error) = route.reconcile_split(&effective_direct, forced_dns_cidrs) {
                 log::error!("cannot reconcile VNT Linux split routes: {error}");
+            }
+            if let Err(error) = route.reconcile_client_policy(&client_policy) {
+                log::error!("cannot reconcile VNT Linux LAN client policy rules: {error}");
             }
             return effective_direct.len();
         }
@@ -315,6 +337,9 @@ impl SystemRouteReconciler {
             Ok(mut route) => {
                 if let Err(error) = route.reconcile_split(&effective_direct, forced_dns_cidrs) {
                     log::error!("cannot install VNT Linux split routes: {error}");
+                }
+                if let Err(error) = route.reconcile_client_policy(&client_policy) {
+                    log::error!("cannot install VNT Linux LAN client policy rules: {error}");
                 }
                 self.default_route = Some(route);
                 effective_direct.len()

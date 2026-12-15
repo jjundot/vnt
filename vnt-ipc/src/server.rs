@@ -239,6 +239,17 @@ fn to_ipc_route_status(
             .into_iter()
             .map(|ip| ip.to_string())
             .collect(),
+        lan_direct_src: status
+            .lan_direct_src
+            .into_iter()
+            .map(|net| net.to_string())
+            .collect(),
+        lan_proxy_src: status
+            .lan_proxy_src
+            .into_iter()
+            .map(|net| net.to_string())
+            .collect(),
+        lan_proxy_ifaces: status.lan_proxy_ifaces,
         geoip: Some(GeoIpStatusInfo {
             source: status.geoip.source.to_string(),
             cidr_count: status.geoip.cidr_count as u32,
