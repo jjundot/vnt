@@ -364,6 +364,32 @@ pub fn print_route_status(status: RouteStatus) {
         }
     );
     println!("{:24}{}", key_style("Mode:"), style(&status.mode).white());
+    if !status.policy_mode.is_empty() {
+        println!(
+            "{:24}{}",
+            key_style("Policy Mode:"),
+            style(&status.policy_mode).cyan()
+        );
+    }
+    if let Some(sd) = status.split_dns
+        && sd.running
+    {
+        println!(
+            "{:24}{} ({})",
+            key_style("Split DNS:"),
+            sd.listen_addr.unwrap_or_default(),
+            sd.mode
+        );
+        println!(
+            "{:24}total={}, cache={}, direct={}, overseas={}, ipv6_blocked={}",
+            key_style("DNS Stats:"),
+            sd.total_queries,
+            sd.cache_hits,
+            sd.direct_queries,
+            sd.overseas_queries,
+            sd.ipv6_blocked
+        );
+    }
     println!(
         "{:24}{}",
         key_style("Tunnel Routes:"),

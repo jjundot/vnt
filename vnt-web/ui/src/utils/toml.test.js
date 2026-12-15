@@ -109,3 +109,21 @@ test("direct_route and geoip fields round-trip cleanly without breaking comments
   assert.equal(parsed.geoip_url, "https://mirror.example.com/cn.txt");
   assert.equal(parsed.geoip_update_interval_hours, 12);
 });
+
+test("route_policy and domestic/overseas DNS round-trip cleanly", () => {
+  const form = emptyFormData();
+  form.route_policy = "smart";
+  form.domestic_dns = ["223.5.5.5", "119.29.29.29", "114.114.114.114"];
+  form.overseas_dns = ["1.1.1.1", "8.8.8.8", "208.67.222.222"];
+  form.dns_listen = "127.0.0.1:5353";
+  const toml = formToToml(form);
+  assert.match(toml, /route_policy = "smart"/);
+  assert.match(toml, /domestic_dns = \["223\.5\.5\.5", "119\.29\.29\.29", "114\.114\.114\.114"\]/);
+  assert.match(toml, /overseas_dns = \["1\.1\.1\.1", "8\.8\.8\.8", "208\.67\.222\.222"\]/);
+  assert.match(toml, /dns_listen = "127\.0\.0\.1:5353"/);
+  const parsed = parseTomlToForm(toml);
+  assert.equal(parsed.route_policy, "smart");
+  assert.deepEqual(parsed.domestic_dns, form.domestic_dns);
+  assert.deepEqual(parsed.overseas_dns, form.overseas_dns);
+  assert.equal(parsed.dns_listen, "127.0.0.1:5353");
+});

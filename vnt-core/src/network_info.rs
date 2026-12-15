@@ -54,6 +54,10 @@ pub fn merge_present_config(
     overlay!("mtu", mtu);
     overlay!("tun_name", tun_name);
     overlay!("dns", dns);
+    overlay!("route_policy", route_policy);
+    overlay!("domestic_dns", domestic_dns);
+    overlay!("overseas_dns", overseas_dns);
+    overlay!("dns_listen", dns_listen);
     // 策略类（apply_policy_change 热应用）
     overlay!("peer_address", peer_address);
     overlay!("turn", turn);

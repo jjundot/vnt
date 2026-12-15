@@ -1,4 +1,5 @@
 use crate::crypto::PacketCrypto;
+use crate::dns_router::RoutePolicyMode;
 use crate::nat::{DirectRouteRule, NetInput, SubnetMapping};
 use crate::port_mapping::PortMapping;
 use crate::tls::verifier::CertValidationMode;
@@ -567,6 +568,16 @@ pub struct Config {
     /// 隧道 DNS 服务器地址列表（严格 IPv4 点分十进制），按顺序即主备顺序，
     /// 第 1 条为主用，其余为备用；为空时使用系统 DNS。
     pub dns: Vec<Ipv4Addr>,
+    /// 一键路由策略模式：`smart`（智能分流：CN直连+分流DNS）、`full`（全隧道）、`lan`（仅内网组网）。
+    /// 未设置时沿用 `input`/`direct_route`/`dns` 的显式配置。
+    pub route_policy: Option<RoutePolicyMode>,
+    /// 国内直连 DNS 列表（智能分流模式使用；留空默认阿里/腾讯/114）。
+    pub domestic_dns: Vec<Ipv4Addr>,
+    /// 海外隧道 DNS 列表（智能分流/全隧道模式使用；留空依次沿用 `dns` 或默认 Cloudflare/Google/OpenDNS）。
+    pub overseas_dns: Vec<Ipv4Addr>,
+    /// 可选本地分流 DNS 监听地址（如 `127.0.0.1:5353` 对接 OpenWrt dnsmasq）；
+    /// 留空时自动绑定虚拟网卡 IP:53（冲突时回退 `127.0.0.54:53`）。
+    pub dns_listen: Option<SocketAddr>,
     pub port_mapping: Vec<PortMapping>,
     pub allow_port_mapping: bool,
     pub allow_reverse_proxy: bool,
@@ -720,6 +731,14 @@ impl Config {
         }
         // 空列表使用系统 DNS，无需输出。
         insert_string_array(&mut table, "dns", &self.dns);
+        if let Some(route_policy) = self.route_policy {
+            table.insert("route_policy".into(), route_policy.to_string().into());
+        }
+        insert_string_array(&mut table, "domestic_dns", &self.domestic_dns);
+        insert_string_array(&mut table, "overseas_dns", &self.overseas_dns);
+        if let Some(dns_listen) = self.dns_listen {
+            table.insert("dns_listen".into(), dns_listen.to_string().into());
+        }
         if let Some(tunnel_port) = self.tunnel_port {
             table.insert("tunnel_port".into(), i64::from(tunnel_port).into());
         }
@@ -808,6 +827,10 @@ impl Config {
         let mut seen_direct = HashSet::new();
         self.direct_route
             .retain(|rule| seen_direct.insert(rule.clone()));
+        let mut seen_domestic = HashSet::new();
+        self.domestic_dns.retain(|ip| seen_domestic.insert(*ip));
+        let mut seen_overseas = HashSet::new();
+        self.overseas_dns.retain(|ip| seen_overseas.insert(*ip));
         self.geoip_url = self
             .geoip_url
             .as_deref()

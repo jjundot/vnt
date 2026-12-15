@@ -515,6 +515,10 @@ fn parse_envelope_config(update: &SubscriptionConfigEnvelope) -> EnvelopeConfig 
         mtu: parse_envelope_u16(&table, "mtu"),
         tun_name: parse_envelope_string(&table, "tun_name").filter(|name| !name.is_empty()),
         dns: parse_typed_list(&table, "dns"),
+        route_policy: parse_typed(&table, "route_policy"),
+        domestic_dns: parse_typed_list(&table, "domestic_dns"),
+        overseas_dns: parse_typed_list(&table, "overseas_dns"),
+        dns_listen: parse_typed(&table, "dns_listen"),
         // 策略类字段：出现即可由 apply_policy_change 热应用
         compress: parse_envelope_bool(&table, "compress"),
         rtx: parse_envelope_bool(&table, "rtx"),

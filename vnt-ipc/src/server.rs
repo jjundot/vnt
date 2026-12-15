@@ -147,6 +147,33 @@ async fn handle_connection(
                         Some("已关闭分流路由与隧道 DNS".to_string()),
                     ))
                 }
+                "smart" | "mode:smart" => {
+                    let status = vnt_api
+                        .set_route_policy_mode(vnt_core::dns_router::RoutePolicyMode::Smart)
+                        .await?;
+                    ResponsePayload::RouteStatus(to_ipc_route_status(
+                        status,
+                        Some("已切换为智能分流模式（CN直连 + 分流DNS）".to_string()),
+                    ))
+                }
+                "full" | "mode:full" => {
+                    let status = vnt_api
+                        .set_route_policy_mode(vnt_core::dns_router::RoutePolicyMode::Full)
+                        .await?;
+                    ResponsePayload::RouteStatus(to_ipc_route_status(
+                        status,
+                        Some("已切换为全隧道模式（海外DNS屏蔽IPv6）".to_string()),
+                    ))
+                }
+                "lan" | "mode:lan" => {
+                    let status = vnt_api
+                        .set_route_policy_mode(vnt_core::dns_router::RoutePolicyMode::Lan)
+                        .await?;
+                    ResponsePayload::RouteStatus(to_ipc_route_status(
+                        status,
+                        Some("已切换为仅内网组网模式".to_string()),
+                    ))
+                }
                 "clean" => {
                     #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
                     let msg = {
@@ -196,6 +223,7 @@ fn to_ipc_route_status(
     RouteStatus {
         enabled: status.enabled,
         mode: status.mode,
+        policy_mode: status.policy_mode,
         geoip_enabled: status.geoip_enabled,
         tunnel_route_count: status.tunnel_route_count as u32,
         direct_rule_count: status.direct_rule_count as u32,
@@ -219,6 +247,31 @@ fn to_ipc_route_status(
             url: status.geoip.url,
             last_error: status.geoip.last_error,
             updating: status.geoip.updating,
+        }),
+        split_dns: Some(crate::message::SplitDnsStatusInfo {
+            running: status.split_dns.running,
+            listen_addr: status.split_dns.listen_addr,
+            mode: status.split_dns.mode,
+            domestic_dns: status
+                .split_dns
+                .domestic_dns
+                .into_iter()
+                .map(|ip| ip.to_string())
+                .collect(),
+            overseas_dns: status
+                .split_dns
+                .overseas_dns
+                .into_iter()
+                .map(|ip| ip.to_string())
+                .collect(),
+            cache_entries: status.split_dns.cache_entries as u32,
+            total_queries: status.split_dns.total_queries,
+            cache_hits: status.split_dns.cache_hits,
+            direct_queries: status.split_dns.direct_queries,
+            overseas_queries: status.split_dns.overseas_queries,
+            ipv6_blocked: status.split_dns.ipv6_blocked,
+            geosite_direct_count: status.split_dns.geosite_direct_count as u32,
+            geosite_overseas_count: status.split_dns.geosite_overseas_count as u32,
         }),
         message,
     }

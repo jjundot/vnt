@@ -5,7 +5,14 @@ import AppSelect from "../components/AppSelect.vue";
 import ConfigHelp from "../components/ConfigHelp.vue";
 import { useUiStore } from "../stores/ui";
 import { getConfig, previewSubscription, saveConfig } from "../api";
-import { emptyFormData, parseTomlToForm, formToToml, NEW_CONFIG_TEMPLATE } from "../utils/toml";
+import {
+  DEFAULT_DOMESTIC_DNS,
+  DEFAULT_OVERSEAS_DNS,
+  emptyFormData,
+  parseTomlToForm,
+  formToToml,
+  NEW_CONFIG_TEMPLATE,
+} from "../utils/toml";
 import { configHelp } from "../utils/configHelp";
 import { isValidIpv4 } from "../utils/ipv4";
 
@@ -43,6 +50,12 @@ const deviceModeOptions = [
   { value: "tun", label: "TUN(三层)" },
   { value: "tap", label: "TAP(二层)" },
 ];
+const routePolicyOptions = [
+  { value: "smart", label: "智能分流 (CN直连+分流DNS)" },
+  { value: "full", label: "全隧道 (海外DNS屏蔽IPv6)" },
+  { value: "lan", label: "仅内网组网" },
+  { value: "", label: "自定义 (按路由/DNS项生效)" },
+];
 const isWindows = /Windows/i.test(globalThis.navigator?.userAgent || "");
 
 // 分区折叠状态：子网路由、端口映射、STUN 属于高级配置，默认折叠
@@ -67,6 +80,8 @@ const resetSections = (data) => {
   // 隧道 DNS：至少保留一行可编辑地址（列表为空时补一行空地址）
   if (!Array.isArray(data.dns)) data.dns = [];
   if (data.dns.length === 0) data.dns = [""];
+  if (!Array.isArray(data.domestic_dns)) data.domestic_dns = [];
+  if (!Array.isArray(data.overseas_dns)) data.overseas_dns = [];
   if (
     data.input.length ||
     data.direct_route.length ||
@@ -221,11 +236,21 @@ const handleSave = async () => {
         return;
       }
       // 与后端一致：保存的非空 DNS 地址都必须是严格 IPv4。
-      const invalid = (formData.value.dns || [])
-        .map((s) => (s || "").trim())
-        .filter((s) => s && !isValidIpv4(s));
-      if (invalid.length > 0) {
-        ui.toast.error("DNS 地址无效（需为 IPv4）：" + invalid.join(", "));
+      const checkIpv4List = (list, label) => {
+        const bad = (list || [])
+          .map((s) => (s || "").trim())
+          .filter((s) => s && !isValidIpv4(s));
+        if (bad.length > 0) {
+          ui.toast.error(`${label}地址无效（需为 IPv4）：` + bad.join(", "));
+          return false;
+        }
+        return true;
+      };
+      if (
+        !checkIpv4List(formData.value.dns, "DNS ") ||
+        !checkIpv4List(formData.value.domestic_dns, "国内 DNS ") ||
+        !checkIpv4List(formData.value.overseas_dns, "海外 DNS ")
+      ) {
         return;
       }
       configContent = formToToml(formData.value, sourceToml.value);
@@ -276,6 +301,26 @@ const removeDns = (index) => {
   } else {
     formData.value.dns.splice(index, 1);
   }
+};
+const addDomesticDns = () => {
+  if (!Array.isArray(formData.value.domestic_dns)) formData.value.domestic_dns = [];
+  formData.value.domestic_dns.push("");
+};
+const removeDomesticDns = (index) => {
+  formData.value.domestic_dns.splice(index, 1);
+};
+const fillDefaultDomesticDns = () => {
+  formData.value.domestic_dns = [...DEFAULT_DOMESTIC_DNS];
+};
+const addOverseasDns = () => {
+  if (!Array.isArray(formData.value.overseas_dns)) formData.value.overseas_dns = [];
+  formData.value.overseas_dns.push("");
+};
+const removeOverseasDns = (index) => {
+  formData.value.overseas_dns.splice(index, 1);
+};
+const fillDefaultOverseasDns = () => {
+  formData.value.overseas_dns = [...DEFAULT_OVERSEAS_DNS];
 };
 
 // geoip:cn 快捷开关：在 direct_route 中增删 "geoip:cn"
@@ -645,21 +690,127 @@ const sectionChevronClass = (expanded) =>
                 </div>
               </div>
 
-              <!-- 隧道 DNS -->
+              <!-- 一键分流策略 & 国内外 DNS -->
               <div class="mt-5 rounded-lg border border-slate-200 p-4 dark:border-slate-700">
-                <div class="mb-3 flex items-center gap-2">
-                  <svg class="h-4 w-4 text-indigo-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0zM3.6 9h16.8M3.6 15h16.8M12 3a15 15 0 010 18 15 15 0 010-18z" />
-                  </svg>
-                  <span class="text-sm font-semibold text-slate-900 dark:text-white">网卡 DNS</span>
+                <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex items-center gap-2">
+                    <svg class="h-4 w-4 text-indigo-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0zM3.6 9h16.8M3.6 15h16.8M12 3a15 15 0 010 18 15 15 0 010-18z" />
+                    </svg>
+                    <span class="text-sm font-semibold text-slate-900 dark:text-white">一键分流策略与 DNS</span>
+                    <ConfigHelp :help="configHelp.route_policy" />
+                  </div>
                 </div>
 
-                <p class="text-xs text-slate-400">填写后应用到虚拟网卡；清空全部地址则使用系统 DNS。</p>
+                <!-- 策略模式按钮组 -->
+                <div class="grid grid-cols-2 gap-2 md:grid-cols-4">
+                  <button
+                    v-for="opt in routePolicyOptions"
+                    :key="opt.value"
+                    type="button"
+                    @click="formData.route_policy = opt.value"
+                    :class="
+                      formData.route_policy === opt.value
+                        ? 'border-indigo-500 bg-indigo-50 text-indigo-700 dark:border-indigo-400 dark:bg-indigo-900/40 dark:text-indigo-200'
+                        : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/50 dark:text-slate-300 dark:hover:bg-slate-800'
+                    "
+                    class="rounded-lg border px-3 py-2 text-left text-xs font-medium transition-colors"
+                  >
+                    {{ opt.label }}
+                  </button>
+                </div>
 
-                <div class="mt-3">
+                <p class="mt-2 text-xs text-slate-400">
+                  <template v-if="formData.route_policy === 'smart'">
+                    中国大陆流量 (<code class="rounded bg-slate-100 px-1 font-mono dark:bg-slate-800">geoip:cn</code>) 自动走本地直连，其余走远端；内置三段式分流 DNS（带 TTL 缓存，海外自动屏蔽 IPv6 AAAA）。
+                  </template>
+                  <template v-else-if="formData.route_policy === 'full'">
+                    所有公网 IPv4 流量走远端隧道，DNS 全走海外上游并自动屏蔽 IPv6 (AAAA) 防止绕路。
+                  </template>
+                  <template v-else-if="formData.route_policy === 'lan'">
+                    仅保留虚拟网与内网子网路由，不接管默认出口和系统 DNS。
+                  </template>
+                  <template v-else>
+                    未指定策略模式，沿用下方 <code class="rounded bg-slate-100 px-1 font-mono dark:bg-slate-800">dns</code> 与 <code class="rounded bg-slate-100 px-1 font-mono dark:bg-slate-800">direct_route</code> 配置。
+                  </template>
+                </p>
+
+                <!-- 国内 DNS & 海外 DNS 配置 -->
+                <div v-if="formData.route_policy === 'smart' || formData.route_policy === 'full'" class="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
+                  <!-- 国内直连 DNS -->
+                  <div v-if="formData.route_policy === 'smart'" class="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-700 dark:bg-slate-800/40">
+                    <div class="mb-2 flex items-center justify-between gap-2">
+                      <label class="flex items-center text-xs font-semibold text-slate-700 dark:text-slate-200">
+                        国内直连 DNS <ConfigHelp :help="configHelp.domestic_dns" />
+                      </label>
+                      <button type="button" class="text-xs text-indigo-600 hover:underline dark:text-indigo-400" @click="fillDefaultDomesticDns">
+                        填入默认
+                      </button>
+                    </div>
+                    <p class="mb-2 text-[11px] text-slate-400">
+                      留空默认：阿里 223.5.5.5 · 腾讯 119.29.29.29 · 114.114.114.114
+                    </p>
+                    <div class="space-y-1.5">
+                      <div v-for="(entry, index) in formData.domestic_dns" :key="index" class="flex items-center gap-1.5">
+                        <input
+                          v-model="formData.domestic_dns[index]"
+                          placeholder="例如：223.5.5.5"
+                          class="input flex-1 font-mono text-xs"
+                        />
+                        <button type="button" :class="removeBtnClass" @click="removeDomesticDns(index)">✕</button>
+                      </div>
+                    </div>
+                    <button type="button" :class="addBtnClass" class="mt-2 text-xs" @click="addDomesticDns">
+                      ＋ 添加国内 DNS
+                    </button>
+                  </div>
+
+                  <!-- 海外隧道 DNS -->
+                  <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-700 dark:bg-slate-800/40">
+                    <div class="mb-2 flex items-center justify-between gap-2">
+                      <label class="flex items-center text-xs font-semibold text-slate-700 dark:text-slate-200">
+                        海外隧道 DNS <ConfigHelp :help="configHelp.overseas_dns" />
+                      </label>
+                      <button type="button" class="text-xs text-indigo-600 hover:underline dark:text-indigo-400" @click="fillDefaultOverseasDns">
+                        填入默认
+                      </button>
+                    </div>
+                    <p class="mb-2 text-[11px] text-slate-400">
+                      留空默认：Cloudflare 1.1.1.1 · Google 8.8.8.8 · OpenDNS 208.67.222.222
+                    </p>
+                    <div class="space-y-1.5">
+                      <div v-for="(entry, index) in formData.overseas_dns" :key="index" class="flex items-center gap-1.5">
+                        <input
+                          v-model="formData.overseas_dns[index]"
+                          placeholder="例如：1.1.1.1 或远端虚拟 IP"
+                          class="input flex-1 font-mono text-xs"
+                        />
+                        <button type="button" :class="removeBtnClass" @click="removeOverseasDns(index)">✕</button>
+                      </div>
+                    </div>
+                    <button type="button" :class="addBtnClass" class="mt-2 text-xs" @click="addOverseasDns">
+                      ＋ 添加海外 DNS
+                    </button>
+                  </div>
+                </div>
+
+                <!-- 可选分流 DNS 监听地址 -->
+                <div v-if="formData.route_policy === 'smart' || formData.route_policy === 'full'" class="mt-3">
+                  <label class="mb-1.5 flex items-center text-xs font-medium text-slate-600 dark:text-slate-300">
+                    本地分流 DNS 监听地址（可选） <ConfigHelp :help="configHelp.dns_listen" />
+                  </label>
+                  <input
+                    v-model="formData.dns_listen"
+                    placeholder="留空自动绑定虚拟网卡 IP:53（OpenWrt 53 被占时可填 127.0.0.1:5353）"
+                    class="input font-mono text-xs"
+                  />
+                </div>
+
+                <!-- 传统网卡 DNS（未启用一键策略时显示，保持兼容） -->
+                <div v-if="!formData.route_policy" class="mt-4 border-t border-slate-200 pt-3 dark:border-slate-700">
                   <div class="mb-2 flex items-center justify-between">
                     <label class="flex items-center text-sm font-medium text-slate-600 dark:text-slate-300">
-                      DNS 服务器 <ConfigHelp :help="configHelp.dns" />
+                      网卡隧道 DNS <ConfigHelp :help="configHelp.dns" />
                     </label>
                     <span class="text-xs text-slate-400">第一行主用，其余备用</span>
                   </div>
@@ -688,12 +839,6 @@ const sectionChevronClass = (expanded) =>
                   <button type="button" :class="addBtnClass" class="mt-2" @click="addDns">
                     <span class="text-base leading-none">＋</span> 添加 DNS 服务器
                   </button>
-                  <p class="mt-2 flex items-start gap-1.5 text-xs text-slate-400">
-                    <svg class="mt-0.5 h-3.5 w-3.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-                    </svg>
-                    <span>支持 Windows / Linux；填写后自动通过隧道路由 DNS（优先级高于 <code class="rounded bg-slate-100 px-1 font-mono dark:bg-slate-800">geoip:cn</code> 直连），可填对端虚拟 IP（如 <code class="rounded bg-slate-100 px-1 font-mono dark:bg-slate-800">10.26.0.3</code>）或公网 DNS（如 <code class="rounded bg-slate-100 px-1 font-mono dark:bg-slate-800">8.8.8.8</code>）。</span>
-                  </p>
                 </div>
               </div>
             </div>

@@ -50,6 +50,10 @@ impl NetworkManager {
         let structural_change = address.is_some()
             || change.config.input != self.config.input
             || change.config.direct_route != self.config.direct_route
+            || change.config.route_policy != self.config.route_policy
+            || change.config.domestic_dns != self.config.domestic_dns
+            || change.config.overseas_dns != self.config.overseas_dns
+            || change.config.dns_listen != self.config.dns_listen
             || change.config.geoip_url != self.config.geoip_url
             || change.config.geoip_update_interval_hours != self.config.geoip_update_interval_hours
             || normalized_routes(self.app_state.subnet_route.applied_routes())
@@ -269,15 +273,21 @@ impl NetworkManager {
                     .set_network(address.ip, address.prefix_len)
                     .await?;
             }
+            let virtual_ip = self.app_state.network.get().map(|n| n.ip);
             let virtual_network = self.app_state.network.network();
             self.route_controller
-                .apply_snapshot(
-                    change.routes.clone(),
-                    change.config.direct_route.clone(),
-                    change.config.dns.clone(),
+                .apply_snapshot(crate::core::route_controller::RouteApplyConfig {
+                    tunnel_routes: change.routes.clone(),
+                    direct_rules: change.config.direct_route.clone(),
+                    dns_servers: change.config.dns.clone(),
+                    route_policy: change.config.route_policy,
+                    domestic_dns: change.config.domestic_dns.clone(),
+                    overseas_dns: change.config.overseas_dns.clone(),
+                    dns_listen: change.config.dns_listen,
+                    virtual_ip,
                     virtual_network,
-                    &self.config.server_addr,
-                )
+                    server_addrs: self.config.server_addr.clone(),
+                })
                 .await;
             // MTU 热更新：桌面平台 tun-rs 支持动态修改，无需重建设备
             let mtu = change.config.mtu.or(self.config.mtu).unwrap_or(DEFAULT_MTU);
@@ -349,8 +359,10 @@ impl NetworkManager {
         if let Some(tun_name) = change.config.tun_name.clone() {
             config = config.set_tun_name(tun_name);
         }
-        // 重建网卡同样按当前生效配置应用隧道 DNS。
-        config = config.set_dns(change.config.dns.clone());
+        // 重建网卡同样按当前生效配置应用隧道 DNS（启用路由策略模式时交由 RouteController 统一托管）。
+        if change.config.route_policy.is_none() {
+            config = config.set_dns(change.config.dns.clone());
+        }
         Ok(config)
     }
 
@@ -647,6 +659,10 @@ impl NetworkManager {
                 .set_route_table(change.config.input.clone());
         }
         self.config.dns = change.config.dns.clone();
+        self.config.route_policy = change.config.route_policy;
+        self.config.domestic_dns = change.config.domestic_dns.clone();
+        self.config.overseas_dns = change.config.overseas_dns.clone();
+        self.config.dns_listen = change.config.dns_listen;
         self.config.direct_route = change.config.direct_route.clone();
         self.config.geoip_url = change.config.geoip_url.clone();
         self.config.geoip_update_interval_hours = change.config.geoip_update_interval_hours;

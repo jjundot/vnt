@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use vnt_core::context::config::{Config, DeviceMode, PeerAddress, PunchRule, TurnRule, VirtualIp};
+use vnt_core::dns_router::RoutePolicyMode;
 use vnt_core::nat::{DirectRouteRule, NetInput, SubnetMapping};
 use vnt_core::tls::verifier::CertValidationMode;
 use vnt_core::tunnel_core::server::transport::config::ProtocolAddress;
@@ -56,6 +57,14 @@ pub struct FileConfig {
     pub mtu: Option<u16>,
     /// 隧道 DNS 服务器地址列表（严格 IPv4，主备顺序）
     pub dns: Option<Vec<String>>,
+    /// 一键路由策略模式：`smart` / `full` / `lan`
+    pub route_policy: Option<RoutePolicyMode>,
+    /// 国内直连 DNS 列表（IPv4）
+    pub domestic_dns: Option<Vec<String>>,
+    /// 海外隧道 DNS 列表（IPv4）
+    pub overseas_dns: Option<Vec<String>>,
+    /// 可选本地分流 DNS 监听地址
+    pub dns_listen: Option<SocketAddr>,
     pub ctrl_port: Option<u16>,
     pub port_mapping: Option<Vec<String>>,
     pub allow_mapping: Option<bool>,
@@ -137,6 +146,10 @@ impl FileConfig {
             legacy_no_tun,
             mtu,
             dns,
+            route_policy,
+            domestic_dns,
+            overseas_dns,
+            dns_listen,
             ctrl_port,
             port_mapping,
             allow_mapping,
@@ -275,6 +288,18 @@ pub struct Args {
     /// 直连分流规则，可重复指定（支持 geoip:cn 或 IPv4 CIDR，命中后自动走系统默认网关直连）
     #[clap(long)]
     pub direct_route: Vec<DirectRouteRule>,
+    /// 一键路由策略模式：smart（智能分流：CN直连+分流DNS）、full（全隧道）、lan（仅内网组网）
+    #[clap(long)]
+    pub route_policy: Option<RoutePolicyMode>,
+    /// 国内直连 DNS 服务器列表（IPv4，可重复指定，默认阿里/腾讯/114）
+    #[clap(long)]
+    pub domestic_dns: Vec<String>,
+    /// 海外隧道 DNS 服务器列表（IPv4，可重复指定，默认 Cloudflare/Google/OpenDNS）
+    #[clap(long)]
+    pub overseas_dns: Vec<String>,
+    /// 本地分流 DNS 监听地址（默认自动虚拟网卡 IP:53，如 127.0.0.1:5353 对接 dnsmasq）
+    #[clap(long)]
+    pub dns_listen: Option<SocketAddr>,
     /// 自定义 geoip:cn 动态数据库上游 URL（留空使用内置默认公用地址）
     #[clap(long)]
     pub geoip_url: Option<String>,
@@ -516,6 +541,22 @@ fn build_from_args_and_file(args: Args, file: FileConfig) -> anyhow::Result<(Con
                 args.dns.clone()
             },
         )?,
+        route_policy: args.route_policy.or(file.route_policy),
+        domestic_dns: parse_dns_servers(
+            if args.domestic_dns.is_empty() {
+                file.domestic_dns.clone().unwrap_or_default()
+            } else {
+                args.domestic_dns.clone()
+            },
+        )?,
+        overseas_dns: parse_dns_servers(
+            if args.overseas_dns.is_empty() {
+                file.overseas_dns.clone().unwrap_or_default()
+            } else {
+                args.overseas_dns.clone()
+            },
+        )?,
+        dns_listen: args.dns_listen.or(file.dns_listen),
         port_mapping,
         allow_port_mapping: args.allow_mapping || file.allow_mapping.unwrap_or(false),
         allow_reverse_proxy: args.allow_reverse_proxy || file.allow_reverse_proxy.unwrap_or(false),
@@ -575,6 +616,10 @@ fn build_from_args_only(args: Args) -> anyhow::Result<(Config, CtrlConfig)> {
         device_mode: args.device_mode.unwrap_or_default(),
         mtu: args.mtu,
         dns: parse_dns_servers(args.dns.clone())?,
+        route_policy: args.route_policy,
+        domestic_dns: parse_dns_servers(args.domestic_dns.clone())?,
+        overseas_dns: parse_dns_servers(args.overseas_dns.clone())?,
+        dns_listen: args.dns_listen,
         port_mapping: args.port_mapping,
         allow_port_mapping: args.allow_mapping,
         allow_reverse_proxy: args.allow_reverse_proxy,
@@ -646,6 +691,10 @@ fn build_from_file_only(file: FileConfig) -> anyhow::Result<(Config, CtrlConfig)
         device_mode: file.device_mode.unwrap_or_default(),
         mtu: file.mtu,
         dns: parse_dns_servers(file.dns.clone().unwrap_or_default())?,
+        route_policy: file.route_policy,
+        domestic_dns: parse_dns_servers(file.domestic_dns.clone().unwrap_or_default())?,
+        overseas_dns: parse_dns_servers(file.overseas_dns.clone().unwrap_or_default())?,
+        dns_listen: file.dns_listen,
         port_mapping,
         allow_port_mapping: file.allow_mapping.unwrap_or(false),
         allow_reverse_proxy: file.allow_reverse_proxy.unwrap_or(false),
@@ -786,6 +835,18 @@ server = ["{example_protocol}://1.2.3.4:29872"]
 # 直连分流规则（搭配 0.0.0.0/0 出口路由使用）：命中后自动走系统默认物理网关直连
 # 支持 "geoip:cn"（中国大陆 IPv4）与自定义 IPv4 CIDR/IP
 # direct_route = ["geoip:cn", "192.168.0.0/16"]
+
+# 一键路由策略模式：smart（智能分流：CN直连+分流DNS）、full（全隧道）、lan（仅内网组网）
+# route_policy = "smart"
+
+# 国内直连 DNS（智能分流模式使用，留空默认阿里/腾讯/114）
+# domestic_dns = ["223.5.5.5", "119.29.29.29", "114.114.114.114"]
+
+# 海外隧道 DNS（智能分流/全隧道模式使用，留空默认 Cloudflare/Google/OpenDNS）
+# overseas_dns = ["1.1.1.1", "8.8.8.8", "208.67.222.222"]
+
+# 可选本地分流 DNS 监听地址（默认自动绑定虚拟网卡 IP:53，如 127.0.0.1:5353 对接 dnsmasq）
+# dns_listen = "127.0.0.1:5353"
 
 # geoip:cn 动态数据库上游 URL（默认优先动态拉取与缓存，失败自动回退内置预置库）
 # geoip_url = "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/cn.txt"

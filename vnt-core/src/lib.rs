@@ -2,6 +2,7 @@ pub(crate) mod compression;
 pub mod context;
 pub mod core;
 pub mod crypto;
+pub mod dns_router;
 pub(crate) mod ethernet;
 pub(crate) mod event_script;
 #[cfg(feature = "fec")]

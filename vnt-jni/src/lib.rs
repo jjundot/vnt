@@ -1435,6 +1435,14 @@ fn parse_config_from_json(json_str: &str, managed: bool) -> anyhow::Result<Confi
         #[serde(default)]
         dns: Vec<String>,
         #[serde(default)]
+        route_policy: Option<vnt_core::dns_router::RoutePolicyMode>,
+        #[serde(default)]
+        domestic_dns: Vec<String>,
+        #[serde(default)]
+        overseas_dns: Vec<String>,
+        #[serde(default)]
+        dns_listen: Option<SocketAddr>,
+        #[serde(default)]
         port_mapping: Vec<String>,
         #[serde(default)]
         allow_mapping: bool,
@@ -1555,6 +1563,30 @@ fn parse_config_from_json(json_str: &str, managed: bool) -> anyhow::Result<Confi
                 .map_err(|error| anyhow::anyhow!("invalid DNS address '{}': {}", value, error))?,
         );
     }
+    let mut domestic_dns = Vec::with_capacity(cfg.domestic_dns.len());
+    for raw in &cfg.domestic_dns {
+        let value = raw.trim();
+        if value.is_empty() {
+            continue;
+        }
+        domestic_dns.push(
+            value
+                .parse::<std::net::Ipv4Addr>()
+                .map_err(|error| anyhow::anyhow!("invalid domestic DNS '{}': {}", value, error))?,
+        );
+    }
+    let mut overseas_dns = Vec::with_capacity(cfg.overseas_dns.len());
+    for raw in &cfg.overseas_dns {
+        let value = raw.trim();
+        if value.is_empty() {
+            continue;
+        }
+        overseas_dns.push(
+            value
+                .parse::<std::net::Ipv4Addr>()
+                .map_err(|error| anyhow::anyhow!("invalid overseas DNS '{}': {}", value, error))?,
+        );
+    }
 
     let config = Config {
         server_addr: server_addrs,
@@ -1586,6 +1618,10 @@ fn parse_config_from_json(json_str: &str, managed: bool) -> anyhow::Result<Confi
         device_mode: cfg.device_mode,
         mtu: cfg.mtu,
         dns,
+        route_policy: cfg.route_policy,
+        domestic_dns,
+        overseas_dns,
+        dns_listen: cfg.dns_listen,
         port_mapping,
         allow_port_mapping: cfg.allow_mapping,
         allow_reverse_proxy: cfg.allow_reverse_proxy,

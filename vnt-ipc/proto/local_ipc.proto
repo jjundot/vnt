@@ -59,6 +59,22 @@ message GeoIpStatusInfo {
   bool updating = 7;
 }
 
+message SplitDnsStatusInfo {
+  bool running = 1;
+  optional string listen_addr = 2;
+  string mode = 3;
+  repeated string domestic_dns = 4;
+  repeated string overseas_dns = 5;
+  uint32 cache_entries = 6;
+  uint64 total_queries = 7;
+  uint64 cache_hits = 8;
+  uint64 direct_queries = 9;
+  uint64 overseas_queries = 10;
+  uint64 ipv6_blocked = 11;
+  uint32 geosite_direct_count = 12;
+  uint32 geosite_overseas_count = 13;
+}
+
 message RouteStatus {
   bool enabled = 1;
   string mode = 2;
@@ -71,6 +87,8 @@ message RouteStatus {
   GeoIpStatusInfo geoip = 9;
   optional string message = 10;
   bool geoip_enabled = 11;
+  string policy_mode = 12;
+  SplitDnsStatusInfo split_dns = 13;
 }
 
 message IpcResponse{

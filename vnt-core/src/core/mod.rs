@@ -176,6 +176,7 @@ impl NetworkManager {
     }
 
     pub async fn stop(self) {
+        self.route_controller.stop_split_dns();
         #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
         {
             let _ = self.device_io_manager.set_dns(&[]).await;
@@ -337,6 +338,7 @@ impl NetworkManager {
         let route_controller = route_controller::RouteController::new(
             device_io_manager.clone(),
             geoip_manager,
+            default_interface.clone(),
             task_group.clone(),
             config.device_mode.has_device(),
         );
@@ -875,13 +877,18 @@ impl NetworkManager {
                 .await?;
             #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
             self.route_controller
-                .apply_snapshot(
-                    routes,
-                    self.config.direct_route.clone(),
-                    self.config.dns.clone(),
-                    Some(network.network()),
-                    &self.config.server_addr,
-                )
+                .apply_snapshot(route_controller::RouteApplyConfig {
+                    tunnel_routes: routes,
+                    direct_rules: self.config.direct_route.clone(),
+                    dns_servers: self.config.dns.clone(),
+                    route_policy: self.config.route_policy,
+                    domestic_dns: self.config.domestic_dns.clone(),
+                    overseas_dns: self.config.overseas_dns.clone(),
+                    dns_listen: self.config.dns_listen,
+                    virtual_ip: Some(network.ip),
+                    virtual_network: Some(network.network()),
+                    server_addrs: self.config.server_addr.clone(),
+                })
                 .await;
         }
         Ok(())

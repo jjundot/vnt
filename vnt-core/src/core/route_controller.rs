@@ -1,3 +1,8 @@
+use crate::dns_router::{
+    DnsRouterMode, RoutePolicyMode, SplitDnsStats, effective_domestic_dns, effective_overseas_dns,
+};
+#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+use crate::dns_router::server::{RuntimeDnsConfig, SplitDnsRuntime};
 use crate::geoip::{GeoIpManager, GeoIpStatus};
 use crate::nat::{DirectRouteRule, NetInput, cidr_set};
 use crate::tun::DeviceIOManager;
@@ -5,8 +10,9 @@ use crate::tunnel_core::server::transport::config::ProtocolAddress;
 use crate::utils::task_control::TaskGroup;
 use ipnet::Ipv4Net;
 use parking_lot::Mutex as SyncMutex;
+use rustp2p_core::socket::LocalInterface;
 use serde::{Deserialize, Serialize};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
@@ -18,6 +24,8 @@ use crate::system_subnet_routes::{CleanupReport, SystemRoutePlan, SystemRouteSum
 pub struct RouteControlStatus {
     pub enabled: bool,
     pub mode: String,
+    /// Active one-click policy mode: `"smart"`, `"full"`, or `"lan"`.
+    pub policy_mode: String,
     pub geoip_enabled: bool,
     pub tunnel_route_count: usize,
     pub direct_rule_count: usize,
@@ -26,6 +34,21 @@ pub struct RouteControlStatus {
     pub dns_servers: Vec<Ipv4Addr>,
     pub tunnel_dns_routed: Vec<Ipv4Addr>,
     pub geoip: GeoIpStatus,
+    pub split_dns: SplitDnsStats,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RouteApplyConfig {
+    pub tunnel_routes: Vec<NetInput>,
+    pub direct_rules: Vec<DirectRouteRule>,
+    pub dns_servers: Vec<Ipv4Addr>,
+    pub route_policy: Option<RoutePolicyMode>,
+    pub domestic_dns: Vec<Ipv4Addr>,
+    pub overseas_dns: Vec<Ipv4Addr>,
+    pub dns_listen: Option<SocketAddr>,
+    pub virtual_ip: Option<Ipv4Addr>,
+    pub virtual_network: Option<Ipv4Net>,
+    pub server_addrs: Vec<ProtocolAddress>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -33,9 +56,15 @@ struct RouteSnapshot {
     #[cfg_attr(any(target_os = "android", target_os = "ios", target_os = "tvos"), allow(dead_code))]
     has_device: bool,
     enabled: bool,
+    policy_mode: Option<RoutePolicyMode>,
     tunnel_routes: Vec<NetInput>,
     direct_rules: Vec<DirectRouteRule>,
     dns_servers: Vec<Ipv4Addr>,
+    domestic_dns: Vec<Ipv4Addr>,
+    overseas_dns: Vec<Ipv4Addr>,
+    dns_listen: Option<SocketAddr>,
+    #[cfg_attr(any(target_os = "android", target_os = "ios", target_os = "tvos"), allow(dead_code))]
+    virtual_ip: Option<Ipv4Addr>,
     #[cfg_attr(any(target_os = "android", target_os = "ios", target_os = "tvos"), allow(dead_code))]
     virtual_network: Option<Ipv4Net>,
     #[cfg_attr(any(target_os = "android", target_os = "ios", target_os = "tvos"), allow(dead_code))]
@@ -53,8 +82,12 @@ struct RouteControllerInner {
     #[cfg_attr(any(target_os = "android", target_os = "ios", target_os = "tvos"), allow(dead_code))]
     device_io: DeviceIOManager,
     geoip: GeoIpManager,
+    #[cfg_attr(any(target_os = "android", target_os = "ios", target_os = "tvos"), allow(dead_code))]
+    physical_interface: Option<LocalInterface>,
     task_group: TaskGroup,
     state: AsyncMutex<RouteSnapshot>,
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+    dns_runtime: SyncMutex<Option<SplitDnsRuntime>>,
     cached_status: SyncMutex<RouteControlStatus>,
 }
 
@@ -62,6 +95,7 @@ impl RouteController {
     pub(crate) fn new(
         device_io: DeviceIOManager,
         geoip: GeoIpManager,
+        physical_interface: Option<LocalInterface>,
         task_group: TaskGroup,
         has_device: bool,
     ) -> Self {
@@ -69,6 +103,7 @@ impl RouteController {
         let initial = RouteControlStatus {
             enabled: true,
             mode: "none".to_string(),
+            policy_mode: "lan".to_string(),
             geoip: initial_geoip,
             ..Default::default()
         };
@@ -76,12 +111,15 @@ impl RouteController {
             inner: Arc::new(RouteControllerInner {
                 device_io,
                 geoip,
+                physical_interface,
                 task_group,
                 state: AsyncMutex::new(RouteSnapshot {
                     has_device,
                     enabled: true,
                     ..Default::default()
                 }),
+                #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+                dns_runtime: SyncMutex::new(None),
                 cached_status: SyncMutex::new(initial),
             }),
         }
@@ -111,16 +149,46 @@ impl RouteController {
     pub(crate) fn status(&self) -> RouteControlStatus {
         let mut status = self.inner.cached_status.lock().clone();
         status.geoip = self.inner.geoip.status();
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+        {
+            status.split_dns = self
+                .inner
+                .dns_runtime
+                .lock()
+                .as_ref()
+                .map(|runtime| runtime.stats())
+                .unwrap_or_default();
+        }
         status
     }
 
+    /// Stops any running built-in split DNS listener (called during shutdown).
+    pub(crate) fn stop_split_dns(&self) {
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+        if let Some(runtime) = self.inner.dns_runtime.lock().take() {
+            runtime.stop();
+        }
+    }
+
+    fn effective_wants_geoip(
+        policy_mode: Option<RoutePolicyMode>,
+        direct_rules: &[DirectRouteRule],
+    ) -> bool {
+        match policy_mode {
+            Some(RoutePolicyMode::Smart) => true,
+            Some(RoutePolicyMode::Full | RoutePolicyMode::Lan) => false,
+            None => direct_rules.iter().any(DirectRouteRule::is_geoip_cn),
+        }
+    }
+
     /// Synchronizes the GeoIP lifecycle strictly with whether `geoip:cn` is
-    /// actively configured:
-    /// - When `geoip:cn` is NOT configured: never initialize, fetch, or keep a
-    ///   background hot-update loop running (cancels any previously started loop).
-    /// - When `geoip:cn` IS configured: initialize once and run the background updater.
-    pub(crate) async fn sync_geoip_lifecycle(&self, direct_rules: &[DirectRouteRule]) {
-        let want_geoip = direct_rules.iter().any(DirectRouteRule::is_geoip_cn);
+    /// actively required by the current policy mode or `direct_rules`.
+    pub(crate) async fn sync_geoip_lifecycle(
+        &self,
+        policy_mode: Option<RoutePolicyMode>,
+        direct_rules: &[DirectRouteRule],
+    ) {
+        let want_geoip = Self::effective_wants_geoip(policy_mode, direct_rules);
         let (need_init, new_cancel) = {
             let mut state = self.inner.state.lock().await;
             if !want_geoip {
@@ -152,28 +220,48 @@ impl RouteController {
 
     /// Commits a full route/direct/DNS snapshot and reconciles OS routes and DNS.
     #[cfg_attr(any(target_os = "android", target_os = "ios", target_os = "tvos"), allow(dead_code))]
-    pub(crate) async fn apply_snapshot(
-        &self,
-        tunnel_routes: Vec<NetInput>,
-        direct_rules: Vec<DirectRouteRule>,
-        dns_servers: Vec<Ipv4Addr>,
-        virtual_network: Option<Ipv4Net>,
-        server_addrs: &[ProtocolAddress],
-    ) {
-        self.sync_geoip_lifecycle(&direct_rules).await;
-        let protected_server_ips = extract_literal_ipv4s(server_addrs);
+    pub(crate) async fn apply_snapshot(&self, cfg: RouteApplyConfig) {
+        self.sync_geoip_lifecycle(cfg.route_policy, &cfg.direct_rules)
+            .await;
+        let protected_server_ips = extract_literal_ipv4s(&cfg.server_addrs);
         let mut state = self.inner.state.lock().await;
-        state.tunnel_routes = tunnel_routes;
-        state.direct_rules = direct_rules;
-        state.dns_servers = dns_servers;
-        state.virtual_network = virtual_network;
+        state.tunnel_routes = cfg.tunnel_routes;
+        state.direct_rules = cfg.direct_rules;
+        state.dns_servers = cfg.dns_servers;
+        state.policy_mode = cfg.route_policy;
+        state.domestic_dns = cfg.domestic_dns;
+        state.overseas_dns = cfg.overseas_dns;
+        state.dns_listen = cfg.dns_listen;
+        state.virtual_ip = cfg.virtual_ip;
+        state.virtual_network = cfg.virtual_network;
         state.protected_server_ips = protected_server_ips;
         self.apply_locked(&state).await;
     }
 
+    /// Instant runtime one-click switch between `smart`, `full`, and `lan` modes
+    /// without disconnecting the VNT session.
+    pub(crate) async fn set_policy_mode(&self, mode: RoutePolicyMode) -> RouteControlStatus {
+        let direct_rules = {
+            let mut state = self.inner.state.lock().await;
+            state.enabled = true;
+            state.policy_mode = Some(mode);
+            if !Self::effective_wants_geoip(Some(mode), &state.direct_rules)
+                && let Some(cancel) = state.geoip_updater_cancel.take()
+            {
+                cancel.cancel();
+            }
+            state.direct_rules.clone()
+        };
+        self.sync_geoip_lifecycle(Some(mode), &direct_rules).await;
+        let state = self.inner.state.lock().await;
+        self.apply_locked(&state).await;
+        drop(state);
+        self.status()
+    }
+
     /// Instant runtime on/off switch for external/split routes and tunnel DNS.
     pub(crate) async fn set_enabled(&self, enabled: bool) -> RouteControlStatus {
-        let direct_rules = {
+        let (policy_mode, direct_rules) = {
             let mut state = self.inner.state.lock().await;
             state.enabled = enabled;
             if !enabled
@@ -181,10 +269,10 @@ impl RouteController {
             {
                 cancel.cancel();
             }
-            state.direct_rules.clone()
+            (state.policy_mode, state.direct_rules.clone())
         };
         if enabled {
-            self.sync_geoip_lifecycle(&direct_rules).await;
+            self.sync_geoip_lifecycle(policy_mode, &direct_rules).await;
         }
         let state = self.inner.state.lock().await;
         self.apply_locked(&state).await;
@@ -210,10 +298,10 @@ impl RouteController {
     pub(crate) async fn update_geoip_now(&self) -> anyhow::Result<GeoIpStatus> {
         let geoip_configured = {
             let state = self.inner.state.lock().await;
-            state.direct_rules.iter().any(DirectRouteRule::is_geoip_cn)
+            Self::effective_wants_geoip(state.policy_mode, &state.direct_rules)
         };
         if !geoip_configured {
-            anyhow::bail!("当前未配置 geoip:cn 策略，未启用 GeoIP 热更新");
+            anyhow::bail!("当前未启用 geoip:cn 分流策略，未启用 GeoIP 热更新");
         }
         let status = self.inner.geoip.update_now().await?;
         self.reapply_if_geoip_active().await;
@@ -221,8 +309,12 @@ impl RouteController {
     }
 
     async fn reapply_if_geoip_active(&self) {
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+        if let Some(runtime) = self.inner.dns_runtime.lock().as_ref() {
+            runtime.clear_cache();
+        }
         let state = self.inner.state.lock().await;
-        if state.enabled && state.direct_rules.iter().any(DirectRouteRule::is_geoip_cn) {
+        if state.enabled && Self::effective_wants_geoip(state.policy_mode, &state.direct_rules) {
             self.apply_locked(&state).await;
         } else {
             let mut cached = self.inner.cached_status.lock();
@@ -230,85 +322,239 @@ impl RouteController {
         }
     }
 
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+    async fn reconcile_split_dns(
+        &self,
+        desired_mode: Option<DnsRouterMode>,
+        state: &RouteSnapshot,
+        domestic_dns: Vec<Ipv4Addr>,
+        overseas_dns: Vec<Ipv4Addr>,
+    ) -> Option<SocketAddr> {
+        let Some(mode) = desired_mode else {
+            self.stop_split_dns();
+            return None;
+        };
+        let next_cfg = RuntimeDnsConfig {
+            mode,
+            domestic_dns,
+            overseas_dns,
+            physical_interface: self.inner.physical_interface.clone(),
+            tunnel_local_ip: state.virtual_ip,
+        };
+
+        // Reuse existing listener if already bound on a compatible address.
+        {
+            let guard = self.inner.dns_runtime.lock();
+            if let Some(existing) = guard.as_ref() {
+                let addr_matches = match state.dns_listen {
+                    Some(explicit) => existing.listen_addr() == explicit,
+                    None => existing.listen_addr().port() == 53,
+                };
+                if addr_matches {
+                    existing.reconfigure(next_cfg);
+                    return Some(existing.listen_addr());
+                }
+            }
+        }
+
+        // Stop stale listener before rebinding.
+        self.stop_split_dns();
+        match SplitDnsRuntime::start(
+            state.dns_listen,
+            state.virtual_ip,
+            next_cfg,
+            self.inner.geoip.clone(),
+        )
+        .await
+        {
+            Ok(runtime) => {
+                let addr = runtime.listen_addr();
+                log::info!("已启动内置分流 DNS 监听: {addr} (模式: {})", mode.as_str());
+                *self.inner.dns_runtime.lock() = Some(runtime);
+                Some(addr)
+            }
+            Err(error) => {
+                log::warn!(
+                    "启动内置分流 DNS 失败（若 53 端口被占，可配置 dns_listen = \"127.0.0.1:5353\" 对接 dnsmasq）: {error}"
+                );
+                None
+            }
+        }
+    }
+
     async fn apply_locked(&self, state: &RouteSnapshot) {
-        let direct_cidrs = self.expand_direct_rules(&state.direct_rules);
+        let effective_direct_rules = self.effective_direct_rules(state);
+        let direct_cidrs = self.expand_direct_rules(&effective_direct_rules);
+        let geoip_enabled = Self::effective_wants_geoip(state.policy_mode, &state.direct_rules);
+
+        let effective_tunnel_routes: Vec<NetInput> = match state.policy_mode {
+            Some(RoutePolicyMode::Lan) => state
+                .tunnel_routes
+                .iter()
+                .filter(|route| route.net.prefix_len() != 0)
+                .cloned()
+                .collect(),
+            _ => state.tunnel_routes.clone(),
+        };
+
+        let domestic_dns = effective_domestic_dns(&state.domestic_dns);
+        let overseas_dns = effective_overseas_dns(&state.overseas_dns, &state.dns_servers);
+
+        let (plan_tunnel_dns, desired_dns_router_mode) = if !state.enabled {
+            (Vec::new(), None)
+        } else {
+            match state.policy_mode {
+                Some(RoutePolicyMode::Smart) => (overseas_dns.clone(), Some(DnsRouterMode::SmartSplit)),
+                Some(RoutePolicyMode::Full) => (overseas_dns.clone(), Some(DnsRouterMode::FullTunnel)),
+                Some(RoutePolicyMode::Lan) => (Vec::new(), None),
+                None => (state.dns_servers.clone(), None),
+            }
+        };
 
         #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
-        let summary = if state.has_device {
+        let (summary, effective_os_dns) = if state.has_device {
             let plan = SystemRoutePlan {
                 enabled: state.enabled,
-                tunnel_routes: state.tunnel_routes.clone(),
+                tunnel_routes: effective_tunnel_routes.clone(),
                 direct_cidrs: direct_cidrs.clone(),
-                tunnel_dns: state.dns_servers.clone(),
+                tunnel_dns: plan_tunnel_dns.clone(),
                 virtual_network: state.virtual_network,
                 protected_server_ips: state.protected_server_ips.clone(),
             };
             let summary = self.inner.device_io.apply_system_route_plan(plan).await;
-            let effective_dns: &[Ipv4Addr] = if state.enabled {
-                &state.dns_servers
+
+            let listen_addr = self
+                .reconcile_split_dns(
+                    desired_dns_router_mode,
+                    state,
+                    domestic_dns.clone(),
+                    overseas_dns.clone(),
+                )
+                .await;
+
+            let effective_dns: Vec<Ipv4Addr> = if !state.enabled {
+                Vec::new()
+            } else if let Some(addr) = listen_addr {
+                if addr.port() == 53 {
+                    match addr.ip() {
+                        IpAddr::V4(v4) => vec![v4],
+                        IpAddr::V6(_) => Vec::new(),
+                    }
+                } else {
+                    // Non-53 port (e.g. 127.0.0.1:5353 for OpenWrt dnsmasq): leave OS DNS untouched.
+                    Vec::new()
+                }
             } else {
-                &[]
+                plan_tunnel_dns.clone()
             };
-            if let Err(error) = self.inner.device_io.set_dns(effective_dns).await {
+
+            if let Err(error) = self.inner.device_io.set_dns(&effective_dns).await {
                 log::warn!("应用隧道 DNS 失败，保留待重试状态: {error:#}");
             }
-            summary
+            (summary, effective_dns)
         } else {
-            SystemRouteSummary {
-                enabled: state.enabled,
-                mode: if state.enabled { "none" } else { "disabled" }.to_string(),
-                tunnel_route_count: state.tunnel_routes.len(),
-                direct_cidr_count: direct_cidrs.len(),
-                installed_system_route_count: 0,
-                tunnel_dns_routed: Vec::new(),
-            }
+            self.stop_split_dns();
+            (
+                SystemRouteSummary {
+                    enabled: state.enabled,
+                    mode: if state.enabled { "none" } else { "disabled" }.to_string(),
+                    tunnel_route_count: effective_tunnel_routes.len(),
+                    direct_cidr_count: direct_cidrs.len(),
+                    installed_system_route_count: 0,
+                    tunnel_dns_routed: Vec::new(),
+                },
+                Vec::new(),
+            )
         };
 
         #[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
-        let summary = (
-            state.enabled,
-            if state.enabled { "mobile" } else { "disabled" }.to_string(),
-            state.tunnel_routes.len(),
-            direct_cidrs.len(),
-            0usize,
-            Vec::<Ipv4Addr>::new(),
+        let (summary, effective_os_dns) = (
+            (
+                state.enabled,
+                if state.enabled { "mobile" } else { "disabled" }.to_string(),
+                effective_tunnel_routes.len(),
+                direct_cidrs.len(),
+                0usize,
+                Vec::<Ipv4Addr>::new(),
+            ),
+            if state.enabled {
+                plan_tunnel_dns
+            } else {
+                Vec::new()
+            },
         );
 
+        let policy_mode_label = match state.policy_mode {
+            Some(mode) => mode.as_str().to_string(),
+            None => {
+                let has_default = effective_tunnel_routes
+                    .iter()
+                    .any(|r| r.net.prefix_len() == 0);
+                if !state.enabled || !has_default {
+                    "lan".to_string()
+                } else if !effective_direct_rules.is_empty() {
+                    "smart".to_string()
+                } else {
+                    "full".to_string()
+                }
+            }
+        };
+
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+        let split_dns_stats = self
+            .inner
+            .dns_runtime
+            .lock()
+            .as_ref()
+            .map(|runtime| runtime.stats())
+            .unwrap_or_default();
+        #[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
+        let split_dns_stats = SplitDnsStats::default();
+
         let mut cached = self.inner.cached_status.lock();
-        let geoip_enabled = state.direct_rules.iter().any(DirectRouteRule::is_geoip_cn);
         #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
         {
             cached.enabled = summary.enabled;
             cached.mode = summary.mode;
+            cached.policy_mode = policy_mode_label;
             cached.geoip_enabled = geoip_enabled;
             cached.tunnel_route_count = summary.tunnel_route_count;
-            cached.direct_rule_count = state.direct_rules.len();
+            cached.direct_rule_count = effective_direct_rules.len();
             cached.direct_cidr_count = summary.direct_cidr_count;
             cached.installed_system_route_count = summary.installed_system_route_count;
-            cached.dns_servers = if state.enabled {
-                state.dns_servers.clone()
-            } else {
-                Vec::new()
-            };
+            cached.dns_servers = effective_os_dns;
             cached.tunnel_dns_routed = summary.tunnel_dns_routed;
             cached.geoip = self.inner.geoip.status();
+            cached.split_dns = split_dns_stats;
         }
         #[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
         {
             cached.enabled = summary.0;
             cached.mode = summary.1;
+            cached.policy_mode = policy_mode_label;
             cached.geoip_enabled = geoip_enabled;
             cached.tunnel_route_count = summary.2;
-            cached.direct_rule_count = state.direct_rules.len();
+            cached.direct_rule_count = effective_direct_rules.len();
             cached.direct_cidr_count = summary.3;
             cached.installed_system_route_count = summary.4;
-            cached.dns_servers = if state.enabled {
-                state.dns_servers.clone()
-            } else {
-                Vec::new()
-            };
+            cached.dns_servers = effective_os_dns;
             cached.tunnel_dns_routed = summary.5;
             cached.geoip = self.inner.geoip.status();
+            cached.split_dns = split_dns_stats;
+        }
+    }
+
+    fn effective_direct_rules(&self, state: &RouteSnapshot) -> Vec<DirectRouteRule> {
+        match state.policy_mode {
+            Some(RoutePolicyMode::Smart) => {
+                let mut rules = state.direct_rules.clone();
+                if !rules.iter().any(DirectRouteRule::is_geoip_cn) {
+                    rules.insert(0, DirectRouteRule::GeoIpCn);
+                }
+                rules
+            }
+            Some(RoutePolicyMode::Full | RoutePolicyMode::Lan) => Vec::new(),
+            None => state.direct_rules.clone(),
         }
     }
 

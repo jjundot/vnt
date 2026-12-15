@@ -46,6 +46,14 @@ export const toggleRoutes = (fileName, enabled) =>
     body: JSON.stringify({ file_name: fileName, enabled }),
   });
 
+// POST /api/routes/mode
+export const setRoutePolicyMode = (fileName, mode) =>
+  request("/api/routes/mode", {
+    method: "POST",
+    headers: jsonHeaders,
+    body: JSON.stringify({ file_name: fileName, mode }),
+  });
+
 // POST /api/routes/clean
 export const cleanRoutes = (fileName = null) =>
   request("/api/routes/clean", {

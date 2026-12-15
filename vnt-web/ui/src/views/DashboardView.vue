@@ -2,7 +2,7 @@
 import { computed, ref } from "vue";
 import { useAppStore } from "../stores/app";
 import { useUiStore } from "../stores/ui";
-import { cleanRoutes, toggleRoutes, updateGeoip } from "../api";
+import { cleanRoutes, setRoutePolicyMode, toggleRoutes, updateGeoip } from "../api";
 import StartPanel from "../components/StartPanel.vue";
 import InstanceCard from "../components/InstanceCard.vue";
 import EmptyState from "../components/EmptyState.vue";
@@ -51,6 +51,27 @@ const geoipSourceLabel = computed(() => {
   if (src === "builtin") return "预置回退库";
   return "未加载";
 });
+
+const policyModes = [
+  { value: "smart", label: "智能分流" },
+  { value: "full", label: "全隧道" },
+  { value: "lan", label: "仅内网" },
+];
+
+const handleSwitchPolicyMode = async (mode) => {
+  if (!app.selectedInstance || routeActionBusy.value) return;
+  routeActionBusy.value = true;
+  try {
+    await setRoutePolicyMode(app.selectedInstance, mode);
+    const label = policyModes.find((m) => m.value === mode)?.label || mode;
+    ui.toast.success(`已切换为「${label}」模式`);
+    await app.fetchInstanceInfo(app.selectedInstance);
+  } catch (e) {
+    ui.toast.error(e.message);
+  } finally {
+    routeActionBusy.value = false;
+  }
+};
 
 const handleToggleRoutes = async () => {
   if (!app.selectedInstance || routeActionBusy.value) return;
@@ -322,58 +343,87 @@ const handleUpdateGeoip = async () => {
           </div>
         </div>
 
-        <!-- 系统分流路由 & GeoIP 快捷控制 -->
+        <!-- 系统分流路由 & 一键策略模式快捷控制 -->
         <div
           v-if="routeControl"
-          class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-800/50"
+          class="mt-4 space-y-2.5 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-800/50"
         >
-          <div class="flex flex-wrap items-center gap-3 text-xs">
-            <span
-              class="rounded-full px-2.5 py-1 font-medium"
-              :class="
-                routeControl.enabled
-                  ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
-                  : 'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300'
-              "
-            >
-              分流路由：{{ routeControl.enabled ? "运行中" : "已暂停" }} ({{ routeControl.mode }})
-            </span>
-            <span class="text-slate-600 dark:text-slate-300">
-              系统路由 <strong class="font-mono">{{ routeControl.installed_system_route_count }}</strong> 条
-            </span>
-            <span v-if="routeControl.geoip_enabled && routeControl.geoip?.cidr_count" class="text-slate-600 dark:text-slate-300">
-              GeoIP(cn): <strong>{{ geoipSourceLabel }}</strong> ({{ routeControl.geoip.cidr_count }} CIDR)
-            </span>
-            <span v-if="routeControl.geoip_enabled && routeControl.geoip?.last_error" class="text-amber-600 dark:text-amber-400" :title="routeControl.geoip.last_error">
-              上次更新回退
-            </span>
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="flex flex-wrap items-center gap-2.5 text-xs">
+              <span
+                class="rounded-full px-2.5 py-1 font-medium"
+                :class="
+                  routeControl.enabled
+                    ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
+                    : 'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300'
+                "
+              >
+                分流路由：{{ routeControl.enabled ? "运行中" : "已暂停" }} ({{ routeControl.mode }})
+              </span>
+              <span class="text-slate-600 dark:text-slate-300">
+                系统路由 <strong class="font-mono">{{ routeControl.installed_system_route_count }}</strong> 条
+              </span>
+              <span v-if="routeControl.geoip_enabled && routeControl.geoip?.cidr_count" class="text-slate-600 dark:text-slate-300">
+                GeoIP(cn): <strong>{{ geoipSourceLabel }}</strong> ({{ routeControl.geoip.cidr_count }} CIDR)
+              </span>
+              <span v-if="routeControl.geoip_enabled && routeControl.geoip?.last_error" class="text-amber-600 dark:text-amber-400" :title="routeControl.geoip.last_error">
+                上次更新回退
+              </span>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <div class="inline-flex rounded-lg border border-slate-300 bg-white p-0.5 dark:border-slate-600 dark:bg-slate-900">
+                <button
+                  v-for="m in policyModes"
+                  :key="m.value"
+                  type="button"
+                  :disabled="routeActionBusy"
+                  @click="handleSwitchPolicyMode(m.value)"
+                  :class="
+                    routeControl.enabled && routeControl.policy_mode === m.value
+                      ? 'bg-indigo-600 text-white shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
+                  "
+                  class="rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
+                >
+                  {{ m.label }}
+                </button>
+              </div>
+              <button
+                type="button"
+                class="btn-secondary px-3 py-1.5 text-xs"
+                :disabled="routeActionBusy"
+                @click="handleToggleRoutes"
+              >
+                {{ routeControl.enabled ? "快速关闭" : "恢复路由" }}
+              </button>
+              <button
+                type="button"
+                class="btn-secondary px-3 py-1.5 text-xs"
+                :disabled="routeActionBusy"
+                @click="handleCleanRoutes"
+              >
+                一键清理
+              </button>
+              <button
+                v-if="routeControl.geoip_enabled"
+                type="button"
+                class="btn-secondary px-3 py-1.5 text-xs"
+                :disabled="geoipUpdating"
+                @click="handleUpdateGeoip"
+              >
+                {{ geoipUpdating ? "更新中…" : "更新 GeoIP" }}
+              </button>
+            </div>
           </div>
-          <div class="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              class="btn-secondary px-3 py-1.5 text-xs"
-              :disabled="routeActionBusy"
-              @click="handleToggleRoutes"
-            >
-              {{ routeControl.enabled ? "快速关闭路由" : "恢复分流路由" }}
-            </button>
-            <button
-              type="button"
-              class="btn-secondary px-3 py-1.5 text-xs"
-              :disabled="routeActionBusy"
-              @click="handleCleanRoutes"
-            >
-              一键清理路由
-            </button>
-            <button
-              v-if="routeControl.geoip_enabled"
-              type="button"
-              class="btn-secondary px-3 py-1.5 text-xs"
-              :disabled="geoipUpdating"
-              @click="handleUpdateGeoip"
-            >
-              {{ geoipUpdating ? "更新中…" : "更新 GeoIP" }}
-            </button>
+          <div
+            v-if="routeControl.split_dns?.running"
+            class="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-slate-200/80 pt-2 text-[11px] text-slate-600 dark:border-slate-700 dark:text-slate-300"
+          >
+            <span>分流 DNS: <strong class="font-mono">{{ routeControl.split_dns.listen_addr }}</strong></span>
+            <span>直连 <strong class="font-mono">{{ routeControl.split_dns.direct_queries }}</strong></span>
+            <span>海外 <strong class="font-mono">{{ routeControl.split_dns.overseas_queries }}</strong></span>
+            <span>缓存命中 <strong class="font-mono">{{ routeControl.split_dns.cache_hits }}</strong> ({{ routeControl.split_dns.cache_entries }} 条)</span>
+            <span>屏蔽 IPv6 <strong class="font-mono">{{ routeControl.split_dns.ipv6_blocked }}</strong></span>
           </div>
         </div>
       </div>

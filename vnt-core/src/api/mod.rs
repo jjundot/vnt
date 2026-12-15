@@ -105,6 +105,19 @@ impl VntApi {
             .context("route controller is unavailable")?;
         Ok(controller.set_enabled(enabled).await)
     }
+    /// 运行期一键切换路由策略模式：`smart`（智能分流）、`full`（全隧道）、`lan`（仅内网组网）
+    pub async fn set_route_policy_mode(
+        &self,
+        mode: crate::dns_router::RoutePolicyMode,
+    ) -> anyhow::Result<RouteControlStatus> {
+        let controller = self
+            .app_state
+            .route_controller
+            .lock()
+            .clone()
+            .context("route controller is unavailable")?;
+        Ok(controller.set_policy_mode(mode).await)
+    }
     /// 关闭并清理当前及残留的 VNT 系统路由与隧道 DNS
     #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
     pub async fn clean_system_routes(&self) -> anyhow::Result<crate::CleanupReport> {

@@ -30,6 +30,10 @@ enum Commands {
     RouteOn,
     /// 快速关闭分流路由与隧道 DNS（不断开组网）
     RouteOff,
+    /// 一键切换路由策略模式：smart（智能分流）、full（全隧道）、lan（仅内网组网）
+    RouteMode {
+        mode: String,
+    },
     /// 清理 VNT 系统路由与残留 DNS（即使主进程未运行也可执行）
     RouteClean,
     /// 立即更新 geoip:cn 动态数据库并热刷新分流路由
@@ -55,6 +59,9 @@ pub async fn main() {
         }),
         Commands::RouteOff => IpcCmd::RouteControl(RouteControlCmd {
             action: "disable".to_string(),
+        }),
+        Commands::RouteMode { mode } => IpcCmd::RouteControl(RouteControlCmd {
+            action: format!("mode:{}", mode.trim()),
         }),
         Commands::RouteClean => {
             let cmd = IpcCmd::RouteControl(RouteControlCmd {

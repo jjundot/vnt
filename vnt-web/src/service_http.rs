@@ -562,6 +562,18 @@ pub struct StartConfig {
     /// 隧道 DNS 服务器地址列表（严格 IPv4，主备顺序）
     #[serde(default)]
     pub dns: Vec<String>,
+    /// 一键路由策略模式：`smart` / `full` / `lan`
+    #[serde(default)]
+    pub route_policy: Option<vnt_core::dns_router::RoutePolicyMode>,
+    /// 国内直连 DNS 服务器列表（严格 IPv4）
+    #[serde(default)]
+    pub domestic_dns: Vec<String>,
+    /// 海外隧道 DNS 服务器列表（严格 IPv4）
+    #[serde(default)]
+    pub overseas_dns: Vec<String>,
+    /// 可选本地分流 DNS 监听地址
+    #[serde(default)]
+    pub dns_listen: Option<SocketAddr>,
     #[serde(default)]
     pub port_mapping: Vec<String>,
     #[serde(default)]
@@ -587,6 +599,8 @@ impl StartConfig {
         }
         validate_tunnel_binding(&self.tunnel_addr, self.tunnel_port)?;
         parse_dns_servers(&self.dns)?;
+        parse_dns_servers(&self.domestic_dns)?;
+        parse_dns_servers(&self.overseas_dns)?;
         if let Some(url) = self
             .geoip_url
             .as_deref()
@@ -1202,6 +1216,7 @@ fn api_router(state: HttpAppState, runtime: ServiceRuntime) -> Router {
         .route("/api/peers", get(get_peers))
         .route("/api/routes", get(get_routes))
         .route("/api/routes/toggle", post(toggle_routes_handler))
+        .route("/api/routes/mode", post(set_route_mode_handler))
         .route("/api/routes/clean", post(clean_routes_handler))
         .route("/api/geoip/update", post(update_geoip_handler))
         .route("/api/start/status", get(get_start_status))
@@ -2705,6 +2720,8 @@ fn convert_config(cfg: StartConfig) -> anyhow::Result<CoreConfig> {
         }
     }
     let dns = parse_dns_servers(&cfg.dns)?;
+    let domestic_dns = parse_dns_servers(&cfg.domestic_dns)?;
+    let overseas_dns = parse_dns_servers(&cfg.overseas_dns)?;
     Ok(CoreConfig {
         server_addr: server_addrs,
         peer_address,
@@ -2735,6 +2752,10 @@ fn convert_config(cfg: StartConfig) -> anyhow::Result<CoreConfig> {
         device_mode: cfg.device_mode,
         mtu: cfg.mtu,
         dns,
+        route_policy: cfg.route_policy,
+        domestic_dns,
+        overseas_dns,
+        dns_listen: cfg.dns_listen,
         port_mapping,
         allow_port_mapping: cfg.allow_mapping,
         allow_reverse_proxy: cfg.allow_reverse_proxy,
@@ -2995,6 +3016,25 @@ struct RouteToggleReq {
 #[derive(Deserialize)]
 struct RouteCleanReq {
     file_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RouteModeReq {
+    file_name: String,
+    mode: vnt_core::dns_router::RoutePolicyMode,
+}
+
+async fn set_route_mode_handler(
+    State(state): State<HttpAppState>,
+    Json(req): Json<RouteModeReq>,
+) -> Json<ApiResponse<RouteControlStatus>> {
+    let Some(api) = state.api(&req.file_name) else {
+        return Json(ApiResponse::error("VNT not running"));
+    };
+    match api.set_route_policy_mode(req.mode).await {
+        Ok(status) => Json(ApiResponse::success(status)),
+        Err(error) => Json(ApiResponse::error(format!("切换路由策略模式失败: {error:#}"))),
+    }
 }
 
 async fn toggle_routes_handler(
@@ -3372,6 +3412,10 @@ config_name = "local-label"
             legacy_no_tun: None,
             mtu: None,
             dns: Vec::new(),
+            route_policy: None,
+            domestic_dns: Vec::new(),
+            overseas_dns: Vec::new(),
+            dns_listen: None,
             port_mapping: Vec::new(),
             allow_mapping: false,
             allow_reverse_proxy: false,
@@ -3421,6 +3465,27 @@ network_code = "test"
         assert_eq!(core.geoip_update_interval_hours, Some(12));
 
         cfg.geoip_url = Some("ftp://invalid.example.com/cn.txt".to_string());
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn route_policy_and_split_dns_validation() {
+        let mut cfg = new_test_config();
+        cfg.route_policy = Some(vnt_core::dns_router::RoutePolicyMode::Smart);
+        cfg.domestic_dns = vec!["223.5.5.5".into(), "119.29.29.29".into()];
+        cfg.overseas_dns = vec!["1.1.1.1".into(), "8.8.8.8".into()];
+        cfg.dns_listen = Some("127.0.0.1:5353".parse().unwrap());
+        cfg.validate().unwrap();
+        let core = convert_config(cfg.clone()).unwrap();
+        assert_eq!(
+            core.route_policy,
+            Some(vnt_core::dns_router::RoutePolicyMode::Smart)
+        );
+        assert_eq!(core.domestic_dns.len(), 2);
+        assert_eq!(core.overseas_dns.len(), 2);
+        assert_eq!(core.dns_listen, Some("127.0.0.1:5353".parse().unwrap()));
+
+        cfg.domestic_dns = vec!["::1".into()];
         assert!(cfg.validate().is_err());
     }
 

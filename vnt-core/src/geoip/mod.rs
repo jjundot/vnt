@@ -239,6 +239,7 @@ pub struct GeoIpManager {
 
 struct GeoIpManagerInner {
     cidrs: ArcSwap<Vec<Ipv4Net>>,
+    intervals: ArcSwap<Vec<cidr_set::Ipv4Range>>,
     status: Mutex<GeoIpStatus>,
     changes_tx: watch::Sender<Arc<Vec<Ipv4Net>>>,
     url: RwLock<String>,
@@ -291,6 +292,7 @@ impl GeoIpManager {
         Self {
             inner: Arc::new(GeoIpManagerInner {
                 cidrs: ArcSwap::from(empty),
+                intervals: ArcSwap::from(Arc::new(Vec::new())),
                 status: Mutex::new(status),
                 changes_tx,
                 url: RwLock::new(effective_url),
@@ -307,6 +309,18 @@ impl GeoIpManager {
 
     pub fn cidrs(&self) -> Arc<Vec<Ipv4Net>> {
         self.inner.cidrs.load_full()
+    }
+
+    /// Lock-free O(log N) lookup checking whether `ip` falls inside the active
+    /// `geoip:cn` CIDR set. Returns `false` if the database has not been loaded yet.
+    pub fn contains(&self, ip: Ipv4Addr) -> bool {
+        let intervals = self.inner.intervals.load();
+        if intervals.is_empty() {
+            return false;
+        }
+        let value = u32::from(ip) as u64;
+        let idx = intervals.partition_point(|&(start, _)| start <= value);
+        idx > 0 && value < intervals[idx - 1].1
     }
 
     pub fn status(&self) -> GeoIpStatus {
@@ -514,8 +528,10 @@ impl GeoIpManager {
         last_error: Option<String>,
     ) {
         let count = cidrs.len();
+        let intervals = Arc::new(cidr_set::cidrs_to_intervals(cidrs.iter().copied()));
         let arc = Arc::new(cidrs);
         let changed = self.inner.cidrs.load().as_ref() != arc.as_ref();
+        self.inner.intervals.store(intervals);
         self.inner.cidrs.store(arc.clone());
         {
             let mut status = self.inner.status.lock();

@@ -1,5 +1,8 @@
 import { parseTOML } from "toml-eslint-parser";
 
+export const DEFAULT_DOMESTIC_DNS = ["223.5.5.5", "119.29.29.29", "114.114.114.114"];
+export const DEFAULT_OVERSEAS_DNS = ["1.1.1.1", "8.8.8.8", "208.67.222.222"];
+
 export const emptyFormData = () => ({
   config_name: "",
   subscription: "",
@@ -12,6 +15,10 @@ export const emptyFormData = () => ({
   mtu: null,
   dns: [],
   dns_explicit: false,
+  route_policy: "",
+  domestic_dns: [],
+  overseas_dns: [],
+  dns_listen: "",
   rtx: false,
   fec: false,
   compress: false,
@@ -85,6 +92,10 @@ const readForm = (fields) => {
   if (!["no", "tun", "tap"].includes(data.device_mode)) {
     throw new Error('device_mode 必须是 "no"、"tun" 或 "tap"');
   }
+  data.route_policy = (data.route_policy || "").trim().toLowerCase();
+  if (data.route_policy && !["smart", "full", "lan"].includes(data.route_policy)) {
+    throw new Error('route_policy 必须是 "smart"、"full" 或 "lan"');
+  }
   const certMode = data.cert_mode.trim().toLowerCase();
   if (certMode.startsWith("finger:")) {
     data.cert_mode = "finger";
@@ -107,8 +118,9 @@ const formValue = (key, form) => {
   if (key === "device_mode" && !form.device_mode_explicit) return undefined;
   if (key === "cert_mode" && value === "finger") return `finger:${form.fingerprint}`;
   if (Array.isArray(value)) {
-    const items = value.filter((item) => item.trim());
-    return key === "dns" ? items.map((item) => item.trim()) : items;
+    const items = value.map((item) => item.trim()).filter(Boolean);
+    if ((key === "domestic_dns" || key === "overseas_dns") && items.length === 0) return undefined;
+    return items;
   }
   return value === "" || value === null ? undefined : value;
 };
@@ -216,6 +228,18 @@ server = ["tcp://1.2.3.4:29872"]
 # 直连分流规则（搭配 0.0.0.0/0 出口路由使用）：命中后自动走系统默认物理网关直连
 # 支持 "geoip:cn"（中国大陆 IPv4）与自定义 IPv4 CIDR
 # direct_route = ["geoip:cn", "192.168.0.0/16"]
+
+# 一键路由策略模式：smart（智能分流：CN直连+分流DNS）、full（全隧道）、lan（仅内网组网）
+# route_policy = "smart"
+
+# 国内直连 DNS（留空默认阿里/腾讯/114）
+# domestic_dns = ["223.5.5.5", "119.29.29.29", "114.114.114.114"]
+
+# 海外隧道 DNS（留空默认 Cloudflare/Google/OpenDNS；自动屏蔽海外 IPv6 AAAA）
+# overseas_dns = ["1.1.1.1", "8.8.8.8", "208.67.222.222"]
+
+# 可选本地分流 DNS 监听地址（留空自动虚拟网卡 IP:53，OpenWrt 可设 127.0.0.1:5353）
+# dns_listen = "127.0.0.1:5353"
 
 # geoip:cn 动态数据库上游 URL（默认动态拉取与缓存，更新失败自动回退内置预置库）
 # geoip_url = "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/cn.txt"
