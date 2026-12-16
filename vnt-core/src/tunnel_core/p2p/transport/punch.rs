@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 use rand::{RngExt, seq::SliceRandom};
 use rustp2p_core::nat::NatInfo;
 use rustp2p_core::punch::{PunchModel, PunchPolicy, PunchPolicySet, Puncher};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -27,6 +27,7 @@ use std::time::Duration;
 const MAX_CONCURRENT_PUNCHES: usize = 2;
 const PREDICTED_PORTS: usize = 20;
 const RANDOM_PORTS: usize = 30;
+const MAX_LAN_ADDRESSES: usize = 8;
 
 // One pacer across all peers, networks and sockets in the app. Hold the
 // guard until the actual send. Idle time cannot accumulate burst credits.
@@ -152,6 +153,48 @@ pub async fn punch_task(
         }
     }
 }
+#[derive(Clone, PartialEq, Eq)]
+struct LanAddresses {
+    local: Vec<Ipv4Addr>,
+    remote: Vec<Ipv4Addr>,
+}
+
+fn lan_addresses(info: &NatInfo, overlay: Option<ipnet::Ipv4Net>) -> Vec<Ipv4Addr> {
+    let mut addresses: Vec<_> = std::iter::once(info.local_ipv4)
+        .chain(info.local_ipv4s.iter().copied())
+        .filter(|ip| {
+            !ip.is_unspecified()
+                && !ip.is_loopback()
+                && !ip.is_multicast()
+                && !ip.is_broadcast()
+                && !overlay.is_some_and(|net| net.contains(ip))
+        })
+        .collect();
+    addresses.sort_unstable();
+    addresses.dedup();
+    addresses
+}
+
+async fn run_lan_probe(
+    failures: &Mutex<HashMap<Ipv4Addr, LanAddresses>>,
+    peer: Ipv4Addr,
+    addresses: LanAddresses,
+    stopped: impl Fn() -> bool,
+    probe: impl std::future::Future<Output = bool>,
+) {
+    // The per-peer PunchPermit already serializes rounds. Record only a
+    // completed round that actually attempted traffic and did not find a route.
+    if stopped() || failures.lock().get(&peer) == Some(&addresses) {
+        return;
+    }
+    if probe.await {
+        let mut failures = failures.lock();
+        if !stopped() {
+            failures.insert(peer, addresses);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct NatPuncher {
     network: SharedNetworkAddr,
@@ -161,6 +204,7 @@ pub struct NatPuncher {
     puncher: Option<Puncher>,
     packet_crypto: PacketCrypto,
     limiter: PunchLimiter,
+    lan_attempts: Arc<Mutex<HashMap<Ipv4Addr, LanAddresses>>>,
     policy: RuntimePolicyStore,
     network_code_hash: [u8; NETWORK_CODE_HASH_LEN],
 }
@@ -184,6 +228,7 @@ impl NatPuncher {
             puncher,
             packet_crypto,
             limiter: PunchLimiter::default(),
+            lan_attempts: Arc::default(),
             policy,
             network_code_hash: network_code_hash(&identity.network_code),
         }
@@ -263,6 +308,17 @@ impl NatPuncher {
         let policy = self.policy.load();
         effective_punch_model(&policy.punch_model, dest_ip, punch_info.punch_model.clone())
     }
+    pub(crate) fn lan_route_established(&self, peer: Ipv4Addr, endpoint: SocketAddr) {
+        let mut failures = self.lan_attempts.lock();
+        if let std::net::IpAddr::V4(ip) = endpoint.ip()
+            && failures
+                .get(&peer)
+                .is_some_and(|attempt| attempt.remote.contains(&ip))
+        {
+            failures.remove(&peer);
+        }
+    }
+
     fn stopped(&self, src: Ipv4Addr, dest: Ipv4Addr) -> bool {
         self.policy.load().no_punch
             || self.network.ip() != Some(src)
@@ -416,20 +472,10 @@ impl Probes {
             }
         }
         if model.is_match(PunchPolicy::IPv4Udp) {
-            plan.udp4 = endpoints(
-                peer.public_ipv4_addr()
-                    .into_iter()
-                    .chain(peer.local_ipv4_addrs()),
-                16,
-            );
+            plan.udp4 = endpoints(peer.public_ipv4_addr(), 16);
         }
         if model.is_match(PunchPolicy::IPv4Tcp) {
-            plan.tcp4 = endpoints(
-                peer.local_ipv4_tcp()
-                    .into_iter()
-                    .chain(peer.public_ipv4_tcp()),
-                2,
-            );
+            plan.tcp4 = endpoints(peer.public_ipv4_tcp(), 2);
         }
         plan
     }
@@ -513,6 +559,95 @@ async fn punch_now(
         stopped,
     )
     .await;
+    if stopped() {
+        return Ok(());
+    }
+    let peer = &nat_info.nat_info;
+    let overlay = ctx.network.network();
+    let addresses = LanAddresses {
+        local: ctx
+            .local_nat
+            .get()
+            .map_or_else(Vec::new, |info| lan_addresses(&info, overlay)),
+        remote: lan_addresses(peer, overlay),
+    };
+    let udp_port = punch_model
+        .is_match(PunchPolicy::IPv4Udp)
+        .then(|| peer.local_udp_ports.iter().copied().find(|&port| port != 0))
+        .flatten();
+    let udp_socket = udp_port.and_then(|_| {
+        puncher
+            .udp_sockets()
+            .into_iter()
+            .find(|socket| socket.local_addr().is_ok_and(|addr| addr.is_ipv4()))
+    });
+    let tcp_port = (punch_model.is_match(PunchPolicy::IPv4Tcp) && peer.local_tcp_port != 0)
+        .then_some(peer.local_tcp_port);
+    if !addresses.remote.is_empty() && (udp_socket.is_some() || tcp_port.is_some()) {
+        let targets: Vec<_> = std::iter::once(peer.local_ipv4)
+            .filter(|ip| addresses.remote.contains(ip))
+            .chain(
+                addresses
+                    .remote
+                    .iter()
+                    .copied()
+                    .filter(|ip| *ip != peer.local_ipv4),
+            )
+            .take(MAX_LAN_ADDRESSES)
+            .collect();
+        run_lan_probe(&ctx.lan_attempts, dest_ip, addresses, stopped, async {
+            let udp = async {
+                let Some((socket, port)) = udp_socket.zip(udp_port) else {
+                    return false;
+                };
+                let mut sent = false;
+                for round in 0..2 {
+                    if round > 0 {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    for &ip in &targets {
+                        IPV4_PACER
+                            .run(|| {
+                                if !stopped() {
+                                    sent |= socket
+                                        .try_send_to(&buf, SocketAddr::from((ip, port)))
+                                        .is_ok();
+                                }
+                            })
+                            .await;
+                    }
+                }
+                sent
+            };
+            let tcp = async {
+                let Some(port) = tcp_port else {
+                    return false;
+                };
+                let mut attempted = false;
+                for &ip in &targets {
+                    IPV4_PACER.run(|| {}).await;
+                    if stopped() {
+                        break;
+                    }
+                    attempted = true;
+                    puncher
+                        .connect_tcp_punch(
+                            Some(buf.clone()),
+                            SocketAddr::from((ip, port)),
+                            None,
+                            Duration::from_millis(300),
+                        )
+                        .await;
+                }
+                attempted
+            };
+            let (sent, attempted) = tokio::join!(udp, tcp);
+            // Leave time for the final handshake before marking the round failed.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            sent || attempted
+        })
+        .await;
+    }
     if stopped() {
         return Ok(());
     }
@@ -744,6 +879,73 @@ mod tests {
         assert!(symmetric_targets(&peer, &known).is_empty());
     }
 
+    #[tokio::test]
+    async fn lan_probe_records_only_completed_failures_and_retries_changed_ips() {
+        let overlay = "10.26.0.0/24".parse().unwrap();
+        let peer = Ipv4Addr::new(10, 26, 0, 2);
+        let first = Ipv4Addr::new(192, 168, 1, 8);
+        let second = Ipv4Addr::new(172, 16, 2, 8);
+        let info = NatInfo {
+            local_ipv4: peer,
+            local_ipv4s: vec![first, second, peer, first],
+            ..Default::default()
+        };
+        let remote = lan_addresses(&info, Some(overlay));
+        assert_eq!(remote, vec![second, first]);
+        let failures = Mutex::new(HashMap::new());
+        let addresses = |local| LanAddresses {
+            local: vec![local],
+            remote: remote.clone(),
+        };
+        let round = || {
+            run_lan_probe(
+                &failures,
+                peer,
+                addresses(first),
+                || false,
+                std::future::pending(),
+            )
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), round())
+                .await
+                .is_err()
+        );
+        assert!(failures.lock().is_empty());
+        run_lan_probe(&failures, peer, addresses(first), || false, async { false }).await;
+        assert!(failures.lock().is_empty());
+        run_lan_probe(&failures, peer, addresses(first), || false, async { true }).await;
+        run_lan_probe(&failures, peer, addresses(first), || false, async {
+            panic!("unchanged failed addresses must be skipped")
+        })
+        .await;
+        run_lan_probe(&failures, peer, addresses(second), || false, async { true }).await;
+        assert!(failures.lock().get(&peer) == Some(&addresses(second)));
+    }
+
+    #[tokio::test]
+    async fn lan_probe_can_run_again_after_a_successful_route_drops() {
+        let failures = Mutex::new(HashMap::new());
+        let peer = Ipv4Addr::new(10, 26, 0, 2);
+        let addresses = LanAddresses {
+            local: vec![],
+            remote: vec![Ipv4Addr::new(192, 168, 1, 8)],
+        };
+        let direct = std::cell::Cell::new(false);
+        run_lan_probe(&failures, peer, addresses.clone(), || direct.get(), async {
+            direct.set(true);
+            true
+        })
+        .await;
+        assert!(failures.lock().is_empty());
+        direct.set(false);
+        run_lan_probe(&failures, peer, addresses.clone(), || direct.get(), async {
+            true
+        })
+        .await;
+        assert!(failures.lock().get(&peer) == Some(&addresses));
+    }
+
     #[test]
     fn balanced_probes_respect_policy_and_endpoint_limits() {
         use rustp2p_core::nat::NatType;
@@ -760,15 +962,9 @@ mod tests {
         };
         let mixed = Probes::new(&peer, true, &PunchModel::all());
         assert_eq!(mixed.udp6.len(), 2);
-        assert_eq!(mixed.udp4.len(), 9);
-        assert!(
-            mixed
-                .udp4
-                .iter()
-                .all(|addr| peer.local_udp_ports.contains(&addr.port()) && addr.port() != 0)
-        );
+        assert!(mixed.udp4.is_empty());
         assert!(mixed.tcp6.is_some());
-        assert_eq!(mixed.tcp4.len(), 1);
+        assert!(mixed.tcp4.is_empty());
         let no_local = Probes::new(&peer, false, &PunchModel::all());
         assert!(no_local.udp6.is_empty() && no_local.tcp6.is_none());
         let udp6 = PunchPolicySet::empty() | PunchPolicy::IPv6Udp;

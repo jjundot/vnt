@@ -654,6 +654,8 @@ impl P2pInboundHandler {
                     }
                 };
                 let first = self.route_table.add_owner_route(ctx.src_ip, route_key);
+                self.puncher
+                    .lan_route_established(ctx.src_ip, route_key.peer_addr());
                 if first {
                     self.punch_backoff.reset(ctx.src_ip);
                 }
@@ -697,6 +699,8 @@ impl P2pInboundHandler {
                     return Ok(());
                 }
                 let first = self.route_table.add_owner_route(ctx.src_ip, route_key);
+                self.puncher
+                    .lan_route_established(ctx.src_ip, route_key.peer_addr());
                 if first {
                     self.punch_backoff.reset(ctx.src_ip);
                 }
