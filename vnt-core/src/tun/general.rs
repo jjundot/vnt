@@ -720,6 +720,12 @@ fn create(
     device_framed_read.set_read_buffer_size(2048);
     let device_framed_write = DeviceFramedWrite::new(device.clone(), BytesCodec::new());
     let outbound_device = device.clone();
+    #[cfg(target_os = "android")]
+    let tcp_nat = Arc::new(std::sync::Mutex::new(
+        super::android_tcp_nat::AndroidTcpNat::default(),
+    ));
+    #[cfg(target_os = "android")]
+    let inbound_tcp_nat = tcp_nat.clone();
 
     // 读写两个方向独立运行；任一方向结束（出错或设备关闭）都会停止整个任务组，
     // 避免虚拟网卡失效后其他任务继续运行。
@@ -727,7 +733,14 @@ fn create(
     let inbound_stop = intentional_stop.clone();
     let inbound_group = task_group.clone();
     let inbound_task = task_group.spawn_restartable(async move {
-        if let Err(e) = in_device_loop(receiver, device_framed_write).await {
+        if let Err(e) = in_device_loop(
+            receiver,
+            device_framed_write,
+            #[cfg(target_os = "android")]
+            inbound_tcp_nat,
+        )
+        .await
+        {
             log::error!("in_device_loop error, stopping all tasks: {e:?}");
         } else {
             log::warn!("in_device_loop exited, stopping all tasks");
@@ -744,6 +757,8 @@ fn create(
             outbound_device,
             enhanced_outbound,
             device_mode,
+            #[cfg(target_os = "android")]
+            tcp_nat,
         )
         .await
         {
@@ -767,6 +782,9 @@ fn create(
 async fn in_device_loop(
     receiver: Arc<tokio::sync::Mutex<Receiver<TransmissionBytes>>>,
     mut device_framed_write: DeviceFramedWrite<BytesCodec, Arc<AsyncDevice>>,
+    #[cfg(target_os = "android")] tcp_nat: Arc<
+        std::sync::Mutex<super::android_tcp_nat::AndroidTcpNat>,
+    >,
 ) -> anyhow::Result<()> {
     loop {
         let data = {
@@ -775,6 +793,12 @@ async fn in_device_loop(
         };
         let Some(data) = data else {
             break;
+        };
+        #[cfg(target_os = "android")]
+        let data = {
+            let mut data = data;
+            tcp_nat.lock().unwrap().inbound(data.as_mut());
+            data
         };
         match device_framed_write.send(data).await {
             Ok(_) => {}
@@ -792,7 +816,12 @@ async fn out_device_loop(
     device: Arc<AsyncDevice>,
     enhanced_outbound: Arc<EnhancedOutbound>,
     device_mode: DeviceMode,
+    #[cfg(target_os = "android")] tcp_nat: Arc<
+        std::sync::Mutex<super::android_tcp_nat::AndroidTcpNat>,
+    >,
 ) -> anyhow::Result<()> {
+    #[cfg(target_os = "android")]
+    let mut interface_addresses = super::android_tcp_nat::InterfaceAddresses::default();
     while let Some(rs) = device_framed_read.next().await {
         let bytes_mut = rs?;
         if device_mode == DeviceMode::Tap {
@@ -800,6 +829,18 @@ async fn out_device_loop(
                 device.send(reply.as_ref()).await?;
             }
         } else {
+            #[cfg(target_os = "android")]
+            let bytes_mut = {
+                let mut bytes_mut = bytes_mut;
+                if !tcp_nat.lock().unwrap().outbound(
+                    bytes_mut.as_mut(),
+                    |destination| enhanced_outbound.overlay_for_remote(destination),
+                    |source| interface_addresses.contains(source),
+                ) {
+                    continue;
+                }
+                bytes_mut
+            };
             enhanced_outbound.ip_outbound(bytes_mut).await;
         }
     }

@@ -429,7 +429,8 @@ impl Puncher {
         Ok(())
     }
 
-    async fn connect_tcp_punch(
+    /// Probe a single negotiated endpoint without starting a full NAT scan.
+    pub async fn connect_tcp_punch(
         &self,
         buf: Option<Bytes>,
         addr: SocketAddr,

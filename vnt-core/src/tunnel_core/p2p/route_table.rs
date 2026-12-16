@@ -1,3 +1,4 @@
+use crate::context::nat::PunchBackoff;
 use parking_lot::RwLock;
 use rustp2p_core::punch::{PunchPolicy, PunchPolicySet};
 use rustp2p_core::route_table::{DEFAULT_RTT, Protocol, RouteKey};
@@ -177,6 +178,19 @@ impl RouteTable {
     /// 检查是否存在到指定 ID 的路由
     pub fn exists(&self, id: &Ipv4Addr) -> bool {
         self.inner.state.read().route_table.contains_key(id)
+    }
+
+    pub fn has_direct_ipv6(&self, id: &Ipv4Addr) -> bool {
+        self.inner
+            .state
+            .read()
+            .route_table
+            .get(id)
+            .is_some_and(|routes| {
+                routes
+                    .iter()
+                    .any(|r| r.is_direct() && r.route_key().peer_addr().is_ipv6())
+            })
     }
 
     /// 返回配置允许、但当前尚未建立直连路由的打洞类型。
@@ -432,8 +446,12 @@ impl RouteTable {
     }
 
     /// 移除过期的路由
-    pub fn remove_oldest_route(&self, expired_time: Instant) -> Vec<(Ipv4Addr, RouteKey)> {
-        self.inner.remove_oldest_route(expired_time)
+    pub fn remove_oldest_route(
+        &self,
+        expired_time: Instant,
+        backoff: &PunchBackoff,
+    ) -> Vec<(Ipv4Addr, RouteKey)> {
+        self.inner.remove_oldest_route(expired_time, backoff)
     }
 
     pub fn clear(&self) {
@@ -452,7 +470,7 @@ impl RouteTableInner {
         let excluded_owner = exclude.and_then(|key| state.route_key_owner.get(key).copied());
         let list = state.route_table.get(id)?;
         list.iter()
-            .find(|route| {
+            .filter(|route| {
                 let key = route.route_key();
                 if exclude == Some(&key) {
                     return false;
@@ -462,6 +480,14 @@ impl RouteTableInner {
                     return false;
                 }
                 owner.is_none_or(|next_hop| !is_suppressed(&state, *id, next_hop, now))
+            })
+            // Keep the original score order until a direct IPv6 path has
+            // a measured RTT. Never promote an untested or lossy route.
+            .min_by_key(|route| {
+                !(route.is_direct()
+                    && route.route_key().peer_addr().is_ipv6()
+                    && route.rtt() < DEFAULT_RTT
+                    && route.loss_rate() < 500)
             })
             .copied()
     }
@@ -600,7 +626,11 @@ impl RouteTableInner {
         clear_unreachable_for_route(&mut state, id, route.route_key());
     }
 
-    fn remove_oldest_route(&self, expired_time: Instant) -> Vec<(Ipv4Addr, RouteKey)> {
+    fn remove_oldest_route(
+        &self,
+        expired_time: Instant,
+        backoff: &PunchBackoff,
+    ) -> Vec<(Ipv4Addr, RouteKey)> {
         let now = Instant::now();
         let mut state = self.state.write();
         prune_unreachable(&mut state, now);
@@ -625,6 +655,16 @@ impl RouteTableInner {
             let owner = state.route_key_owner.get(route_key).copied();
             if owner == Some(*id) {
                 state.route_key_owner.remove(route_key);
+                // Only the last direct IPv6 path restarts negotiation.
+                // Expired relays must never reset a destination's backoff.
+                if route_key.peer_addr().is_ipv6()
+                    && !state.route_table.get(id).is_some_and(|list| {
+                        list.iter()
+                            .any(|r| r.is_direct() && r.route_key().peer_addr().is_ipv6())
+                    })
+                {
+                    backoff.reset(*id);
+                }
                 if !state
                     .route_key_owner
                     .values()
@@ -877,7 +917,10 @@ mod tests {
             .write()
             .route_key_time
             .insert((old_ip, key), Instant::now() - Duration::from_secs(11));
-        table.remove_oldest_route(Instant::now() - Duration::from_secs(10));
+        table.remove_oldest_route(
+            Instant::now() - Duration::from_secs(10),
+            &PunchBackoff::default(),
+        );
         assert!(!table.exists(&old_ip));
         assert!(table.exists(&new_ip));
         assert_eq!(table.route_owner(&key), Some(new_ip));

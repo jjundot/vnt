@@ -144,6 +144,7 @@ pub struct PunchState {
     /// 该目标下次允许实际启动底层打洞的时刻。
     /// 与主动协商退避分离，避免双方同时发起时互相阻塞协商响应。
     pub punch_cooldown_until: Instant,
+    ipv4_after: Instant,
 }
 
 #[derive(Clone, Default)]
@@ -154,14 +155,13 @@ pub struct PunchBackoff {
 impl PunchBackoff {
     const PUNCH_COOLDOWN: Duration = Duration::from_secs(5);
     const NAT_CHANGE_CAP: Duration = Duration::from_secs(600); // NAT 变化后最多等待 10 分钟
-    const RETRY_BACKOFF: [Duration; 7] = [
-        Duration::from_secs(5),
+    const RETRY_BACKOFF: [Duration; 6] = [
         Duration::from_secs(10),
         Duration::from_secs(30),
         Duration::from_secs(60),
         Duration::from_secs(300),
         Duration::from_secs(900),
-        Duration::from_secs(3_600),
+        Duration::from_secs(1_800),
     ];
 
     #[cfg(test)]
@@ -172,6 +172,7 @@ impl PunchBackoff {
             count: 0,
             backoff_until: now,
             punch_cooldown_until: now,
+            ipv4_after: now,
         });
         Self::record_entry(entry, now);
     }
@@ -187,6 +188,7 @@ impl PunchBackoff {
             count: 0,
             backoff_until: now,
             punch_cooldown_until: now,
+            ipv4_after: now,
         });
         if now < entry.backoff_until || now < entry.punch_cooldown_until {
             return false;
@@ -207,11 +209,27 @@ impl PunchBackoff {
             count: 0,
             backoff_until: now,
             punch_cooldown_until: now,
+            ipv4_after: now,
         });
         if now < entry.punch_cooldown_until {
             return false;
         }
         entry.punch_cooldown_until = now + Self::PUNCH_COOLDOWN;
+        true
+    }
+
+    /// Shared by inbound and outbound attempts. A removed entry means the
+    /// round has been invalidated by a successful handshake or a peer reset.
+    pub fn reserve_ipv4(&self, ip: Ipv4Addr) -> bool {
+        let mut map = self.inner.write();
+        let Some(state) = map.get_mut(&ip) else {
+            return false;
+        };
+        let now = Instant::now();
+        if now < state.ipv4_after {
+            return false;
+        }
+        state.ipv4_after = now + Self::RETRY_BACKOFF[0];
         true
     }
 
@@ -345,6 +363,22 @@ mod tests {
     }
 
     #[test]
+    fn punch_retry_intervals_and_reset() {
+        let ip = Ipv4Addr::new(10, 26, 0, 2);
+        let b = PunchBackoff::default();
+        for seconds in [10, 30, 60, 300, 900, 1800, 1800] {
+            let before = Instant::now();
+            b.record(ip);
+            let until = b.inner.read()[&ip].backoff_until;
+            assert!(until >= before + Duration::from_secs(seconds));
+            assert!(until <= Instant::now() + Duration::from_secs(seconds));
+        }
+        b.reset(ip);
+        assert!(b.try_begin(ip));
+        assert!(b.inner.read()[&ip].backoff_until <= Instant::now() + Duration::from_secs(10));
+    }
+
+    #[test]
     fn record_delays_until_deadline() {
         let backoff = PunchBackoff::default();
         let ip = Ipv4Addr::new(10, 26, 0, 2);
@@ -451,7 +485,7 @@ mod tests {
         backoff.record(ip);
         let until = backoff.inner.read().get(&ip).unwrap().backoff_until;
         assert!(
-            until - now >= Duration::from_secs(3_500),
+            until - now >= Duration::from_secs(1_799),
             "退避到期后再 record 应继续增长, until-now={:?}",
             until - now
         );
@@ -461,7 +495,7 @@ mod tests {
     fn cap_compresses_backoff_to_nat_change_window() {
         let backoff = PunchBackoff::default();
         let ip = Ipv4Addr::new(10, 26, 0, 2);
-        // 连续 record 多次把退避推高到接近 1h 上限
+        // 连续 record 多次把退避推高到接近 30分钟 上限
         for _ in 0..2000 {
             backoff.record(ip);
         }
@@ -470,8 +504,8 @@ mod tests {
             let state = backoff.inner.read();
             let until = state.get(&ip).unwrap().backoff_until;
             assert!(
-                until - now >= Duration::from_secs(3_500),
-                "退避应逼近1h上限, until-now={:?}",
+                until - now >= Duration::from_secs(1_799),
+                "退避应逼近30分钟上限, until-now={:?}",
                 until - now
             );
         }
@@ -505,7 +539,7 @@ mod tests {
         let until = backoff.inner.read().get(&ip).unwrap().backoff_until;
         assert!(
             until - now <= Duration::from_secs(600),
-            "cap后再record不应瞬间涨回1h, until-now={:?}",
+            "cap后再record不应瞬间涨回30分钟, until-now={:?}",
             until - now
         );
     }

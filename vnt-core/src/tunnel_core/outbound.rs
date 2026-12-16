@@ -1348,6 +1348,11 @@ impl HybridOutbound {
         self.basic_outbound.exists_route(dest)
     }
 
+    #[cfg(target_os = "android")]
+    pub(crate) fn has_external_route(&self, destination: &Ipv4Addr) -> bool {
+        self.external_route.route(destination).is_some()
+    }
+
     pub fn no_broadcast(&self) -> bool {
         self.policy.load().no_broadcast
     }

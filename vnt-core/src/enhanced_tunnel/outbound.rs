@@ -91,6 +91,21 @@ impl EnhancedOutbound {
         inner.ipv4_outbound(data).await;
     }
 
+    #[cfg(target_os = "android")]
+    pub(crate) fn overlay_for_remote(&self, destination: Ipv4Addr) -> Option<Ipv4Addr> {
+        let inner = self.inner.load();
+        let net = inner.network.get()?;
+        if net.network().contains(&destination)
+            || net.gateway == Some(destination)
+            || destination.is_multicast()
+            || destination.is_broadcast()
+            || !inner.hybrid_outbound.has_external_route(&destination)
+        {
+            return None;
+        }
+        Some(net.ip)
+    }
+
     pub async fn ethernet_outbound(&self, data: TransmissionBytes) -> Option<TransmissionBytes> {
         let inner = self.inner.load();
         inner.ethernet_outbound(data).await

@@ -59,7 +59,7 @@ pub async fn init_tunnel(
         .udp_port(tunnel_port)
         .tcp_port(tunnel_port)
         .tcp_codec(Box::new(LengthPrefixedInitCodec))
-        .max_assistant_sockets(82)
+        .max_assistant_sockets(4)
         .max_udp_datagram_size(4096);
     for addr in &config.tunnel_addr {
         tunnel_config = match addr {
@@ -138,6 +138,7 @@ pub async fn init_tunnel(
 
     task_group.spawn(route_timeout_task(
         route_table.clone(),
+        app_state.punch_backoff.clone(),
         app_state.node_info_map.clone(),
         app_state.packet_loss_stats.clone(),
         app_state.subnet_route.clone(),
@@ -449,6 +450,7 @@ fn build_route_ping(
 }
 pub async fn route_timeout_task(
     route_table: RouteTable,
+    backoff: crate::context::nat::PunchBackoff,
     node_info_map: NodeInfoMap,
     packet_loss_stats: PacketLossStats,
     subnet_route: crate::nat::SubnetExternalRoute,
@@ -457,7 +459,7 @@ pub async fn route_timeout_task(
     loop {
         tokio::time::sleep(Duration::from_secs(10)).await;
         let expired_time = std::time::Instant::now() - Duration::from_secs(10);
-        let removed_keys = route_table.remove_oldest_route(expired_time);
+        let removed_keys = route_table.remove_oldest_route(expired_time, &backoff);
         if !removed_keys.is_empty() {
             packet_loss_stats.remove_batch(&removed_keys);
             for (ip, _) in &removed_keys {

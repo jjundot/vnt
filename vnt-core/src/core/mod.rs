@@ -366,6 +366,8 @@ impl NetworkManager {
         let p2p_task = Some(p2p_task);
         let puncher = NatPuncher::new(
             app_state.network.clone(),
+            app_state.route_table.clone(),
+            app_state.nat_info.clone(),
             app_state.punch_backoff.clone(),
             Some(puncher),
             packet_crypto.clone(),

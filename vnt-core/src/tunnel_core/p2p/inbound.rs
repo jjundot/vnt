@@ -921,12 +921,19 @@ impl P2pInboundHandler {
     }
 
     pub fn tunnel_disconnect(&self, route_key: RouteKey) {
+        let owner = self.route_table.route_owner(&route_key);
         cleanup_tunnel_routes(
             &self.route_table,
             &self.node_info_map,
             &self.packet_loss_stats,
             &route_key,
         );
+        if let Some(ip) = owner
+            && route_key.peer_addr().is_ipv6()
+            && !self.route_table.has_direct_ipv6(&ip)
+        {
+            self.punch_backoff.reset(ip);
+        }
         self.sync_gossip_subnets();
     }
 
