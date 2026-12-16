@@ -205,58 +205,43 @@ pub(crate) async fn query_tcp_public_addr_loop(
             wait_or_policy_change(Duration::from_secs(30), &mut changes, &mut punch_changes).await;
             continue;
         };
-        let candidates =
-            resolve_tcp_stun_candidates(&tcp_stun_servers, target_count, &default_interface).await;
-        if candidates.len() < target_count {
-            log::warn!(
-                "TCP public address detection requires {target_count} reachable STUN server(s)"
-            );
-            wait_or_policy_change(Duration::from_secs(30), &mut changes, &mut punch_changes).await;
-            continue;
-        }
-
-        let attempts = candidates.into_iter().map(|(stun, addr)| {
-            connect_tcp_stun(
+        let candidates = resolve_tcp_stun_candidates(&tcp_stun_servers, &default_interface).await;
+        let request = &stun_request;
+        let interface = default_interface.as_ref();
+        let attempts = candidates.into_iter().map(|(stun, addr)| async move {
+            match connect_tcp_stun(
                 stun,
                 addr,
                 local_tcp_port,
                 local_ipv4,
-                default_interface.as_ref(),
-                &stun_request,
+                interface,
+                request,
             )
-        });
-        let results = futures::future::join_all(attempts).await;
-        let mut connections = Vec::with_capacity(target_count);
-        for result in results {
-            match result {
-                Ok(connection) => connections.push(connection),
-                Err(error) => log::debug!("TCP STUN connection failed: {error}"),
+            .await
+            {
+                Ok(connection) => Some(connection),
+                Err(error) => {
+                    log::debug!("TCP STUN connection failed: {error}");
+                    None
+                }
             }
-        }
-        if connections.len() != target_count {
-            wait_or_policy_change(Duration::from_secs(30), &mut changes, &mut punch_changes).await;
-            continue;
-        }
-
+        });
+        let (mut connections, replies) =
+            select_tcp_stun_matches(attempts, target_count, |c| c.public_addr).await;
         let Some(public_addr) =
             matching_tcp_public_addr(connections.iter().map(|connection| connection.public_addr))
         else {
-            let public_addrs = connections
-                .iter()
-                .map(|connection| connection.public_addr)
-                .collect::<Vec<_>>();
-            log::warn!(
-                "TCP STUN public address mismatch: {public_addrs:?}; disable TCP punching and retry later"
-            );
-            app_context
-                .nat_info
-                .update_tcp_public_addr(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into());
-            wait_or_policy_change(
-                Duration::from_secs(5 * 60),
-                &mut changes,
-                &mut punch_changes,
-            )
-            .await;
+            let delay = if replies >= target_count {
+                log::warn!("TCP STUN public address mismatch after trying all candidates");
+                app_context
+                    .nat_info
+                    .update_tcp_public_addr(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into());
+                Duration::from_secs(5 * 60)
+            } else {
+                log::debug!("TCP STUN returned {replies} of {target_count} required replies");
+                Duration::from_secs(30)
+            };
+            wait_or_policy_change(delay, &mut changes, &mut punch_changes).await;
             continue;
         };
         app_context.nat_info.update_tcp_public_addr(public_addr);
@@ -306,7 +291,6 @@ struct TcpStunConnection {
 
 async fn resolve_tcp_stun_candidates(
     servers: &[String],
-    target_count: usize,
     default_interface: &Option<LocalInterface>,
 ) -> Vec<(String, SocketAddr)> {
     use rand::seq::SliceRandom;
@@ -314,7 +298,7 @@ async fn resolve_tcp_stun_candidates(
     let mut servers = servers.to_vec();
     servers.shuffle(&mut rand::rng());
     let mut remote_addrs = HashSet::new();
-    let mut candidates = Vec::with_capacity(2);
+    let mut candidates = Vec::with_capacity(servers.len());
     for stun in servers {
         match resolve_transport_address(&stun, default_interface).await {
             Ok(addrs) => {
@@ -324,15 +308,39 @@ async fn resolve_tcp_stun_candidates(
                     .find(|addr| remote_addrs.insert(*addr))
                 {
                     candidates.push((stun.clone(), addr));
-                    if candidates.len() == target_count {
-                        break;
-                    }
                 }
             }
             Err(error) => log::debug!("STUN address resolution failed {stun} {error}"),
         }
     }
     candidates
+}
+
+// Keep at most two probes in flight and retain successful connections while
+// trying replacements. A failed pair does not rule out a matching third server.
+async fn select_tcp_stun_matches<T>(
+    attempts: impl IntoIterator<Item = impl Future<Output = Option<T>>>,
+    required: usize,
+    mapping: impl Fn(&T) -> SocketAddr,
+) -> (Vec<T>, usize) {
+    use futures::StreamExt;
+    use std::collections::HashMap;
+
+    let attempts = futures::stream::iter(attempts).buffer_unordered(2);
+    futures::pin_mut!(attempts);
+    let mut by_mapping: HashMap<SocketAddr, Vec<T>> = HashMap::new();
+    let mut replies = 0;
+    while let Some(result) = attempts.next().await {
+        if let Some(connection) = result {
+            replies += 1;
+            let matching = by_mapping.entry(mapping(&connection)).or_default();
+            matching.push(connection);
+            if matching.len() == required {
+                return (std::mem::take(matching), replies);
+            }
+        }
+    }
+    (Vec::new(), replies)
 }
 
 fn matching_tcp_public_addr(
@@ -474,7 +482,30 @@ fn default_tcp_stun() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::matching_tcp_public_addr;
+    use super::{matching_tcp_public_addr, select_tcp_stun_matches};
+
+    #[tokio::test]
+    async fn tcp_stun_falls_back_after_failures_and_mapping_mismatches() {
+        let a: SocketAddr = "1.1.1.1:10000".parse().unwrap();
+        let b: SocketAddr = "1.1.1.1:10001".parse().unwrap();
+        let attempts = [None, Some(a), Some(b), Some(a)].map(std::future::ready);
+        let (connections, replies) = select_tcp_stun_matches(attempts, 2, |addr| *addr).await;
+        assert_eq!(connections, vec![a, a]);
+        assert_eq!(replies, 3);
+    }
+
+    #[tokio::test]
+    async fn tcp_stun_stops_when_enough_mappings_agree() {
+        let addr: SocketAddr = "1.1.1.1:10000".parse().unwrap();
+        let started = std::cell::Cell::new(0);
+        let attempts = (0..4).map(|_| async {
+            started.set(started.get() + 1);
+            Some(addr)
+        });
+        let (connections, _) = select_tcp_stun_matches(attempts, 2, |addr| *addr).await;
+        assert_eq!(connections, vec![addr, addr]);
+        assert_eq!(started.get(), 2);
+    }
     use std::net::SocketAddr;
 
     #[test]
