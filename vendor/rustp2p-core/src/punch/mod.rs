@@ -170,6 +170,28 @@ impl Puncher {
             .await
     }
 
+    /// Collect local IPv4 candidates from the actual tunnel listeners,
+    /// without waiting for a public STUN result.
+    pub fn local_ipv4_nat_info(&self) -> NatInfo {
+        let mut addresses: Vec<_> = self.nat_config.bind_ipv4.into_iter().collect();
+        if addresses.is_empty() {
+            addresses =
+                crate::util::addr::local_ips(self.nat_config.default_interface.as_ref()).ipv4s;
+        }
+        NatInfo {
+            local_ipv4: addresses.first().copied().unwrap_or(Ipv4Addr::UNSPECIFIED),
+            local_ipv4s: addresses,
+            local_udp_ports: self
+                .pool
+                .udp_sockets()
+                .iter()
+                .filter_map(|socket| socket.local_addr().ok().map(|addr| addr.port()))
+                .collect(),
+            local_tcp_port: self.nat_config.local_tcp_port,
+            ..Default::default()
+        }
+    }
+
     /// Gets NAT information using custom STUN servers.
     ///
     /// `stun_servers` override the servers captured when this puncher was

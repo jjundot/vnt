@@ -40,6 +40,17 @@ async fn my_nat_info_impl(
     default_interface: &Option<LocalInterface>,
     policy: &RuntimePolicyStore,
 ) {
+    // LAN peers only need the real listener address. DNS or public STUN
+    // failures must not suppress the exchange of those candidates.
+    let mut local = puncher.local_ipv4_nat_info();
+    if local.local_ipv4s.is_empty()
+        && let Some(ip) =
+            rustp2p_core::util::addr::local_ipv4(default_interface.as_ref(), &[]).await
+    {
+        local.local_ipv4 = ip;
+        local.local_ipv4s.push(ip);
+    }
+    app_context.nat_info.update_local_ipv4(local);
     let mut stun_server = policy.load().udp_stun.as_ref().clone();
     if stun_server.is_empty() {
         stun_server = default_udp_stun();

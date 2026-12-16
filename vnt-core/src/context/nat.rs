@@ -109,6 +109,25 @@ impl MyNatInfo {
             self.notify_change();
         }
     }
+    pub(crate) fn update_local_ipv4(&self, local: NatInfo) {
+        if local.local_ipv4s.is_empty() {
+            return;
+        }
+        let changed = {
+            let mut guard = self.nat_info.write();
+            let info = guard.get_or_insert_with(NatInfo::default);
+            let old = info.clone();
+            info.local_ipv4 = local.local_ipv4;
+            info.local_ipv4s = local.local_ipv4s;
+            info.local_udp_ports = local.local_udp_ports;
+            info.local_tcp_port = local.local_tcp_port;
+            nat_identity_changed(&old, info)
+        };
+        if changed {
+            self.notify_change();
+        }
+    }
+
     pub fn replace_nat_info(&self, nat_info: NatInfo) {
         let changed = {
             let mut w = self.nat_info.write();
@@ -319,6 +338,30 @@ mod tests {
             public_tcp_port: 0,
             stun_mapped_ports: vec![],
         }
+    }
+
+    #[test]
+    fn local_ipv4_candidates_are_available_without_stun_and_preserve_public_state() {
+        let nat = MyNatInfo::default();
+        let wifi = Ipv4Addr::new(192, 168, 4, 10);
+        let local = NatInfo {
+            local_ipv4: wifi,
+            local_ipv4s: vec![wifi],
+            local_udp_ports: vec![49152],
+            local_tcp_port: 49153,
+            ..Default::default()
+        };
+        nat.update_local_ipv4(local.clone());
+        assert_eq!(
+            nat.get().unwrap().local_ipv4_addrs(),
+            vec![SocketAddr::from((wifi, 49152))]
+        );
+        let public = Ipv4Addr::new(8, 8, 8, 8);
+        nat.update_public_addr(SocketAddr::from((public, 40000)));
+        nat.update_local_ipv4(local);
+        let info = nat.get().unwrap();
+        assert_eq!(info.public_ips, vec![public]);
+        assert_eq!(info.public_udp_ports, vec![40000]);
     }
 
     #[test]
