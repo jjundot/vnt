@@ -22,6 +22,8 @@ export const emptyFormData = () => ({
   lan_direct_src: [],
   lan_proxy_src: [],
   lan_proxy_ifaces: [],
+  direct_domains: [],
+  overseas_domains: [],
   rtx: false,
   fec: false,
   compress: false,
@@ -127,7 +129,9 @@ const formValue = (key, form) => {
         key === "overseas_dns" ||
         key === "lan_direct_src" ||
         key === "lan_proxy_src" ||
-        key === "lan_proxy_ifaces") &&
+        key === "lan_proxy_ifaces" ||
+        key === "direct_domains" ||
+        key === "overseas_domains") &&
       items.length === 0
     ) {
       return undefined;
@@ -261,6 +265,10 @@ server = ["tcp://1.2.3.4:29872"]
 
 # Linux/OpenWrt 可选入接口白名单（如 macvlan 接口名，仅该接口进来的流量走 VNT 分流）
 # lan_proxy_ifaces = ["vnt_lan"]
+
+# 自定义强制直连/海外域名（优先级高于内置与动态 GeoSite；支持后缀或 full:精确匹配）
+# direct_domains = ["cloud.tencent.com", "qcloudimg.com"]
+# overseas_domains = ["example-overseas.com"]
 
 # geoip:cn 动态数据库上游 URL（默认动态拉取与缓存，更新失败自动回退内置预置库）
 # geoip_url = "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/cn.txt"

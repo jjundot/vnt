@@ -85,6 +85,8 @@ const resetSections = (data) => {
   if (!Array.isArray(data.lan_direct_src)) data.lan_direct_src = [];
   if (!Array.isArray(data.lan_proxy_src)) data.lan_proxy_src = [];
   if (!Array.isArray(data.lan_proxy_ifaces)) data.lan_proxy_ifaces = [];
+  if (!Array.isArray(data.direct_domains)) data.direct_domains = [];
+  if (!Array.isArray(data.overseas_domains)) data.overseas_domains = [];
   if (
     data.input.length ||
     data.direct_route.length ||
@@ -352,6 +354,20 @@ const addLanProxyIface = () => {
 };
 const removeLanProxyIface = (index) => {
   formData.value.lan_proxy_ifaces.splice(index, 1);
+};
+const addDirectDomain = () => {
+  if (!Array.isArray(formData.value.direct_domains)) formData.value.direct_domains = [];
+  formData.value.direct_domains.push("");
+};
+const removeDirectDomain = (index) => {
+  formData.value.direct_domains.splice(index, 1);
+};
+const addOverseasDomain = () => {
+  if (!Array.isArray(formData.value.overseas_domains)) formData.value.overseas_domains = [];
+  formData.value.overseas_domains.push("");
+};
+const removeOverseasDomain = (index) => {
+  formData.value.overseas_domains.splice(index, 1);
 };
 
 // 远端出口节点 IP：与 input 中的 "0.0.0.0/0,<IP>" 双向同步
@@ -885,6 +901,53 @@ const sectionChevronClass = (expanded) =>
                     placeholder="留空自动绑定虚拟网卡 IP:53（OpenWrt 53 被占时可填 127.0.0.1:5353）"
                     class="input font-mono text-xs"
                   />
+                </div>
+
+                <!-- 自定义直连 / 海外域名规则（优先级高于 GeoSite） -->
+                <div v-if="formData.route_policy === 'smart'" class="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
+                  <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-700 dark:bg-slate-800/40">
+                    <label class="mb-1.5 flex items-center text-xs font-semibold text-slate-700 dark:text-slate-200">
+                      自定义直连域名（可选） <ConfigHelp :help="configHelp.direct_domains" />
+                    </label>
+                    <p class="mb-2 text-[11px] text-slate-400">
+                      优先级高于 GeoSite，命中后强制走国内 DNS（如 cloud.tencent.com）
+                    </p>
+                    <div class="space-y-1.5">
+                      <div v-for="(entry, index) in formData.direct_domains" :key="index" class="flex items-center gap-1.5">
+                        <input
+                          v-model="formData.direct_domains[index]"
+                          placeholder="如 cloud.tencent.com 或 full:exact.cn"
+                          class="input flex-1 font-mono text-xs"
+                        />
+                        <button type="button" :class="removeBtnClass" @click="removeDirectDomain(index)">✕</button>
+                      </div>
+                    </div>
+                    <button type="button" :class="addBtnClass" class="mt-2 text-xs" @click="addDirectDomain">
+                      ＋ 添加直连域名
+                    </button>
+                  </div>
+
+                  <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-700 dark:bg-slate-800/40">
+                    <label class="mb-1.5 flex items-center text-xs font-semibold text-slate-700 dark:text-slate-200">
+                      自定义海外域名（可选） <ConfigHelp :help="configHelp.overseas_domains" />
+                    </label>
+                    <p class="mb-2 text-[11px] text-slate-400">
+                      优先级高于 GeoSite，命中后强制走海外 DNS 且屏蔽 IPv6
+                    </p>
+                    <div class="space-y-1.5">
+                      <div v-for="(entry, index) in formData.overseas_domains" :key="index" class="flex items-center gap-1.5">
+                        <input
+                          v-model="formData.overseas_domains[index]"
+                          placeholder="如 example-overseas.org"
+                          class="input flex-1 font-mono text-xs"
+                        />
+                        <button type="button" :class="removeBtnClass" @click="removeOverseasDomain(index)">✕</button>
+                      </div>
+                    </div>
+                    <button type="button" :class="addBtnClass" class="mt-2 text-xs" @click="addOverseasDomain">
+                      ＋ 添加海外域名
+                    </button>
+                  </div>
                 </div>
 
                 <!-- 局域网客户端源 IP / 入接口分流控制（Linux / OpenWrt 路由模式） -->

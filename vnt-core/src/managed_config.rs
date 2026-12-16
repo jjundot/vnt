@@ -531,6 +531,8 @@ fn parse_envelope_config(update: &SubscriptionConfigEnvelope) -> EnvelopeConfig 
             .iter()
             .filter_map(|v| crate::dns_router::validate_lan_iface_name(v).ok())
             .collect(),
+        direct_domains: parse_envelope_string_list(&table, "direct_domains"),
+        overseas_domains: parse_envelope_string_list(&table, "overseas_domains"),
         // 策略类字段：出现即可由 apply_policy_change 热应用
         compress: parse_envelope_bool(&table, "compress"),
         rtx: parse_envelope_bool(&table, "rtx"),

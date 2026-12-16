@@ -1,17 +1,20 @@
 use crate::dns_router::cache::{CacheScope, DnsCache, DomainVerdict};
-use crate::dns_router::rules::{DomainRuleClass, DomainRules, is_bogus_or_non_public_ipv4};
+use crate::dns_router::geosite::GeoSiteManager;
+use crate::dns_router::rules::{DomainRuleClass, is_bogus_or_non_public_ipv4};
 use crate::dns_router::wire::{self, ParsedQuery, QTYPE_A, QTYPE_AAAA, RCODE_NOERROR, RCODE_SERVFAIL};
-use crate::dns_router::{DnsRouterMode, SplitDnsStats};
+use crate::dns_router::{DnsQueryLogEntry, DnsRouterMode, SplitDnsStats};
 use crate::geoip::GeoIpManager;
 use crate::utils::atomic64::AtomicU64;
 use arc_swap::ArcSwap;
 use ipnet::Ipv4Net;
+use parking_lot::Mutex;
 use rustp2p_core::socket::LocalInterface;
+use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
@@ -21,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_millis(2500);
 const MAX_CONCURRENT_QUERIES: usize = 256;
 const MAX_DNS_UDP_SIZE: usize = 4096;
+const MAX_QUERY_LOG_ENTRIES: usize = 100;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum UpstreamPath {
@@ -48,12 +52,32 @@ struct Metrics {
     ipv6_blocked: AtomicU64,
 }
 
+#[derive(Default)]
+struct QueryLogRing {
+    entries: Mutex<VecDeque<DnsQueryLogEntry>>,
+}
+
+impl QueryLogRing {
+    fn push(&self, entry: DnsQueryLogEntry) {
+        let mut guard = self.entries.lock();
+        if guard.len() >= MAX_QUERY_LOG_ENTRIES {
+            guard.pop_front();
+        }
+        guard.push_back(entry);
+    }
+
+    fn snapshot_newest_first(&self) -> Vec<DnsQueryLogEntry> {
+        self.entries.lock().iter().rev().cloned().collect()
+    }
+}
+
 pub(crate) struct SplitDnsRuntime {
     listen_addr: SocketAddr,
     config: Arc<ArcSwap<RuntimeDnsConfig>>,
-    rules: Arc<DomainRules>,
+    geosite: GeoSiteManager,
     cache: Arc<DnsCache>,
     metrics: Arc<Metrics>,
+    query_logs: Arc<QueryLogRing>,
     cancel: CancellationToken,
 }
 
@@ -63,21 +87,23 @@ impl SplitDnsRuntime {
         virtual_ip: Option<Ipv4Addr>,
         initial_config: RuntimeDnsConfig,
         geoip: GeoIpManager,
+        geosite: GeoSiteManager,
     ) -> io::Result<Self> {
         let (socket, listen_addr) = bind_listener(preferred_bind, virtual_ip)?;
         let socket = Arc::new(socket);
         let config = Arc::new(ArcSwap::from_pointee(initial_config));
-        let rules = Arc::new(DomainRules::builtin());
         let cache = Arc::new(DnsCache::new());
         let metrics = Arc::new(Metrics::default());
+        let query_logs = Arc::new(QueryLogRing::default());
         let cancel = CancellationToken::new();
 
         let task_socket = socket.clone();
         let task_config = config.clone();
-        let task_rules = rules.clone();
+        let task_geosite = geosite.clone();
         let task_geoip = geoip;
         let task_cache = cache.clone();
         let task_metrics = metrics.clone();
+        let task_logs = query_logs.clone();
         let task_cancel = cancel.clone();
 
         tokio::spawn(async move {
@@ -104,12 +130,14 @@ impl SplitDnsRuntime {
                 let req = buf[..len].to_vec();
                 let sock = task_socket.clone();
                 let cfg = task_config.clone();
-                let rules = task_rules.clone();
+                let geosite = task_geosite.clone();
                 let geoip = task_geoip.clone();
                 let cache = task_cache.clone();
                 let metrics = task_metrics.clone();
+                let logs = task_logs.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
+                    let rules = geosite.rules();
                     if let Some(resp) = handle_dns_packet(
                         peer.ip(),
                         &req,
@@ -118,6 +146,7 @@ impl SplitDnsRuntime {
                         &geoip,
                         &cache,
                         &metrics,
+                        Some(&logs),
                     )
                     .await
                     {
@@ -131,9 +160,10 @@ impl SplitDnsRuntime {
         Ok(Self {
             listen_addr,
             config,
-            rules,
+            geosite,
             cache,
             metrics,
+            query_logs,
             cancel,
         })
     }
@@ -160,8 +190,13 @@ impl SplitDnsRuntime {
         self.cache.clear();
     }
 
+    pub(crate) fn recent_logs(&self) -> Vec<DnsQueryLogEntry> {
+        self.query_logs.snapshot_newest_first()
+    }
+
     pub(crate) fn stats(&self) -> SplitDnsStats {
         let cfg = self.config.load();
+        let gs = self.geosite.status();
         SplitDnsStats {
             running: true,
             listen_addr: Some(self.listen_addr.to_string()),
@@ -174,8 +209,9 @@ impl SplitDnsRuntime {
             direct_queries: self.metrics.direct_queries.load(Ordering::Relaxed),
             overseas_queries: self.metrics.overseas_queries.load(Ordering::Relaxed),
             ipv6_blocked: self.metrics.ipv6_blocked.load(Ordering::Relaxed),
-            geosite_direct_count: self.rules.direct.len(),
-            geosite_overseas_count: self.rules.overseas.len(),
+            geosite_source: gs.source.to_string(),
+            geosite_direct_count: gs.direct_count,
+            geosite_overseas_count: gs.overseas_count,
         }
     }
 
@@ -246,15 +282,71 @@ fn is_direct_only_client(peer_ip: IpAddr, cfg: &RuntimeDnsConfig) -> bool {
     false
 }
 
+fn qtype_name(qtype: u16) -> String {
+    match qtype {
+        1 => "A".to_string(),
+        2 => "NS".to_string(),
+        5 => "CNAME".to_string(),
+        12 => "PTR".to_string(),
+        15 => "MX".to_string(),
+        16 => "TXT".to_string(),
+        28 => "AAAA".to_string(),
+        33 => "SRV".to_string(),
+        64 => "SVCB".to_string(),
+        65 => "HTTPS".to_string(),
+        other => format!("TYPE{other}"),
+    }
+}
+
+fn record_query_log(
+    logs: Option<&QueryLogRing>,
+    started: Instant,
+    peer_ip: IpAddr,
+    parsed: &ParsedQuery,
+    action: &str,
+    resp_bytes: &[u8],
+    geoip: &GeoIpManager,
+) {
+    let Some(logs) = logs else {
+        return;
+    };
+    let parsed_resp = wire::parse_response(resp_bytes);
+    let (ips, cn_matched) = match parsed_resp {
+        Some(r) => {
+            let cn = r.a_records.iter().any(|&ip| geoip.contains(ip));
+            let ips = r.a_records.into_iter().map(|ip| ip.to_string()).collect();
+            (ips, cn)
+        }
+        None => (Vec::new(), false),
+    };
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    logs.push(DnsQueryLogEntry {
+        timestamp: ts,
+        client_ip: peer_ip.to_string(),
+        domain: parsed.qname.clone(),
+        qtype: qtype_name(parsed.qtype),
+        action: action.to_string(),
+        ips,
+        cn_matched,
+        latency_ms: started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_dns_packet(
     peer_ip: IpAddr,
     req: &[u8],
     cfg: &RuntimeDnsConfig,
-    rules: &DomainRules,
+    rules: &crate::dns_router::rules::DomainRules,
     geoip: &GeoIpManager,
     cache: &DnsCache,
     metrics: &Metrics,
+    logs: Option<&QueryLogRing>,
 ) -> Option<Vec<u8>> {
+    let started = Instant::now();
     let parsed = wire::parse_query(req)?;
     metrics.total_queries.fetch_add(1, Ordering::Relaxed);
 
@@ -273,6 +365,7 @@ async fn handle_dns_packet(
         parsed.tx_id,
     ) {
         metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
+        record_query_log(logs, started, peer_ip, &parsed, "cache", &cached, geoip);
         return Some(cached);
     }
 
@@ -280,20 +373,20 @@ async fn handle_dns_packet(
     // so they never receive overseas CDN IPs that do not match their physical WAN route.
     if direct_only_client {
         metrics.direct_queries.fetch_add(1, Ordering::Relaxed);
-        return Some(
-            forward_and_cache(
-                req,
-                &parsed,
-                cfg,
-                UpstreamPath::Domestic,
-                CacheScope::DirectOnly,
-                cache,
-            )
-            .await,
-        );
+        let resp = forward_and_cache(
+            req,
+            &parsed,
+            cfg,
+            UpstreamPath::Domestic,
+            CacheScope::DirectOnly,
+            cache,
+        )
+        .await;
+        record_query_log(logs, started, peer_ip, &parsed, "direct_client", &resp, geoip);
+        return Some(resp);
     }
 
-    match cfg.mode {
+    let (action, resp) = match cfg.mode {
         DnsRouterMode::FullTunnel => {
             if parsed.qtype == QTYPE_AAAA {
                 metrics.ipv6_blocked.fetch_add(1, Ordering::Relaxed);
@@ -306,41 +399,46 @@ async fn handle_dns_packet(
                     empty.clone(),
                     Some(300),
                 );
-                return Some(empty);
-            }
-            metrics.overseas_queries.fetch_add(1, Ordering::Relaxed);
-            Some(
-                forward_and_cache(
-                    req,
-                    &parsed,
-                    cfg,
-                    UpstreamPath::Overseas,
-                    CacheScope::Split,
-                    cache,
+                ("ipv6_blocked", empty)
+            } else {
+                metrics.overseas_queries.fetch_add(1, Ordering::Relaxed);
+                (
+                    "full_overseas",
+                    forward_and_cache(
+                        req,
+                        &parsed,
+                        cfg,
+                        UpstreamPath::Overseas,
+                        CacheScope::Split,
+                        cache,
+                    )
+                    .await,
                 )
-                .await,
-            )
+            }
         }
         DnsRouterMode::SmartSplit => {
             handle_smart_split(req, &parsed, cfg, rules, geoip, cache, metrics).await
         }
-    }
+    };
+    record_query_log(logs, started, peer_ip, &parsed, action, &resp, geoip);
+    Some(resp)
 }
 
 async fn handle_smart_split(
     req: &[u8],
     parsed: &ParsedQuery,
     cfg: &RuntimeDnsConfig,
-    rules: &DomainRules,
+    rules: &crate::dns_router::rules::DomainRules,
     geoip: &GeoIpManager,
     cache: &DnsCache,
     metrics: &Metrics,
-) -> Option<Vec<u8>> {
+) -> (&'static str, Vec<u8>) {
     match rules.classify(&parsed.qname) {
         // Stage 1: Explicit domestic / CN-CDN domains -> Domestic DNS direct.
         DomainRuleClass::Direct => {
             metrics.direct_queries.fetch_add(1, Ordering::Relaxed);
-            Some(
+            (
+                "direct_rule",
                 forward_and_cache(
                     req,
                     parsed,
@@ -365,10 +463,11 @@ async fn handle_smart_split(
                     empty.clone(),
                     Some(300),
                 );
-                return Some(empty);
+                return ("ipv6_blocked", empty);
             }
             metrics.overseas_queries.fetch_add(1, Ordering::Relaxed);
-            Some(
+            (
+                "overseas_rule",
                 forward_and_cache(
                     req,
                     parsed,
@@ -394,12 +493,12 @@ async fn handle_stage3_unknown(
     geoip: &GeoIpManager,
     cache: &DnsCache,
     metrics: &Metrics,
-) -> Option<Vec<u8>> {
+) -> (&'static str, Vec<u8>) {
     if parsed.qtype == QTYPE_A {
         // First query domestic DNS and verify returned A records against geoip:cn.
-        if let Some((resp_bytes, resp_info)) =
-            query_upstream_group(req, cfg, UpstreamPath::Domestic).await
-            && is_trusted_cn_response(&resp_info, geoip)
+        let domestic_res = query_upstream_group(req, cfg, UpstreamPath::Domestic).await;
+        if let Some((resp_bytes, resp_info)) = &domestic_res
+            && is_trusted_cn_response(resp_info, geoip)
         {
             metrics.direct_queries.fetch_add(1, Ordering::Relaxed);
             cache.insert_verdict(&parsed.qname, DomainVerdict::Direct, resp_info.min_ttl);
@@ -411,28 +510,41 @@ async fn handle_stage3_unknown(
                 resp_bytes.clone(),
                 resp_info.min_ttl,
             );
-            return Some(resp_bytes);
+            return ("probe_cn", resp_bytes.clone());
         }
 
-        // Not a clean CN IP (overseas site, poisoned IP, or timeout) -> fallback to overseas DNS.
+        // Only cache a long Overseas verdict if domestic DNS actually answered with a
+        // non-CN/poisoned result (not when domestic DNS merely timed out transiently).
+        let domestic_answered = domestic_res.is_some();
+
         metrics.overseas_queries.fetch_add(1, Ordering::Relaxed);
         if let Some((resp_bytes, resp_info)) =
             query_upstream_group(req, cfg, UpstreamPath::Overseas).await
         {
-            cache.insert_verdict(&parsed.qname, DomainVerdict::Overseas, resp_info.min_ttl);
+            if domestic_answered {
+                cache.insert_verdict(&parsed.qname, DomainVerdict::Overseas, resp_info.min_ttl);
+            }
             if resp_info.rcode == RCODE_NOERROR {
+                let ttl = if domestic_answered {
+                    resp_info.min_ttl
+                } else {
+                    Some(30)
+                };
                 cache.insert_response(
                     CacheScope::Split,
                     &parsed.qname,
                     parsed.qtype,
                     parsed.qclass,
                     resp_bytes.clone(),
-                    resp_info.min_ttl,
+                    ttl,
                 );
             }
-            return Some(resp_bytes);
+            return ("probe_overseas", resp_bytes);
         }
-        return Some(wire::build_empty_response(req, parsed, RCODE_SERVFAIL));
+        return (
+            "probe_overseas",
+            wire::build_empty_response(req, parsed, RCODE_SERVFAIL),
+        );
     }
 
     // For AAAA and other record types on unknown domains, consult or establish verdict first.
@@ -452,13 +564,14 @@ async fn handle_stage3_unknown(
             empty.clone(),
             Some(300),
         );
-        return Some(empty);
+        return ("ipv6_blocked", empty);
     }
 
     match verdict {
         DomainVerdict::Direct => {
             metrics.direct_queries.fetch_add(1, Ordering::Relaxed);
-            Some(
+            (
+                "probe_cn",
                 forward_and_cache(
                     req,
                     parsed,
@@ -472,7 +585,8 @@ async fn handle_stage3_unknown(
         }
         DomainVerdict::Overseas => {
             metrics.overseas_queries.fetch_add(1, Ordering::Relaxed);
-            Some(
+            (
+                "probe_overseas",
                 forward_and_cache(
                     req,
                     parsed,
@@ -496,9 +610,9 @@ async fn probe_unknown_domain_verdict(
     let Some(probe_req) = wire::build_simple_query(rand::random(), qname, QTYPE_A) else {
         return DomainVerdict::Overseas;
     };
-    if let Some((resp_bytes, resp_info)) =
-        query_upstream_group(&probe_req, cfg, UpstreamPath::Domestic).await
-        && is_trusted_cn_response(&resp_info, geoip)
+    let domestic_res = query_upstream_group(&probe_req, cfg, UpstreamPath::Domestic).await;
+    if let Some((resp_bytes, resp_info)) = &domestic_res
+        && is_trusted_cn_response(resp_info, geoip)
     {
         cache.insert_verdict(qname, DomainVerdict::Direct, resp_info.min_ttl);
         cache.insert_response(
@@ -506,22 +620,33 @@ async fn probe_unknown_domain_verdict(
             qname,
             QTYPE_A,
             wire::QCLASS_IN,
-            resp_bytes,
+            resp_bytes.clone(),
             resp_info.min_ttl,
         );
         return DomainVerdict::Direct;
     }
-    cache.insert_verdict(qname, DomainVerdict::Overseas, None);
+    if domestic_res.is_some() {
+        cache.insert_verdict(qname, DomainVerdict::Overseas, None);
+    }
     DomainVerdict::Overseas
 }
 
+/// Trusts a Stage-3 domestic DNS response when it contains no bogus/private IPs
+/// and **at least one** returned IPv4 belongs to `geoip:cn`. Using `any` instead
+/// of `all` prevents false fallbacks when a domestic cloud CDN returns mixed
+/// mainland + newly allocated/edge IPs.
 fn is_trusted_cn_response(resp: &wire::ParsedResponse, geoip: &GeoIpManager) -> bool {
     if resp.rcode != RCODE_NOERROR || resp.a_records.is_empty() {
         return false;
     }
-    resp.a_records
+    if resp
+        .a_records
         .iter()
-        .all(|&ip| !is_bogus_or_non_public_ipv4(ip) && geoip.contains(ip))
+        .any(|&ip| is_bogus_or_non_public_ipv4(ip))
+    {
+        return false;
+    }
+    resp.a_records.iter().any(|&ip| geoip.contains(ip))
 }
 
 async fn forward_and_cache(
@@ -771,27 +896,48 @@ mod tests {
                 lan_direct_src: vec![],
                 lan_proxy_src: vec![],
             };
-            let rules = DomainRules::builtin();
+            let rules = crate::dns_router::rules::DomainRules::builtin();
             let cache = DnsCache::new();
             let metrics = Metrics::default();
+            let logs = QueryLogRing::default();
 
             let client = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
             let req = wire::build_simple_query(0x4242, "example.com", QTYPE_AAAA).unwrap();
-            let resp = handle_dns_packet(client, &req, &cfg, &rules, &geoip, &cache, &metrics)
-                .await
-                .unwrap();
+            let resp = handle_dns_packet(
+                client,
+                &req,
+                &cfg,
+                &rules,
+                &geoip,
+                &cache,
+                &metrics,
+                Some(&logs),
+            )
+            .await
+            .unwrap();
             let parsed = wire::parse_response(&resp).unwrap();
             assert_eq!(parsed.rcode, RCODE_NOERROR);
             assert!(!parsed.has_any_answer);
             assert_eq!(metrics.ipv6_blocked.load(Ordering::Relaxed), 1);
+            assert_eq!(logs.snapshot_newest_first()[0].action, "ipv6_blocked");
 
             // Second query with new tx_id should hit cache.
             let req2 = wire::build_simple_query(0x7777, "example.com", QTYPE_AAAA).unwrap();
-            let resp2 = handle_dns_packet(client, &req2, &cfg, &rules, &geoip, &cache, &metrics)
-                .await
-                .unwrap();
+            let resp2 = handle_dns_packet(
+                client,
+                &req2,
+                &cfg,
+                &rules,
+                &geoip,
+                &cache,
+                &metrics,
+                Some(&logs),
+            )
+            .await
+            .unwrap();
             assert_eq!(u16::from_be_bytes([resp2[0], resp2[1]]), 0x7777);
             assert_eq!(metrics.cache_hits.load(Ordering::Relaxed), 1);
+            assert_eq!(logs.snapshot_newest_first()[0].action, "cache");
             let _ = std::fs::remove_dir_all(&dir);
         });
     }
@@ -814,13 +960,13 @@ mod tests {
                 lan_direct_src: vec![],
                 lan_proxy_src: vec![],
             };
-            let rules = DomainRules::builtin();
+            let rules = crate::dns_router::rules::DomainRules::builtin();
             let cache = DnsCache::new();
             let metrics = Metrics::default();
 
             let client = IpAddr::V4(Ipv4Addr::new(192, 168, 60, 50));
             let req = wire::build_simple_query(0x1357, "www.youtube.com", QTYPE_AAAA).unwrap();
-            let resp = handle_dns_packet(client, &req, &cfg, &rules, &geoip, &cache, &metrics)
+            let resp = handle_dns_packet(client, &req, &cfg, &rules, &geoip, &cache, &metrics, None)
                 .await
                 .unwrap();
             let parsed = wire::parse_response(&resp).unwrap();

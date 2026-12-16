@@ -1,8 +1,11 @@
 pub mod cache;
+pub mod geosite;
 pub mod rules;
 #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
 pub(crate) mod server;
 pub mod wire;
+
+pub use geosite::{GeoSiteManager, GeoSiteSource, GeoSiteStatus};
 
 use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
@@ -99,8 +102,25 @@ pub struct SplitDnsStats {
     pub direct_queries: u64,
     pub overseas_queries: u64,
     pub ipv6_blocked: u64,
+    pub geosite_source: String,
     pub geosite_direct_count: usize,
     pub geosite_overseas_count: usize,
+}
+
+/// One recent DNS query record stored in the bounded in-memory diagnostic ring buffer.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DnsQueryLogEntry {
+    pub timestamp: i64,
+    pub client_ip: String,
+    pub domain: String,
+    pub qtype: String,
+    /// `"direct_rule"`, `"overseas_rule"`, `"probe_cn"`, `"probe_overseas"`,
+    /// `"full_overseas"`, `"direct_client"`, `"ipv6_blocked"`, `"cache"`.
+    pub action: String,
+    pub ips: Vec<String>,
+    /// Whether any returned IPv4 matched `geoip:cn` (helps spot CDN ranges outside `geoip:cn`).
+    pub cn_matched: bool,
+    pub latency_ms: u32,
 }
 
 pub fn effective_domestic_dns(configured: &[Ipv4Addr]) -> Vec<Ipv4Addr> {

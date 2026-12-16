@@ -11,8 +11,11 @@ use rustp2p_core::socket::LocalInterface;
 use std::net::SocketAddr;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-pub(super) async fn fetch(input_url: &str, interface: &LocalInterface) -> anyhow::Result<String> {
-    const MAX_BODY: usize = 1024 * 1024;
+pub(super) async fn fetch_with_limit(
+    input_url: &str,
+    interface: &LocalInterface,
+    max_body: usize,
+) -> anyhow::Result<String> {
     let mut url = Url::parse(input_url)?;
     for _ in 0..=10 {
         let response = request(&url, interface).await?;
@@ -34,7 +37,7 @@ pub(super) async fn fetch(input_url: &str, interface: &LocalInterface) -> anyhow
             "HTTP {status} for {url}"
         );
 
-        let body = http_body_util::Limited::new(response.into_body(), MAX_BODY)
+        let body = http_body_util::Limited::new(response.into_body(), max_body)
             .collect()
             .await
             .map_err(|error| anyhow::anyhow!("read response from {url}: {error}"))?;

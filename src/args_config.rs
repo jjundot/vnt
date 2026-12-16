@@ -71,6 +71,10 @@ pub struct FileConfig {
     pub lan_proxy_src: Option<Vec<String>>,
     /// Linux/OpenWrt 可选入接口白名单（如 macvlan 接口）
     pub lan_proxy_ifaces: Option<Vec<String>>,
+    /// 自定义强制直连域名列表（优先级最高，走国内 DNS）
+    pub direct_domains: Option<Vec<String>>,
+    /// 自定义强制海外域名列表（优先级最高，走海外 DNS）
+    pub overseas_domains: Option<Vec<String>>,
     pub ctrl_port: Option<u16>,
     pub port_mapping: Option<Vec<String>>,
     pub allow_mapping: Option<bool>,
@@ -159,6 +163,8 @@ impl FileConfig {
             lan_direct_src,
             lan_proxy_src,
             lan_proxy_ifaces,
+            direct_domains,
+            overseas_domains,
             ctrl_port,
             port_mapping,
             allow_mapping,
@@ -318,6 +324,12 @@ pub struct Args {
     /// Linux/OpenWrt 入接口白名单（可重复指定，如 macvlan 接口名，仅该接口流量走 VNT 分流）
     #[clap(long)]
     pub lan_proxy_ifaces: Vec<String>,
+    /// 自定义直连域名（可重复指定，优先走国内 DNS，如 cloud.tencent.com 或 full:exact.example.com）
+    #[clap(long)]
+    pub direct_domain: Vec<String>,
+    /// 自定义海外域名（可重复指定，优先走海外 DNS 并屏蔽 IPv6）
+    #[clap(long)]
+    pub overseas_domain: Vec<String>,
     /// 自定义 geoip:cn 动态数据库上游 URL（留空使用内置默认公用地址）
     #[clap(long)]
     pub geoip_url: Option<String>,
@@ -596,6 +608,16 @@ fn build_from_args_and_file(args: Args, file: FileConfig) -> anyhow::Result<(Con
                 args.lan_proxy_ifaces.clone()
             },
         )?,
+        direct_domains: if args.direct_domain.is_empty() {
+            file.direct_domains.clone().unwrap_or_default()
+        } else {
+            args.direct_domain.clone()
+        },
+        overseas_domains: if args.overseas_domain.is_empty() {
+            file.overseas_domains.clone().unwrap_or_default()
+        } else {
+            args.overseas_domain.clone()
+        },
         port_mapping,
         allow_port_mapping: args.allow_mapping || file.allow_mapping.unwrap_or(false),
         allow_reverse_proxy: args.allow_reverse_proxy || file.allow_reverse_proxy.unwrap_or(false),
@@ -662,6 +684,8 @@ fn build_from_args_only(args: Args) -> anyhow::Result<(Config, CtrlConfig)> {
         lan_direct_src: parse_lan_sources(args.lan_direct_src.clone())?,
         lan_proxy_src: parse_lan_sources(args.lan_proxy_src.clone())?,
         lan_proxy_ifaces: parse_lan_ifaces(args.lan_proxy_ifaces.clone())?,
+        direct_domains: args.direct_domain.clone(),
+        overseas_domains: args.overseas_domain.clone(),
         port_mapping: args.port_mapping,
         allow_port_mapping: args.allow_mapping,
         allow_reverse_proxy: args.allow_reverse_proxy,
@@ -740,6 +764,8 @@ fn build_from_file_only(file: FileConfig) -> anyhow::Result<(Config, CtrlConfig)
         lan_direct_src: parse_lan_sources(file.lan_direct_src.clone().unwrap_or_default())?,
         lan_proxy_src: parse_lan_sources(file.lan_proxy_src.clone().unwrap_or_default())?,
         lan_proxy_ifaces: parse_lan_ifaces(file.lan_proxy_ifaces.clone().unwrap_or_default())?,
+        direct_domains: file.direct_domains.clone().unwrap_or_default(),
+        overseas_domains: file.overseas_domains.clone().unwrap_or_default(),
         port_mapping,
         allow_port_mapping: file.allow_mapping.unwrap_or(false),
         allow_reverse_proxy: file.allow_reverse_proxy.unwrap_or(false),
@@ -929,6 +955,10 @@ server = ["{example_protocol}://1.2.3.4:29872"]
 
 # Linux/OpenWrt 可选入接口白名单（配合 OpenWrt macvlan 双网关，仅指定接口进入 VNT 分流）
 # lan_proxy_ifaces = ["vnt_lan"]
+
+# 自定义直连/海外域名（优先级高于内置及动态 GeoSite；支持后缀或 full:精确匹配）
+# direct_domains = ["cloud.tencent.com", "qcloudimg.com"]
+# overseas_domains = ["example-overseas.com"]
 
 # geoip:cn 动态数据库上游 URL（默认优先动态拉取与缓存，失败自动回退内置预置库）
 # geoip_url = "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/cn.txt"

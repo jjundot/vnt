@@ -73,6 +73,7 @@ message SplitDnsStatusInfo {
   uint64 ipv6_blocked = 11;
   uint32 geosite_direct_count = 12;
   uint32 geosite_overseas_count = 13;
+  string geosite_source = 14;
 }
 
 message RouteStatus {

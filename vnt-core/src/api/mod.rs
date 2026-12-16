@@ -139,6 +139,25 @@ impl VntApi {
             .context("route controller is unavailable")?;
         controller.update_geoip_now().await
     }
+    /// 手动触发一次动态 `geosite`（direct-list + gfw）规则拉取并刷新分流 DNS 缓存
+    pub async fn update_geosite_now(&self) -> anyhow::Result<crate::dns_router::GeoSiteStatus> {
+        let controller = self
+            .app_state
+            .route_controller
+            .lock()
+            .clone()
+            .context("route controller is unavailable")?;
+        controller.update_geosite_now().await
+    }
+    /// 获取内置分流 DNS 最近查询日志（最新在前，最多 100 条）
+    pub fn dns_query_logs(&self) -> Vec<crate::dns_router::DnsQueryLogEntry> {
+        self.app_state
+            .route_controller
+            .lock()
+            .as_ref()
+            .map(|controller| controller.dns_query_logs())
+            .unwrap_or_default()
+    }
     /// 获取服务器节点
     pub fn server_node_list(&self) -> Vec<ServerNodeInfo> {
         self.app_state.server_info_collection.server_node_list()

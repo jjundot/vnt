@@ -281,6 +281,7 @@ fn to_ipc_route_status(
             direct_queries: status.split_dns.direct_queries,
             overseas_queries: status.split_dns.overseas_queries,
             ipv6_blocked: status.split_dns.ipv6_blocked,
+            geosite_source: status.split_dns.geosite_source,
             geosite_direct_count: status.split_dns.geosite_direct_count as u32,
             geosite_overseas_count: status.split_dns.geosite_overseas_count as u32,
         }),

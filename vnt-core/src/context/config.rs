@@ -584,6 +584,10 @@ pub struct Config {
     pub lan_proxy_src: Vec<Ipv4Net>,
     /// Linux/OpenWrt 可选入接口白名单（`ip rule iif <iface>`，如 macvlan 接口 `vnt_lan` 配合 60.1/60.2 双网关）。
     pub lan_proxy_ifaces: Vec<String>,
+    /// 自定义强制直连域名后缀/精确列表（优先级高于 GeoSite，命中后走国内 DNS）。
+    pub direct_domains: Vec<String>,
+    /// 自定义强制海外域名后缀/精确列表（优先级高于 GeoSite，命中后走海外 DNS 且屏蔽 IPv6）。
+    pub overseas_domains: Vec<String>,
     pub port_mapping: Vec<PortMapping>,
     pub allow_port_mapping: bool,
     pub allow_reverse_proxy: bool,
@@ -748,6 +752,8 @@ impl Config {
         insert_string_array(&mut table, "lan_direct_src", &self.lan_direct_src);
         insert_string_array(&mut table, "lan_proxy_src", &self.lan_proxy_src);
         insert_string_array(&mut table, "lan_proxy_ifaces", &self.lan_proxy_ifaces);
+        insert_string_array(&mut table, "direct_domains", &self.direct_domains);
+        insert_string_array(&mut table, "overseas_domains", &self.overseas_domains);
         if let Some(tunnel_port) = self.tunnel_port {
             table.insert("tunnel_port".into(), i64::from(tunnel_port).into());
         }
@@ -870,6 +876,8 @@ impl Config {
             }
         }
         self.lan_proxy_ifaces = normalized_ifaces;
+        self.direct_domains = normalize_domain_rules(&self.direct_domains);
+        self.overseas_domains = normalize_domain_rules(&self.overseas_domains);
         self.geoip_url = self
             .geoip_url
             .as_deref()
@@ -1063,6 +1071,30 @@ fn insert_string_array<T: std::fmt::Display>(table: &mut toml::Table, key: &str,
 
 fn toml_string_array<I: IntoIterator<Item = String>>(values: I) -> toml::Value {
     toml::Value::Array(values.into_iter().map(toml::Value::String).collect())
+}
+
+fn normalize_domain_rules(values: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(values.len());
+    let mut seen = HashSet::new();
+    for raw in values {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let normalized = if let Some(rest) = trimmed.strip_prefix("full:") {
+            crate::dns_router::rules::normalize_domain(rest).map(|d| format!("full:{d}"))
+        } else if let Some(rest) = trimmed.strip_prefix("domain:") {
+            crate::dns_router::rules::normalize_domain(rest)
+        } else {
+            crate::dns_router::rules::normalize_domain(trimmed)
+        };
+        if let Some(rule) = normalized
+            && seen.insert(rule.clone())
+        {
+            out.push(rule);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

@@ -65,6 +65,13 @@ export const cleanRoutes = (fileName = null) =>
 // POST /api/geoip/update
 export const updateGeoip = (fileName) => postAction("/api/geoip/update", fileName);
 
+// POST /api/geosite/update
+export const updateGeosite = (fileName) => postAction("/api/geosite/update", fileName);
+
+// GET /api/dns/logs?file_name=
+export const getDnsLogs = (fileName) =>
+  request(`/api/dns/logs?file_name=${encodeURIComponent(fileName)}`);
+
 // GET /api/start/status?file_name=
 export const getStartStatus = (fileName) =>
   request(`/api/start/status?file_name=${encodeURIComponent(fileName)}`);

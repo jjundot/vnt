@@ -389,6 +389,15 @@ pub fn print_route_status(status: RouteStatus) {
             sd.overseas_queries,
             sd.ipv6_blocked
         );
+        if !sd.geosite_source.is_empty() {
+            println!(
+                "{:24}{} (direct={}, overseas={})",
+                key_style("GeoSite:"),
+                sd.geosite_source,
+                sd.geosite_direct_count,
+                sd.geosite_overseas_count
+            );
+        }
     }
     println!(
         "{:24}{}",

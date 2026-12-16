@@ -888,6 +888,8 @@ impl NetworkManager {
                     lan_direct_src: self.config.lan_direct_src.clone(),
                     lan_proxy_src: self.config.lan_proxy_src.clone(),
                     lan_proxy_ifaces: self.config.lan_proxy_ifaces.clone(),
+                    direct_domains: self.config.direct_domains.clone(),
+                    overseas_domains: self.config.overseas_domains.clone(),
                     virtual_ip: Some(network.ip),
                     virtual_network: Some(network.network()),
                     server_addrs: self.config.server_addr.clone(),

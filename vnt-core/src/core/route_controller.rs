@@ -1,5 +1,6 @@
 use crate::dns_router::{
-    DnsRouterMode, RoutePolicyMode, SplitDnsStats, effective_domestic_dns, effective_overseas_dns,
+    DnsQueryLogEntry, DnsRouterMode, GeoSiteManager, GeoSiteStatus, RoutePolicyMode, SplitDnsStats,
+    effective_domestic_dns, effective_overseas_dns,
 };
 #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
 use crate::dns_router::server::{RuntimeDnsConfig, SplitDnsRuntime};
@@ -52,6 +53,8 @@ pub(crate) struct RouteApplyConfig {
     pub lan_direct_src: Vec<Ipv4Net>,
     pub lan_proxy_src: Vec<Ipv4Net>,
     pub lan_proxy_ifaces: Vec<String>,
+    pub direct_domains: Vec<String>,
+    pub overseas_domains: Vec<String>,
     pub virtual_ip: Option<Ipv4Addr>,
     pub virtual_network: Option<Ipv4Net>,
     pub server_addrs: Vec<ProtocolAddress>,
@@ -72,6 +75,8 @@ struct RouteSnapshot {
     lan_direct_src: Vec<Ipv4Net>,
     lan_proxy_src: Vec<Ipv4Net>,
     lan_proxy_ifaces: Vec<String>,
+    direct_domains: Vec<String>,
+    overseas_domains: Vec<String>,
     #[cfg_attr(any(target_os = "android", target_os = "ios", target_os = "tvos"), allow(dead_code))]
     virtual_ip: Option<Ipv4Addr>,
     #[cfg_attr(any(target_os = "android", target_os = "ios", target_os = "tvos"), allow(dead_code))]
@@ -80,6 +85,8 @@ struct RouteSnapshot {
     protected_server_ips: Vec<Ipv4Addr>,
     geoip_initialized: bool,
     geoip_updater_cancel: Option<CancellationToken>,
+    geosite_initialized: bool,
+    geosite_updater_cancel: Option<CancellationToken>,
 }
 
 #[derive(Clone)]
@@ -91,6 +98,7 @@ struct RouteControllerInner {
     #[cfg_attr(any(target_os = "android", target_os = "ios", target_os = "tvos"), allow(dead_code))]
     device_io: DeviceIOManager,
     geoip: GeoIpManager,
+    geosite: GeoSiteManager,
     #[cfg_attr(any(target_os = "android", target_os = "ios", target_os = "tvos"), allow(dead_code))]
     physical_interface: Option<LocalInterface>,
     task_group: TaskGroup,
@@ -108,6 +116,7 @@ impl RouteController {
         task_group: TaskGroup,
         has_device: bool,
     ) -> Self {
+        let geosite = GeoSiteManager::new(physical_interface.clone());
         let initial_geoip = geoip.status();
         let initial = RouteControlStatus {
             enabled: true,
@@ -120,6 +129,7 @@ impl RouteController {
             inner: Arc::new(RouteControllerInner {
                 device_io,
                 geoip,
+                geosite,
                 physical_interface,
                 task_group,
                 state: AsyncMutex::new(RouteSnapshot {
@@ -134,8 +144,8 @@ impl RouteController {
         }
     }
 
-    /// Starts the watcher task that automatically reconciles OS routes when
-    /// the background GeoIP updater refreshes the `geoip:cn` database.
+    /// Starts watcher tasks that reconcile routes when GeoIP refreshes and clear
+    /// DNS cache when dynamic GeoSite refreshes.
     pub(crate) fn spawn_geoip_watcher(&self) {
         let controller = self.clone();
         let mut rx = self.inner.geoip.subscribe();
@@ -148,6 +158,50 @@ impl RouteController {
                 controller.reapply_if_geoip_active().await;
             }
         });
+
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+        {
+            let controller = self.clone();
+            let mut gs_rx = self.inner.geosite.subscribe();
+            self.inner.task_group.spawn(async move {
+                loop {
+                    if gs_rx.changed().await.is_err() {
+                        break;
+                    }
+                    let _ = gs_rx.borrow_and_update();
+                    if let Some(runtime) = controller.inner.dns_runtime.lock().as_ref() {
+                        runtime.clear_cache();
+                    }
+                }
+            });
+        }
+    }
+
+    /// Returns recent DNS query diagnostic records (newest first, up to 100 entries).
+    pub(crate) fn dns_query_logs(&self) -> Vec<DnsQueryLogEntry> {
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+        {
+            self.inner
+                .dns_runtime
+                .lock()
+                .as_ref()
+                .map(|runtime| runtime.recent_logs())
+                .unwrap_or_default()
+        }
+        #[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Triggers an immediate dynamic refresh of the full `geosite` rule lists.
+    pub(crate) async fn update_geosite_now(&self) -> anyhow::Result<GeoSiteStatus> {
+        let status = self.inner.geosite.update_now().await?;
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+        if let Some(runtime) = self.inner.dns_runtime.lock().as_ref() {
+            runtime.clear_cache();
+        }
+        Ok(status)
     }
 
     #[cfg_attr(any(target_os = "android", target_os = "ios", target_os = "tvos"), allow(dead_code))]
@@ -227,11 +281,46 @@ impl RouteController {
         }
     }
 
+    async fn sync_geosite_lifecycle(&self, policy_mode: Option<RoutePolicyMode>) {
+        let want_geosite = matches!(policy_mode, Some(RoutePolicyMode::Smart));
+        let (need_init, new_cancel) = {
+            let mut state = self.inner.state.lock().await;
+            if !want_geosite {
+                if let Some(cancel) = state.geosite_updater_cancel.take() {
+                    cancel.cancel();
+                }
+                return;
+            }
+            let init = !state.geosite_initialized;
+            state.geosite_initialized = true;
+            let cancel = if state.geosite_updater_cancel.is_none() {
+                let token = CancellationToken::new();
+                state.geosite_updater_cancel = Some(token.clone());
+                Some(token)
+            } else {
+                None
+            };
+            (init, cancel)
+        };
+        if need_init {
+            self.inner.geosite.initialize_sync();
+        }
+        if let Some(cancel) = new_cancel {
+            self.inner
+                .geosite
+                .spawn_updater_with_cancel(&self.inner.task_group, cancel);
+        }
+    }
+
     /// Commits a full route/direct/DNS snapshot and reconciles OS routes and DNS.
     #[cfg_attr(any(target_os = "android", target_os = "ios", target_os = "tvos"), allow(dead_code))]
     pub(crate) async fn apply_snapshot(&self, cfg: RouteApplyConfig) {
+        self.inner
+            .geosite
+            .set_custom_domains(&cfg.direct_domains, &cfg.overseas_domains);
         self.sync_geoip_lifecycle(cfg.route_policy, &cfg.direct_rules)
             .await;
+        self.sync_geosite_lifecycle(cfg.route_policy).await;
         let protected_server_ips = extract_literal_ipv4s(&cfg.server_addrs);
         let mut state = self.inner.state.lock().await;
         state.tunnel_routes = cfg.tunnel_routes;
@@ -244,6 +333,8 @@ impl RouteController {
         state.lan_direct_src = cfg.lan_direct_src;
         state.lan_proxy_src = cfg.lan_proxy_src;
         state.lan_proxy_ifaces = cfg.lan_proxy_ifaces;
+        state.direct_domains = cfg.direct_domains;
+        state.overseas_domains = cfg.overseas_domains;
         state.virtual_ip = cfg.virtual_ip;
         state.virtual_network = cfg.virtual_network;
         state.protected_server_ips = protected_server_ips;
@@ -262,9 +353,15 @@ impl RouteController {
             {
                 cancel.cancel();
             }
+            if mode != RoutePolicyMode::Smart
+                && let Some(cancel) = state.geosite_updater_cancel.take()
+            {
+                cancel.cancel();
+            }
             state.direct_rules.clone()
         };
         self.sync_geoip_lifecycle(Some(mode), &direct_rules).await;
+        self.sync_geosite_lifecycle(Some(mode)).await;
         let state = self.inner.state.lock().await;
         self.apply_locked(&state).await;
         drop(state);
@@ -276,15 +373,19 @@ impl RouteController {
         let (policy_mode, direct_rules) = {
             let mut state = self.inner.state.lock().await;
             state.enabled = enabled;
-            if !enabled
-                && let Some(cancel) = state.geoip_updater_cancel.take()
-            {
-                cancel.cancel();
+            if !enabled {
+                if let Some(cancel) = state.geoip_updater_cancel.take() {
+                    cancel.cancel();
+                }
+                if let Some(cancel) = state.geosite_updater_cancel.take() {
+                    cancel.cancel();
+                }
             }
             (state.policy_mode, state.direct_rules.clone())
         };
         if enabled {
             self.sync_geoip_lifecycle(policy_mode, &direct_rules).await;
+            self.sync_geosite_lifecycle(policy_mode).await;
         }
         let state = self.inner.state.lock().await;
         self.apply_locked(&state).await;
@@ -298,6 +399,9 @@ impl RouteController {
         let mut state = self.inner.state.lock().await;
         state.enabled = false;
         if let Some(cancel) = state.geoip_updater_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(cancel) = state.geosite_updater_cancel.take() {
             cancel.cancel();
         }
         self.apply_locked(&state).await;
@@ -378,6 +482,7 @@ impl RouteController {
             state.virtual_ip,
             next_cfg,
             self.inner.geoip.clone(),
+            self.inner.geosite.clone(),
         )
         .await
         {

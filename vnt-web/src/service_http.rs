@@ -583,6 +583,12 @@ pub struct StartConfig {
     /// Linux/OpenWrt 可选入接口白名单（如 macvlan 接口）
     #[serde(default)]
     pub lan_proxy_ifaces: Vec<String>,
+    /// 自定义强制直连域名列表
+    #[serde(default)]
+    pub direct_domains: Vec<String>,
+    /// 自定义强制海外域名列表
+    #[serde(default)]
+    pub overseas_domains: Vec<String>,
     #[serde(default)]
     pub port_mapping: Vec<String>,
     #[serde(default)]
@@ -1231,6 +1237,8 @@ fn api_router(state: HttpAppState, runtime: ServiceRuntime) -> Router {
         .route("/api/routes/mode", post(set_route_mode_handler))
         .route("/api/routes/clean", post(clean_routes_handler))
         .route("/api/geoip/update", post(update_geoip_handler))
+        .route("/api/geosite/update", post(update_geosite_handler))
+        .route("/api/dns/logs", get(get_dns_logs_handler))
         .route("/api/start/status", get(get_start_status))
         .route("/api/instance/logs", get(get_instance_logs))
         .route("/api/instance/config", get(get_instance_config))
@@ -2796,6 +2804,8 @@ fn convert_config(cfg: StartConfig) -> anyhow::Result<CoreConfig> {
         lan_direct_src,
         lan_proxy_src,
         lan_proxy_ifaces,
+        direct_domains: cfg.direct_domains,
+        overseas_domains: cfg.overseas_domains,
         port_mapping,
         allow_port_mapping: cfg.allow_mapping,
         allow_reverse_proxy: cfg.allow_reverse_proxy,
@@ -3119,6 +3129,29 @@ async fn update_geoip_handler(
         Ok(status) => Json(ApiResponse::success(status)),
         Err(error) => Json(ApiResponse::error(format!("更新 GeoIP 失败: {error:#}"))),
     }
+}
+
+async fn update_geosite_handler(
+    State(state): State<HttpAppState>,
+    Json(req): Json<FileReq>,
+) -> Json<ApiResponse<vnt_core::dns_router::GeoSiteStatus>> {
+    let Some(api) = state.api(&req.file_name) else {
+        return Json(ApiResponse::error("VNT not running"));
+    };
+    match api.update_geosite_now().await {
+        Ok(status) => Json(ApiResponse::success(status)),
+        Err(error) => Json(ApiResponse::error(format!("更新 GeoSite 失败: {error:#}"))),
+    }
+}
+
+async fn get_dns_logs_handler(
+    State(state): State<HttpAppState>,
+    Query(req): Query<FileReq>,
+) -> Json<ApiResponse<Vec<vnt_core::dns_router::DnsQueryLogEntry>>> {
+    let Some(api) = state.api(&req.file_name) else {
+        return Json(ApiResponse::error("VNT not running"));
+    };
+    Json(ApiResponse::success(api.dns_query_logs()))
 }
 
 #[cfg(test)]
@@ -3459,6 +3492,8 @@ config_name = "local-label"
             lan_direct_src: Vec::new(),
             lan_proxy_src: Vec::new(),
             lan_proxy_ifaces: Vec::new(),
+            direct_domains: Vec::new(),
+            overseas_domains: Vec::new(),
             port_mapping: Vec::new(),
             allow_mapping: false,
             allow_reverse_proxy: false,

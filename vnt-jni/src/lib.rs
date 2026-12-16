@@ -1449,6 +1449,10 @@ fn parse_config_from_json(json_str: &str, managed: bool) -> anyhow::Result<Confi
         #[serde(default)]
         lan_proxy_ifaces: Vec<String>,
         #[serde(default)]
+        direct_domains: Vec<String>,
+        #[serde(default)]
+        overseas_domains: Vec<String>,
+        #[serde(default)]
         port_mapping: Vec<String>,
         #[serde(default)]
         allow_mapping: bool,
@@ -1661,6 +1665,8 @@ fn parse_config_from_json(json_str: &str, managed: bool) -> anyhow::Result<Confi
         lan_direct_src,
         lan_proxy_src,
         lan_proxy_ifaces,
+        direct_domains: cfg.direct_domains,
+        overseas_domains: cfg.overseas_domains,
         port_mapping,
         allow_port_mapping: cfg.allow_mapping,
         allow_reverse_proxy: cfg.allow_reverse_proxy,

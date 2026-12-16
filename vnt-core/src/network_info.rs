@@ -61,6 +61,8 @@ pub fn merge_present_config(
     overlay!("lan_direct_src", lan_direct_src);
     overlay!("lan_proxy_src", lan_proxy_src);
     overlay!("lan_proxy_ifaces", lan_proxy_ifaces);
+    overlay!("direct_domains", direct_domains);
+    overlay!("overseas_domains", overseas_domains);
     // 策略类（apply_policy_change 热应用）
     overlay!("peer_address", peer_address);
     overlay!("turn", turn);

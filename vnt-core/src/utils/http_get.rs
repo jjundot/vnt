@@ -10,19 +10,27 @@ pub(crate) async fn http_get_text_on_interface(
     url: &str,
     interface: Option<&rustp2p_core::socket::LocalInterface>,
 ) -> anyhow::Result<String> {
+    http_get_text_with_limit(url, interface, 1024 * 1024).await
+}
+
+pub(crate) async fn http_get_text_with_limit(
+    url: &str,
+    interface: Option<&rustp2p_core::socket::LocalInterface>,
+    max_body: usize,
+) -> anyhow::Result<String> {
     #[cfg(all(feature = "dynamic-http", any(target_os = "linux", windows)))]
     if let Some(interface) = interface
         && interface.default_route_active.is_some()
     {
         return tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            protected::fetch(url, interface),
+            std::time::Duration::from_secs(20),
+            protected::fetch_with_limit(url, interface, max_body),
         )
         .await?;
     }
     #[cfg(not(all(feature = "dynamic-http", any(target_os = "linux", windows))))]
     let _ = interface;
-    http_get_text(url).await
+    http_get_text_limited(url, max_body).await
 }
 
 #[cfg(all(feature = "dynamic-http", any(target_os = "linux", windows)))]
@@ -30,13 +38,16 @@ mod protected;
 /// 请求 dynamic://http(s)://xxx 接口，返回文本响应体（换行分隔的服务器地址列表）。
 /// HTTPS 使用系统根证书做标准校验。
 #[cfg(feature = "dynamic-http")]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn http_get_text(url: &str) -> anyhow::Result<String> {
+    http_get_text_limited(url, 1024 * 1024).await
+}
+
+#[cfg(feature = "dynamic-http")]
+async fn http_get_text_limited(url: &str, max_body: usize) -> anyhow::Result<String> {
     use anyhow::{Context, bail};
     use futures::StreamExt;
     use std::time::Duration;
-
-    // 响应体最大长度，地址列表一般远小于此值。
-    const MAX_BODY: usize = 1024 * 1024;
 
     // reqwest 以 rustls-no-provider 模式集成：本 crate 的 rustls 启用 ring 特性，
     // 构建 client 前确保进程内已安装默认 CryptoProvider（已安装则忽略冲突）
@@ -75,7 +86,7 @@ pub(crate) async fn http_get_text(url: &str) -> anyhow::Result<String> {
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.with_context(|| format!("read response body of {url} failed"))?;
-        if body.len() + chunk.len() > MAX_BODY {
+        if body.len() + chunk.len() > max_body {
             bail!("response body of {url} too large");
         }
         body.extend_from_slice(&chunk);
@@ -88,7 +99,13 @@ pub(crate) const DISABLED: &str =
     "dynamic HTTP(S) discovery is disabled in this build; use dynamic://<domain> with DNS TXT";
 
 #[cfg(not(feature = "dynamic-http"))]
+#[allow(dead_code)]
 pub(crate) async fn http_get_text(_url: &str) -> anyhow::Result<String> {
+    anyhow::bail!(DISABLED)
+}
+
+#[cfg(not(feature = "dynamic-http"))]
+async fn http_get_text_limited(_url: &str, _max_body: usize) -> anyhow::Result<String> {
     anyhow::bail!(DISABLED)
 }
 

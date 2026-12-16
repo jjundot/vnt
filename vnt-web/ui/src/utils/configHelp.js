@@ -124,6 +124,20 @@ export const configHelp = {
     format: "Linux 网络接口名称数组（1–15 字符）。",
     example: '["vnt_lan"]',
   },
+  direct_domains: {
+    param: "direct_domains / --direct-domain",
+    summary: "自定义强制直连域名（优先级高于内置及动态 GeoSite）。",
+    usage: "命中的域名（含其所有子域名）直接走国内 DNS 解析，避免个别国内站/云 CDN 域名误判到境外。加 full: 前缀表示仅精确匹配该域名。",
+    format: "域名字符串数组。",
+    example: '["cloud.tencent.com", "qcloudimg.com"]',
+  },
+  overseas_domains: {
+    param: "overseas_domains / --overseas-domain",
+    summary: "自定义强制海外域名（优先级高于内置及动态 GeoSite）。",
+    usage: "命中的域名直接经远端隧道查海外 DNS 并屏蔽 IPv6 (AAAA)，适合强制指定特定海外服务。",
+    format: "域名字符串数组。",
+    example: '["example-overseas.org"]',
+  },
   tunnel_addr: {
     param: "tunnel_addr / --tunnel-addr",
     summary: "指定本机监听 P2P 隧道的 IP 和端口。",

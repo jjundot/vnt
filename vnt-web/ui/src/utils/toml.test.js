@@ -142,3 +142,15 @@ test("LAN client source and interface policy fields round-trip cleanly", () => {
   assert.deepEqual(parsed.lan_proxy_src, form.lan_proxy_src);
   assert.deepEqual(parsed.lan_proxy_ifaces, form.lan_proxy_ifaces);
 });
+
+test("custom direct_domains and overseas_domains round-trip cleanly", () => {
+  const form = emptyFormData();
+  form.direct_domains = ["cloud.tencent.com", "full:exact.example.cn"];
+  form.overseas_domains = ["example-overseas.org"];
+  const toml = formToToml(form);
+  assert.match(toml, /direct_domains = \["cloud\.tencent\.com", "full:exact\.example\.cn"\]/);
+  assert.match(toml, /overseas_domains = \["example-overseas\.org"\]/);
+  const parsed = parseTomlToForm(toml);
+  assert.deepEqual(parsed.direct_domains, form.direct_domains);
+  assert.deepEqual(parsed.overseas_domains, form.overseas_domains);
+});
