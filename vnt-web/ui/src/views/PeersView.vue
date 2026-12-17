@@ -120,24 +120,27 @@ watch(currentStatus, (newStatus) => {
   }
 });
 
-const getRouteModeClass = (route) => {
-  // 判断是否直连:metric === 1
-  const isDirect = route.metric === 1;
-  if (isDirect) {
-    return "font-medium text-green-600 dark:text-green-400";
-  } else {
-    return "text-blue-600 dark:text-blue-400";
-  }
+const routeEndpoint = (route) => route?.addr?.replace(/^[a-z]+:\/\//i, "") || "";
+
+const connectionModeClass = (peer) => {
+  if (!peer.online) return "text-slate-400";
+  if (!peer.route) return "text-amber-700 dark:text-amber-400";
+  return peer.route.metric === 1
+    ? "font-medium text-green-700 dark:text-green-400"
+    : "text-indigo-700 dark:text-indigo-400";
 };
 
-const getRouteModeText = (route) => {
-  const isDirect = route.metric === 1;
-  const isTcp = route.protocol === "tcp";
-  if (isDirect) {
-    return isTcp ? "打洞TCP直连" : "打洞UDP直连";
+const connectionModeText = (peer) => {
+  if (!peer.online) return "-";
+  const route = peer.route;
+  if (!route) return "服务器中继";
+  if (route.metric !== 1) {
+    return route.relay_next_hop ? `客户端中继 (${route.relay_next_hop})` : "客户端中继";
   }
-  const mode = isTcp ? "客户端TCP中继" : "客户端UDP中继";
-  return route.relay_next_hop ? `${mode} (${route.relay_next_hop})` : mode;
+  const endpoint = routeEndpoint(route).toLowerCase();
+  return endpoint.startsWith("[") && !endpoint.startsWith("[::ffff:")
+    ? "P2P6 直连"
+    : "P2P 直连";
 };
 
 const keyEqualText = (keyEqual) =>
@@ -223,32 +226,18 @@ const switcherClass = (fileName) =>
         <table class="table peer-table">
           <thead>
             <tr>
-              <th class="w-8 px-2"></th>
               <th>IP地址</th>
               <th>名称</th>
               <th class="hidden md:table-cell">版本</th>
               <th>状态</th>
-              <th>模式</th>
-              <th>延迟</th>
-              <th>丢包率</th>
-              <th>流量</th>
+              <th>连接模式</th>
               <th class="hidden md:table-cell">最后在线</th>
+              <th class="w-24">操作</th>
             </tr>
           </thead>
           <tbody>
             <template v-for="peer in peers" :key="peer.ip">
               <tr class="transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/50">
-                <td class="cursor-pointer select-none px-2 text-center" @click="toggleExpand(peer.ip)">
-                  <svg
-                    class="inline-block h-4 w-4 text-slate-400 transition-transform duration-200"
-                    :class="{ 'rotate-90': expandedPeers[peer.ip] }"
-                    fill="none"
-                    stroke="currentColor"
-                    viewBox="0 0 24 24"
-                  >
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
-                  </svg>
-                </td>
                 <td class="font-mono tabular-nums text-indigo-600 dark:text-indigo-400">
                   <span
                     class="cursor-help border-b border-dotted border-indigo-400/50 pb-0.5"
@@ -304,48 +293,57 @@ const switcherClass = (fileName) =>
                     </div>
                   </div>
                 </td>
-                <td>
-                  <span v-if="peer.online && peer.route" :class="getRouteModeClass(peer.route)">{{
-                    getRouteModeText(peer.route)
-                  }}</span>
-                  <span v-else-if="peer.online" class="text-yellow-600 dark:text-yellow-400">服务器中继</span>
-                  <span v-else class="text-slate-400">-</span>
-                </td>
-                <td class="tabular-nums">{{ peer.route ? peer.route.rtt + " ms" : "-" }}</td>
-                <td>
-                  <span
-                    v-if="peer.packet_loss"
-                    :class="
-                      peer.packet_loss.loss_rate > 10
-                        ? 'text-red-600 dark:text-red-400'
-                        : peer.packet_loss.loss_rate > 5
-                          ? 'text-yellow-600 dark:text-yellow-400'
-                          : 'text-green-600 dark:text-green-400'
-                    "
-                    :title="'Sent: ' + peer.packet_loss.sent + ', Received: ' + peer.packet_loss.received"
-                    >{{ peer.packet_loss.loss_rate.toFixed(1) }}%</span
-                  >
-                  <span v-else class="text-slate-400">-</span>
-                </td>
-                <td class="text-xs">
-                  <div v-if="peer.traffic" class="leading-relaxed">
-                    <div class="text-green-600 tabular-nums dark:text-green-400">
-                      ↑ {{ formatBytes(peer.traffic.tx_bytes) }} ({{ formatSpeed(peer.traffic.tx_speed) }})
-                    </div>
-                    <div class="text-blue-600 tabular-nums dark:text-blue-400">
-                      ↓ {{ formatBytes(peer.traffic.rx_bytes) }} ({{ formatSpeed(peer.traffic.rx_speed) }})
-                    </div>
-                  </div>
-                  <span v-else class="text-slate-400">-</span>
+                <td class="whitespace-nowrap" :class="connectionModeClass(peer)">
+                  {{ connectionModeText(peer) }}
                 </td>
                 <td class="hidden font-mono text-xs text-slate-400 md:table-cell">
                   {{ formatTime(peer.last_connected_time) }}
                 </td>
+                <td class="whitespace-nowrap">
+                  <button
+                    type="button"
+                    class="rounded text-indigo-700 hover:underline focus-visible:outline-2 focus-visible:outline-indigo-500 dark:text-indigo-400"
+                    :aria-expanded="Boolean(expandedPeers[peer.ip])"
+                    @click="toggleExpand(peer.ip)"
+                  >
+                    {{ expandedPeers[peer.ip] ? "收起详情" : "查看详情" }}
+                  </button>
+                </td>
               </tr>
               <tr v-if="expandedPeers[peer.ip]">
-                <td colspan="10" class="p-0">
+                <td colspan="7" class="p-0">
                   <div class="border-t border-slate-200 bg-slate-50 px-4 py-3 dark:border-slate-700/50 dark:bg-slate-950/60">
-                    <SpeedChart :history="speedHistoryMap[peer.ip] || { tx: [], rx: [] }" :size="60" />
+                    <dl class="mb-3 grid grid-cols-1 gap-x-6 gap-y-2 sm:grid-cols-2">
+                      <div>
+                        <dt class="text-slate-500 dark:text-slate-400">连接模式</dt>
+                        <dd :class="connectionModeClass(peer)">{{ connectionModeText(peer) }}</dd>
+                      </div>
+                      <div v-if="peer.online && peer.route && routeEndpoint(peer.route)">
+                        <dt class="text-slate-500 dark:text-slate-400">
+                          {{ peer.route.metric === 1 ? "当前直连地址" : "当前中继端点" }}
+                        </dt>
+                        <dd class="break-all font-mono">
+                          {{ peer.route.protocol?.toUpperCase() }} {{ routeEndpoint(peer.route) }}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt class="text-slate-500 dark:text-slate-400">延迟</dt>
+                        <dd class="tabular-nums">{{ peer.route?.rtt == null || peer.route.rtt === 9999 ? "-" : `${peer.route.rtt} ms` }}</dd>
+                      </div>
+                      <div>
+                        <dt class="text-slate-500 dark:text-slate-400">丢包率</dt>
+                        <dd class="tabular-nums">{{ peer.packet_loss ? `${peer.packet_loss.loss_rate.toFixed(1)}%` : "-" }}</dd>
+                      </div>
+                      <div>
+                        <dt class="text-slate-500 dark:text-slate-400">上传</dt>
+                        <dd class="tabular-nums">{{ peer.traffic ? `${formatBytes(peer.traffic.tx_bytes)} · ${formatSpeed(peer.traffic.tx_speed)}` : "-" }}</dd>
+                      </div>
+                      <div>
+                        <dt class="text-slate-500 dark:text-slate-400">下载</dt>
+                        <dd class="tabular-nums">{{ peer.traffic ? `${formatBytes(peer.traffic.rx_bytes)} · ${formatSpeed(peer.traffic.rx_speed)}` : "-" }}</dd>
+                      </div>
+                    </dl>
+                    <SpeedChart v-if="peer.traffic" :history="speedHistoryMap[peer.ip] || { tx: [], rx: [] }" :size="60" />
                   </div>
                 </td>
               </tr>
@@ -368,9 +366,4 @@ const switcherClass = (fileName) =>
   font-size: 0.75rem;
 }
 
-.peer-table :deep(th:first-child),
-.peer-table :deep(td:first-child) {
-  padding-left: 0.25rem;
-  padding-right: 0;
-}
 </style>

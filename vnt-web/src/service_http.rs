@@ -10,7 +10,7 @@ use axum::{
     response::Response,
     routing::{delete, get, post},
 };
-use ipnet::Ipv4Net;
+use ipnet::{IpNet, Ipv4Net};
 use mime_guess::from_path;
 use parking_lot::Mutex;
 use rand::RngExt;
@@ -922,6 +922,10 @@ struct HttpAppInfo {
     nat_type: Option<String>,
     public_ipv6: Option<Ipv6Addr>,
     public_ipv4s: Vec<Ipv4Addr>,
+    local_access_subnet: Option<IpNet>,
+    local_lan_udp_candidate: Option<SocketAddr>,
+    udp_stun_state: Option<&'static str>,
+    udp_stun_mapping: Option<SocketAddr>,
     network_code: Option<String>,
     mtu: Option<u16>,
     /// 网卡 DNS 服务器列表（主备顺序），为空时使用系统 DNS。
@@ -2068,6 +2072,22 @@ async fn get_info(
         let ips = api.client_ips();
         let server_node_list = api.server_node_list();
         let nat_info = api.nat_info();
+        let stun = api.udp_stun_status();
+        let listeners = api.p2p_listen_addrs();
+        let local_access_subnet = nat_info
+            .as_ref()
+            .and_then(|nat| api.local_access_subnet(nat));
+        let local_lan_udp_candidate = nat_info.as_ref().and_then(|nat| {
+            let listener = listeners
+                .iter()
+                .find(|listener| listener.protocol == "UDP" && listener.addr.is_ipv4())?;
+            let preferred = local_access_subnet
+                .map(|network| network.addr())
+                .unwrap_or_else(|| nat.local_ipv4.into());
+            nat.local_ipv4_addrs()
+                .into_iter()
+                .find(|candidate| candidate.port() == listener.addr.port() && candidate.ip() == preferred)
+        });
         let network = api.network();
 
         HttpAppInfo {
@@ -2104,6 +2124,10 @@ async fn get_info(
                 .map(|v| v.public_ips.clone())
                 .unwrap_or_default(),
             public_ipv6: nat_info.as_ref().and_then(|v| v.ipv6),
+            local_access_subnet,
+            local_lan_udp_candidate,
+            udp_stun_state: Some(stun.state),
+            udp_stun_mapping: stun.mapping,
             network_code: config.as_ref().map(|v| v.network_code.clone()),
             mtu: config.as_ref().map(|v| v.mtu.unwrap_or(DEFAULT_MTU)),
             dns: config.as_ref().map(|v| v.dns.clone()).unwrap_or_default(),
@@ -2113,8 +2137,7 @@ async fn get_info(
             rtx: config.as_ref().map(|v| v.rtx),
             allow_ikev2: config.as_ref().is_some_and(|v| v.allow_ikev2),
             allow_wireguard: config.as_ref().is_some_and(|v| v.allow_wireguard),
-            tunnel_listen_addrs: api
-                .p2p_listen_addrs()
+            tunnel_listen_addrs: listeners
                 .into_iter()
                 .map(|v| HttpTunnelListenAddr {
                     protocol: v.protocol.to_string(),

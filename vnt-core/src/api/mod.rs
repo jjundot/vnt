@@ -11,9 +11,9 @@ use crate::protocol::control_message::{
 use crate::tunnel_core::p2p::route_table::Route;
 use crate::tunnel_core::server::rpc::ServerRPC;
 use anyhow::Context;
-use ipnet::Ipv4Net;
+use ipnet::{IpNet, Ipv4Net};
 use rustp2p_core::nat::NatInfo;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 
 #[derive(Clone, Debug)]
 pub struct ApiNodeInfo {
@@ -227,6 +227,29 @@ impl VntApi {
     /// 获取当前的nat信息
     pub fn nat_info(&self) -> Option<NatInfo> {
         self.app_state.get_nat_info()
+    }
+    /// Match the physical addresses used for NAT probing to interface netmasks.
+    pub fn local_access_subnet(&self, nat: &NatInfo) -> Option<IpNet> {
+        let virtual_ip = self.network().map(|network| network.ip);
+        let candidates: Vec<_> = std::iter::once(nat.local_ipv4)
+            .chain(nat.local_ipv4s.iter().copied())
+            .filter(|ip| !ip.is_unspecified() && Some(*ip) != virtual_ip)
+            .map(IpAddr::V4)
+            .chain(nat.ipv6.map(IpAddr::V6))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        getifaddrs::getifaddrs()
+            .ok()?
+            .filter_map(|interface| {
+                let ip = interface.address.ip_addr()?;
+                let priority = candidates.iter().position(|candidate| *candidate == ip)?;
+                let network = IpNet::with_netmask(ip, interface.address.netmask()?).ok()?;
+                Some((priority, network))
+            })
+            .min_by_key(|(priority, _)| *priority)
+            .map(|(_, network)| network)
     }
     pub fn punch_events(&self) -> Vec<String> {
         self.app_state.nat_info.punch_events()

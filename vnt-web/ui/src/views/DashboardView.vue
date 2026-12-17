@@ -32,7 +32,7 @@ const serverConnected = computed(() => {
 
 const tunnelListenAddresses = computed(() => {
   const addrs = app.selectedInfo?.tunnel_listen_addrs || [];
-  return [...new Set(addrs.map((item) => item.address))];
+  return [...new Set(addrs.map(({ protocol, address }) => [protocol, address].filter(Boolean).join(" ")))];
 });
 
 // 按顺序列出网卡 DNS；空列表显示系统 DNS。
@@ -44,6 +44,36 @@ const dnsSummary = computed(() => {
 });
 
 const routeControl = computed(() => app.selectedInfo?.route_control || null);
+
+const udpStunLabels = {
+  success: "成功",
+  waiting: "等待响应",
+  dns_failed: "失败 · 无法解析服务器",
+  send_failed: "失败 · UDP 无法发送",
+  timeout: "失败 · 响应超时",
+  symmetric: "未探测 · 对称 NAT",
+  disabled: "未探测 · P2P 已关闭",
+};
+
+const localNetworkDetails = computed(() => {
+  const info = app.selectedInfo;
+  const stun = info?.udp_stun_state;
+  return [
+    { label: "局域网 IP / 前缀", value: info?.local_access_subnet },
+    { label: "本机局域网 UDP 候选", value: info?.local_lan_udp_candidate },
+    {
+      label: "UDP STUN（IPv4）",
+      value: udpStunLabels[stun] || "尚未探测",
+      color: stun === "success"
+        ? "text-green-700 dark:text-green-400"
+        : ["dns_failed", "send_failed", "timeout"].includes(stun)
+          ? "text-red-700 dark:text-red-400"
+          : "",
+    },
+    { label: "UDP 公网映射", value: info?.udp_stun_mapping },
+    { label: "VNT 分流 DNS", value: routeControl.value?.split_dns?.listen_addr },
+  ];
+});
 
 const extractDefaultExit = (list) => {
   for (const item of list || []) {
@@ -205,7 +235,7 @@ const handleUpdateGeoip = async () => {
           <div class="flex justify-between border-b border-slate-100 pb-2 dark:border-slate-700">
             <span class="muted">虚拟 IP / 掩码</span>
             <span class="font-mono tabular-nums text-slate-900 dark:text-white"
-              >{{ app.selectedInfo.ip || "-" }} / {{ app.selectedInfo.prefix_len || "-" }}</span
+              >{{ app.selectedInfo.ip || "-" }} / {{ app.selectedInfo.prefix_len ?? "-" }}</span
             >
           </div>
           <div class="flex justify-between border-b border-slate-100 pb-2 dark:border-slate-700">
@@ -230,11 +260,22 @@ const handleUpdateGeoip = async () => {
           <div class="flex justify-between border-b border-slate-100 pb-2 dark:border-slate-700">
             <span class="muted">NAT 类型</span>
             <span class="font-mono text-indigo-600 dark:text-indigo-400">{{
-              app.selectedInfo.nat_type || "Unknown"
+              app.selectedInfo.nat_type || "-"
             }}</span>
           </div>
+          <div
+            v-for="detail in localNetworkDetails"
+            :key="detail.label"
+            class="flex justify-between gap-4 border-b border-slate-100 pb-2 dark:border-slate-700"
+          >
+            <span class="muted">{{ detail.label }}</span>
+            <span
+              class="min-w-0 flex-1 break-all text-right font-mono"
+              :class="detail.color || 'text-slate-900 dark:text-white'"
+            >{{ detail.value || "-" }}</span>
+          </div>
           <div class="flex gap-4 border-b border-slate-100 pb-2 dark:border-slate-700">
-            <span class="muted">Public IPv6</span>
+            <span class="muted">公网 IPv6</span>
             <span
               class="min-w-0 flex-1 break-all text-right font-mono text-slate-900 dark:text-white"
               :title="app.selectedInfo.public_ipv6"
@@ -281,7 +322,7 @@ const handleUpdateGeoip = async () => {
           </div>
         </div>
         <div class="mt-4">
-          <span class="mb-2 block text-sm muted">Public IPv4s</span>
+          <span class="mb-2 block text-sm muted">公网 IPv4</span>
           <div class="flex flex-wrap gap-2">
             <span
               v-for="pip in app.selectedInfo.public_ipv4s"
