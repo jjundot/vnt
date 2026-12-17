@@ -34,10 +34,24 @@ pub(crate) fn has_new_public_ipv6(old: Option<Ipv6Addr>, new: Option<Ipv6Addr>) 
             .is_some_and(rustp2p_core::util::addr::is_ipv6_global)
 }
 
+#[derive(Default)]
+struct WifiIpv4Candidates {
+    addresses: Vec<ipnet::Ipv4Net>,
+    udp_port: Option<u16>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct UdpStunStatus {
+    pub state: &'static str,
+    pub mapping: Option<SocketAddr>,
+    replies: u64,
+}
+
 #[derive(Clone, Default)]
 pub struct MyNatInfo {
     nat_info: Arc<RwLock<Option<NatInfo>>>,
-    wifi_ipv4: Arc<RwLock<Vec<ipnet::Ipv4Net>>>,
+    udp_stun: Arc<Mutex<UdpStunStatus>>,
+    wifi_ipv4: Arc<RwLock<WifiIpv4Candidates>>,
     lan_diagnostics: Arc<Mutex<HashMap<Ipv4Addr, (&'static str, Option<SocketAddr>)>>>,
     underlay_revision: Arc<tokio::sync::watch::Sender<u64>>,
     /// 本机 NAT 信息实际变化时触发（用于压缩打洞退避）
@@ -51,16 +65,25 @@ impl MyNatInfo {
     #[cfg(any(target_os = "android", test))]
     pub(crate) fn underlay_changed(&self) {
         self.lan_diagnostics.lock().clear();
+        *self.udp_stun.lock() = UdpStunStatus::default();
         self.underlay_revision
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
     pub fn get(&self) -> Option<NatInfo> {
-        let mut info = self.nat_info.read().clone()?;
+        let info = self.nat_info.read().clone();
         let wifi = self.wifi_ipv4.read();
-        if let Some(first) = wifi.first() {
+        if info.is_none() && (wifi.addresses.is_empty() || wifi.udp_port.is_none()) {
+            return None;
+        }
+        let mut info = info.unwrap_or_default();
+        if let Some(first) = wifi.addresses.first() {
             info.local_ipv4 = first.addr();
-            let mut candidates: Vec<_> = wifi.iter().map(ipnet::Ipv4Net::addr).collect();
+            if let Some(port) = wifi.udp_port {
+                info.local_udp_ports.retain(|existing| *existing != port);
+                info.local_udp_ports.insert(0, port);
+            }
+            let mut candidates: Vec<_> = wifi.addresses.iter().map(ipnet::Ipv4Net::addr).collect();
             for ip in info.local_ipv4s {
                 if !candidates.contains(&ip) {
                     candidates.push(ip);
@@ -71,7 +94,7 @@ impl MyNatInfo {
         Some(info)
     }
     #[cfg(any(target_os = "android", test))]
-    pub(crate) fn set_wifi_ipv4(&self, mut addresses: Vec<ipnet::Ipv4Net>) {
+    pub(crate) fn set_wifi_ipv4(&self, mut addresses: Vec<ipnet::Ipv4Net>, udp_port: Option<u16>) {
         addresses.retain(|address| {
             !address.addr().is_unspecified()
                 && !address.addr().is_loopback()
@@ -80,11 +103,14 @@ impl MyNatInfo {
         });
         addresses.sort_unstable();
         addresses.dedup();
-        *self.wifi_ipv4.write() = addresses;
+        *self.wifi_ipv4.write() = WifiIpv4Candidates {
+            addresses,
+            udp_port: udp_port.filter(|port| *port != 0),
+        };
     }
 
     pub(crate) fn wifi_ipv4(&self) -> Vec<ipnet::Ipv4Net> {
-        self.wifi_ipv4.read().clone()
+        self.wifi_ipv4.read().addresses.clone()
     }
 
     pub(crate) fn lan_diagnostic(
@@ -113,22 +139,46 @@ impl MyNatInfo {
             cb();
         }
     }
+    pub(crate) fn udp_stun_status(&self) -> UdpStunStatus {
+        *self.udp_stun.lock()
+    }
+
+    pub(crate) fn udp_stun_attempt(&self) -> u64 {
+        let mut status = self.udp_stun.lock();
+        if status.mapping.is_none() && status.state.is_empty() {
+            status.state = "waiting";
+        }
+        status.replies
+    }
+
+    pub(crate) fn udp_stun_result(&self, previous_replies: u64, state: &'static str) {
+        let mut status = self.udp_stun.lock();
+        if status.replies == previous_replies {
+            status.state = state;
+        }
+    }
+
     pub fn update_public_addr(&self, addr: SocketAddr) {
         let (ip, port) = if let Some(r) = mapping_addr(addr) {
             r
         } else {
             return;
         };
+        if !rustp2p_core::util::addr::is_ipv4_global(&ip) || port == 0 {
+            return;
+        }
+        {
+            let mut status = self.udp_stun.lock();
+            status.replies = status.replies.wrapping_add(1);
+            status.mapping = Some(SocketAddr::from((ip, port)));
+            status.state = "success";
+        }
         log::debug!("public_addr:{ip},{port}");
         let changed = {
             let mut guard = self.nat_info.write();
             let Some(info) = guard.as_mut() else {
                 return;
             };
-            if !rustp2p_core::util::addr::is_ipv4_global(&ip) {
-                log::debug!("not public addr: {addr:?}");
-                return;
-            }
             let old = info.clone();
             if !info.public_ips.contains(&ip) {
                 info.public_ips.push(ip);
@@ -176,7 +226,7 @@ impl MyNatInfo {
         }
     }
     pub(crate) fn update_local_ipv4(&self, local: NatInfo) {
-        if local.local_ipv4s.is_empty() && self.wifi_ipv4.read().is_empty() {
+        if local.local_ipv4s.is_empty() && self.wifi_ipv4.read().addresses.is_empty() {
             return;
         }
         let changed = {
@@ -434,6 +484,36 @@ mod tests {
     }
 
     #[test]
+    fn udp_stun_reply_supersedes_timeout_and_records_actual_port() {
+        let nat = MyNatInfo::default();
+        let attempt = nat.udp_stun_attempt();
+        nat.udp_stun_result(attempt, "timeout");
+        assert_eq!(nat.udp_stun_status().state, "timeout");
+        let addr = "8.8.8.8:43210".parse().unwrap();
+        nat.update_public_addr(addr);
+        nat.udp_stun_result(attempt, "timeout");
+        assert_eq!(nat.udp_stun_status().state, "success");
+        assert_eq!(nat.udp_stun_status().mapping, Some(addr));
+        nat.underlay_changed();
+        assert!(nat.udp_stun_status().mapping.is_none());
+    }
+
+    #[test]
+    fn wifi_candidate_uses_bound_port_without_nat_information() {
+        let nat = MyNatInfo::default();
+        let wifi = "192.168.60.101/24".parse::<ipnet::Ipv4Net>().unwrap();
+        nat.set_wifi_ipv4(vec![wifi], Some(45123));
+        assert_eq!(
+            nat.get().unwrap().local_ipv4_addrs(),
+            vec![SocketAddr::from((wifi.addr(), 45123))]
+        );
+        nat.clear();
+        assert!(nat.get().is_some());
+        nat.set_wifi_ipv4(vec![], None);
+        assert!(nat.get().is_none());
+    }
+
+    #[test]
     fn wifi_address_is_preferred_and_clearing_it_restores_native_candidates() {
         let nat = MyNatInfo::default();
         let native = Ipv4Addr::new(10, 1, 2, 3);
@@ -444,14 +524,14 @@ mod tests {
             local_udp_ports: vec![45123],
             ..Default::default()
         });
-        nat.set_wifi_ipv4(vec![wifi]);
+        nat.set_wifi_ipv4(vec![wifi], Some(45123));
         let info = nat.get().unwrap();
         assert_eq!(info.local_ipv4, wifi.addr());
         assert_eq!(
             info.local_ipv4_addrs()[0],
             SocketAddr::from((wifi.addr(), 45123))
         );
-        nat.set_wifi_ipv4(vec![]);
+        nat.set_wifi_ipv4(vec![], None);
         assert_eq!(nat.get().unwrap().local_ipv4, native);
     }
 

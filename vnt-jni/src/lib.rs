@@ -995,18 +995,17 @@ pub extern "system" fn Java_com_vnt_VntApi_nativeGetNatInfo<'local>(
                 .get(&api_handle)
                 .context("Invalid API handle")?;
 
-            if let Some(nat_info) = api.nat_info() {
-                let json = serde_json::json!({
-                    "nat_type": format!("{:?}", nat_info.nat_type),
-                    "public_ips": nat_info.public_ips.iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
-                    "ipv6": nat_info.ipv6.map(|ip| ip.to_string()),
-                    "wifi_ipv4": api.wifi_ipv4().iter().map(ToString::to_string).collect::<Vec<_>>(),
-                    "lan_udp_candidates": nat_info.local_ipv4_addrs().iter().map(ToString::to_string).collect::<Vec<_>>(),
-                });
-                Ok(json.to_string())
-            } else {
-                Ok("null".to_string())
-            }
+            let nat_info = api.nat_info();
+            let stun = api.udp_stun_status();
+            Ok(serde_json::json!({
+                "nat_type": nat_info.as_ref().map(|info| format!("{:?}", info.nat_type)).unwrap_or_else(|| "-".to_string()),
+                "public_ips": nat_info.as_ref().map(|info| info.public_ips.iter().map(ToString::to_string).collect::<Vec<_>>()).unwrap_or_default(),
+                "ipv6": nat_info.as_ref().and_then(|info| info.ipv6).map(|ip| ip.to_string()),
+                "wifi_ipv4": api.wifi_ipv4().iter().map(ToString::to_string).collect::<Vec<_>>(),
+                "lan_udp_candidates": nat_info.as_ref().map(|info| info.local_ipv4_addrs().iter().map(ToString::to_string).collect::<Vec<_>>()).unwrap_or_default(),
+                "udp_stun_state": stun.state,
+                "udp_stun_mapping": stun.mapping.map(|addr| addr.to_string()),
+            }).to_string())
         })();
 
         match result {

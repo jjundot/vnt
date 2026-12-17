@@ -161,6 +161,8 @@ pub async fn query_udp_public_addr_loop(
     let mut punch_changes = policy.subscribe_punch();
     loop {
         if policy.load().no_punch {
+            let attempt = app_context.nat_info.udp_stun_attempt();
+            app_context.nat_info.udp_stun_result(attempt, "disabled");
             if punch_changes.changed().await.is_err() {
                 return;
             }
@@ -170,6 +172,8 @@ pub async fn query_udp_public_addr_loop(
             .get_nat_info()
             .is_some_and(|info| info.nat_type == NatType::Symmetric)
         {
+            let attempt = app_context.nat_info.udp_stun_attempt();
+            app_context.nat_info.udp_stun_result(attempt, "symmetric");
             // NAT type can change while the task is alive. Keep polling so
             // UDP public-port discovery resumes after returning to Cone NAT.
             wait_or_policy_change(
@@ -192,21 +196,28 @@ pub async fn query_udp_public_addr_loop(
         let udp_len = udp_stun_servers.len();
         let stun = &udp_stun_servers[udp_count % udp_len];
         udp_count += 1;
-        match resolve_transport_address(stun, &default_interface).await {
-            Ok(addresses) => {
-                if let Some(addr) = addresses.into_iter().next()
-                    && let Err(e) = puncher.send_to(&stun_request, addr)
-                {
-                    log::info!("send STUN request {e:?} {addr:?}");
-                }
+        let revision = *underlay.borrow();
+        let attempt = app_context.nat_info.udp_stun_attempt();
+        let failure = match resolve_transport_address(stun, &default_interface).await {
+            Ok(addresses) => match addresses.into_iter().next() {
+                Some(addr) if puncher.send_to(&stun_request, addr).is_ok() => None,
+                Some(_) => Some("send_failed"),
+                None => Some("dns_failed"),
+            },
+            Err(error) => {
+                log::info!("query_public_addr resolve address {error:?} {stun:?}");
+                Some("dns_failed")
             }
-            Err(e) => {
-                log::info!("query_public_addr resolve address {e:?} {stun:?}",);
+        };
+        if *underlay.borrow() == revision {
+            if let Some(failure) = failure {
+                app_context.nat_info.udp_stun_result(attempt, failure);
             }
         }
+        let sent_at = tokio::time::Instant::now();
         let not_port = app_context
             .get_nat_info()
-            .map(|v| v.public_udp_ports.contains(&0))
+            .map(|v| !v.public_udp_ports.iter().any(|&port| port != 0))
             .unwrap_or(true);
         if not_port {
             wait_or_policy_change(
@@ -224,6 +235,12 @@ pub async fn query_udp_public_addr_loop(
                 &mut underlay,
             )
             .await;
+        }
+        if failure.is_none()
+            && *underlay.borrow() == revision
+            && sent_at.elapsed() >= Duration::from_secs(2)
+        {
+            app_context.nat_info.udp_stun_result(attempt, "timeout");
         }
     }
 }

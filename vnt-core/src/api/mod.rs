@@ -63,12 +63,18 @@ impl VntApi {
                 );
             }
         }
+        let ipv4_udp_port = state
+            .p2p_listen_addrs()
+            .into_iter()
+            .find(|listener| listener.protocol == "UDP" && listener.addr.is_ipv4())
+            .map(|listener| listener.addr.port());
         let overlay = state.network.network();
         state.nat_info.set_wifi_ipv4(
             wifi_ipv4
                 .into_iter()
                 .filter(|candidate| !overlay.is_some_and(|net| net.contains(&candidate.addr())))
                 .collect(),
+            ipv4_udp_port,
         );
         state.punch_backoff.ipv6_candidate_ready(None);
         state.nat_info.underlay_changed();
@@ -263,6 +269,10 @@ impl VntApi {
     pub fn has_verified_config_server(&self) -> bool {
         self.server_rpc.has_verified_config_server()
     }
+    pub fn udp_stun_status(&self) -> crate::context::nat::UdpStunStatus {
+        self.app_state.nat_info.udp_stun_status()
+    }
+
     pub fn wifi_ipv4(&self) -> Vec<ipnet::Ipv4Net> {
         self.app_state.nat_info.wifi_ipv4()
     }

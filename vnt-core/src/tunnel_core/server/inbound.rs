@@ -439,13 +439,13 @@ impl ServerTurnInboundHandler {
                 }
                 // 对方发起打洞
                 let peer_punch_info = PunchInfo::from_slice(net_packet.payload())?;
+                self.update_peer_nat_info(src, peer_punch_info.nat_info.clone());
                 let Some(mut self_punch_info) = self.get_punch_info(src) else {
                     return Ok(());
                 };
                 log::info!(
                     "对方主动发起打洞 对方nat信息={peer_punch_info:?}，自己nat信息={self_punch_info:?} {src}->{dest}"
                 );
-                self.update_peer_nat_info(src, peer_punch_info.nat_info.clone());
                 let effective_policies = self.puncher.punch(src, peer_punch_info)?;
                 if let Some(effective_policies) = effective_policies {
                     // 回传双方都支持的请求策略，确保发起端也只打当前缺失的路由类型。
