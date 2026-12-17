@@ -98,8 +98,25 @@ pub async fn init_tunnel(
             addr,
         });
     }
-    app_state.set_p2p_listen_addrs(listen_addrs);
     let puncher = tunnel_incoming.puncher();
+    #[cfg(target_os = "android")]
+    if config.automatic_punch
+        && listen_addrs.iter().any(|listener| listener.addr.is_ipv6())
+        && config
+            .tunnel_addr
+            .iter()
+            .all(|addr| !addr.is_ipv6() || addr.ip().is_unspecified())
+    {
+        task_group.spawn(
+            crate::tunnel_core::p2p::transport::nat_test::refresh_ipv6_candidate(
+                app_state.clone(),
+                puncher.clone(),
+                config.default_interface.clone(),
+                config.policy.clone(),
+            ),
+        );
+    }
+    app_state.set_p2p_listen_addrs(listen_addrs);
     #[cfg(windows)]
     if let Some(interface) = config.default_interface.clone()
         && interface.preferred_index.is_some()

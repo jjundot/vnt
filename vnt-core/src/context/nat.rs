@@ -1,7 +1,7 @@
 use parking_lot::{Mutex, RwLock};
 use rustp2p_core::nat::{NatInfo, NatType};
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,13 +27,31 @@ pub(crate) fn nat_identity_changed(a: &NatInfo, b: &NatInfo) -> bool {
     identity_changed || (b.nat_type != NatType::Symmetric && mapping_changed)
 }
 
+pub(crate) fn has_new_public_ipv6(old: Option<Ipv6Addr>, new: Option<Ipv6Addr>) -> bool {
+    old != new
+        && new
+            .as_ref()
+            .is_some_and(rustp2p_core::util::addr::is_ipv6_global)
+}
+
 #[derive(Clone, Default)]
 pub struct MyNatInfo {
     nat_info: Arc<RwLock<Option<NatInfo>>>,
+    underlay_revision: Arc<tokio::sync::watch::Sender<u64>>,
     /// 本机 NAT 信息实际变化时触发（用于压缩打洞退避）
     on_change: Arc<Mutex<Option<NatChangeCallback>>>,
 }
 impl MyNatInfo {
+    pub(crate) fn subscribe_underlay(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.underlay_revision.subscribe()
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn underlay_changed(&self) {
+        self.underlay_revision
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
     pub fn get(&self) -> Option<NatInfo> {
         self.nat_info.read().clone()
     }
@@ -128,20 +146,34 @@ impl MyNatInfo {
         }
     }
 
-    pub fn replace_nat_info(&self, nat_info: NatInfo) {
-        let changed = {
+    pub fn replace_nat_info(&self, nat_info: NatInfo) -> bool {
+        let (changed, new_ipv6) = {
             let mut w = self.nat_info.write();
-            // 首次设置（此前无 NAT 信息）不算变化
-            let changed = w
-                .as_ref()
-                .is_some_and(|old| nat_identity_changed(old, &nat_info));
+            let old = w.as_ref();
+            let changed = old.is_some_and(|old| nat_identity_changed(old, &nat_info));
+            let new_ipv6 = has_new_public_ipv6(old.and_then(|info| info.ipv6), nat_info.ipv6);
             *w = Some(nat_info);
-            changed
+            (changed, new_ipv6)
         };
         if changed {
             self.notify_change();
         }
+        new_ipv6
     }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn update_ipv6(&self, ip: Ipv6Addr, listeners: NatInfo) -> bool {
+        let mut guard = self.nat_info.write();
+        let info = guard.get_or_insert_with(NatInfo::default);
+        if !has_new_public_ipv6(info.ipv6, Some(ip)) {
+            return false;
+        }
+        info.ipv6 = Some(ip);
+        info.local_udp_ports = listeners.local_udp_ports;
+        info.local_tcp_port = listeners.local_tcp_port;
+        true
+    }
+
     pub fn clear(&self) {
         *self.nat_info.write() = None;
     }
@@ -281,6 +313,19 @@ impl PunchBackoff {
         self.cap_impl(None);
     }
 
+    /// A newly usable IPv6 candidate warrants a prompt negotiation.
+    /// Leave the active-round cooldown and IPv4 rate limit in place.
+    pub(crate) fn ipv6_candidate_ready(&self, peer: Option<Ipv4Addr>) {
+        let mut states = self.inner.write();
+        let now = Instant::now();
+        for (ip, state) in states.iter_mut() {
+            if peer.is_none_or(|peer| peer == *ip) {
+                state.count = 0;
+                state.backoff_until = now;
+            }
+        }
+    }
+
     fn cap_impl(&self, ip: Option<Ipv4Addr>) {
         let limit = Instant::now() + Self::NAT_CHANGE_CAP;
         let mut map = self.inner.write();
@@ -338,6 +383,44 @@ mod tests {
             public_tcp_port: 0,
             stun_mapped_ports: vec![],
         }
+    }
+
+    #[tokio::test]
+    async fn underlay_change_wakes_every_subscriber_and_keeps_latest_revision() {
+        let nat = MyNatInfo::default();
+        let mut discovery = nat.subscribe_underlay();
+        let mut punching = nat.subscribe_underlay();
+        nat.underlay_changed();
+        nat.underlay_changed();
+        discovery.changed().await.unwrap();
+        punching.changed().await.unwrap();
+        assert_eq!(*discovery.borrow(), 2);
+        assert_eq!(*punching.borrow(), 2);
+        assert!(!punching.has_changed().unwrap());
+    }
+
+    #[test]
+    fn new_ipv6_candidate_clears_negotiation_backoff_but_preserves_cooldown() {
+        let backoff = PunchBackoff::default();
+        let peer = Ipv4Addr::new(10, 0, 0, 2);
+        let other = Ipv4Addr::new(10, 0, 0, 3);
+        assert!(backoff.try_begin(peer));
+        assert!(backoff.try_begin(other));
+        assert!(backoff.try_begin_punch(peer));
+        let previous = backoff.inner.read()[&peer];
+        backoff.ipv6_candidate_ready(Some(peer));
+        let states = backoff.inner.read();
+        assert!(states[&peer].backoff_until <= Instant::now());
+        assert_eq!(
+            states[&peer].punch_cooldown_until,
+            previous.punch_cooldown_until
+        );
+        assert_eq!(states[&peer].ipv4_after, previous.ipv4_after);
+        assert!(states[&other].backoff_until > Instant::now());
+        let ip = Some("2408::1".parse().unwrap());
+        assert!(has_new_public_ipv6(None, ip));
+        assert!(!has_new_public_ipv6(ip, ip));
+        assert!(!has_new_public_ipv6(ip, None));
     }
 
     #[test]

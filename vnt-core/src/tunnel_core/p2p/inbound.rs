@@ -583,12 +583,11 @@ impl P2pInboundHandler {
                     return Ok(());
                 }
                 let peer_info = PunchInfo::from_slice(net_packet.payload())?;
-                if self
-                    .peer_map
-                    .update_nat_info(ctx.src_ip, peer_info.nat_info.clone())
-                {
-                    self.punch_backoff.cap(ctx.src_ip);
-                }
+                self.peer_map.update_nat_info(
+                    ctx.src_ip,
+                    peer_info.nat_info.clone(),
+                    &self.punch_backoff,
+                );
                 let Some(mut self_info) = (self.punch_info_getter)(ctx.src_ip) else {
                     return Ok(());
                 };
@@ -614,12 +613,11 @@ impl P2pInboundHandler {
                     return Ok(());
                 }
                 let peer_info = PunchInfo::from_slice(net_packet.payload())?;
-                if self
-                    .peer_map
-                    .update_nat_info(ctx.src_ip, peer_info.nat_info.clone())
-                {
-                    self.punch_backoff.cap(ctx.src_ip);
-                }
+                self.peer_map.update_nat_info(
+                    ctx.src_ip,
+                    peer_info.nat_info.clone(),
+                    &self.punch_backoff,
+                );
                 self.puncher.punch_uncheck(ctx.src_ip, peer_info)?;
             }
             MsgType::PunchReq => {
@@ -962,7 +960,7 @@ impl P2pInboundHandler {
     }
 }
 
-fn cleanup_tunnel_routes(
+pub(crate) fn cleanup_tunnel_routes(
     route_table: &RouteTable,
     node_info_map: &NodeInfoMap,
     packet_loss_stats: &PacketLossStats,

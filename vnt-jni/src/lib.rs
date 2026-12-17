@@ -941,6 +941,25 @@ pub extern "system" fn Java_com_vnt_VntApi_nativeGetNetwork<'local>(
     })
 }
 
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_vnt_VntApi_nativeNotifyUnderlayChanged(
+    mut env: JNIEnv,
+    _class: JClass,
+    api_handle: jlong,
+    invalidate_paths: jboolean,
+) {
+    jni_guard!(env, (), {
+        let api = GLOBAL_STATE
+            .lock()
+            .as_ref()
+            .and_then(|state| state.vnt_apis.get(&api_handle).cloned());
+        if let Some(api) = api {
+            api.notify_underlay_changed(invalidate_paths != 0);
+        }
+    })
+}
+
 /// 获取NAT信息
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_vnt_VntApi_nativeGetNatInfo<'local>(

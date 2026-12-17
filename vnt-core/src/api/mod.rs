@@ -40,6 +40,33 @@ impl VntApi {
     pub fn server_rpc(&self) -> &ServerRPC {
         &self.server_rpc
     }
+    /// Refresh Android transport candidates without replacing the VPN session.
+    #[cfg(target_os = "android")]
+    pub fn notify_underlay_changed(&self, invalidate_paths: bool) {
+        let state = &self.app_state;
+        if invalidate_paths {
+            state.nat_info.clear();
+            let direct_keys: std::collections::HashSet<_> = state
+                .route_table
+                .route_table()
+                .into_iter()
+                .flat_map(|(_, routes)| routes)
+                .filter(|route| route.is_direct())
+                .map(|route| route.route_key())
+                .collect();
+            for key in direct_keys {
+                crate::tunnel_core::p2p::inbound::cleanup_tunnel_routes(
+                    &state.route_table,
+                    &state.node_info_map,
+                    &state.packet_loss_stats,
+                    &key,
+                );
+            }
+        }
+        state.punch_backoff.ipv6_candidate_ready(None);
+        state.nat_info.underlay_changed();
+    }
+
     /// 获取启动配置
     pub fn get_config(&self) -> Option<Box<Config>> {
         self.app_state.get_config()

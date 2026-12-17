@@ -155,6 +155,7 @@ pub async fn punch_task(
 }
 #[derive(Clone, PartialEq, Eq)]
 struct LanAddresses {
+    underlay_revision: u64,
     local: Vec<Ipv4Addr>,
     remote: Vec<Ipv4Addr>,
 }
@@ -340,6 +341,7 @@ impl NatPuncher {
         let this = self.clone();
         let packet_crypto = self.packet_crypto.clone();
         let network_code_hash = self.network_code_hash;
+        let mut underlay = self.local_nat.subscribe_underlay();
         tokio::spawn(async move {
             let _permit = permit;
             if let Some(time) = time {
@@ -358,6 +360,8 @@ impl NatPuncher {
             // A successful handshake cancels pending sleeps, queued sends
             // and TCP connects for either address family.
             tokio::select! {
+                biased;
+                _ = underlay.changed() => {},
                 result = work => {
                     if let Err(e) = result {
                         log::warn!("punch send error {e:?}");
@@ -565,6 +569,7 @@ async fn punch_now(
     let peer = &nat_info.nat_info;
     let overlay = ctx.network.network();
     let addresses = LanAddresses {
+        underlay_revision: *ctx.local_nat.subscribe_underlay().borrow(),
         local: ctx
             .local_nat
             .get()
@@ -894,6 +899,7 @@ mod tests {
         assert_eq!(remote, vec![second, first]);
         let failures = Mutex::new(HashMap::new());
         let addresses = |local| LanAddresses {
+            underlay_revision: 0,
             local: vec![local],
             remote: remote.clone(),
         };
@@ -928,6 +934,7 @@ mod tests {
         let failures = Mutex::new(HashMap::new());
         let peer = Ipv4Addr::new(10, 26, 0, 2);
         let addresses = LanAddresses {
+            underlay_revision: 0,
             local: vec![],
             remote: vec![Ipv4Addr::new(192, 168, 1, 8)],
         };

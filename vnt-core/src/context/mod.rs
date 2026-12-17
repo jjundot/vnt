@@ -414,25 +414,25 @@ impl PeerInfoMap {
         self.inner.lock().get(ip).cloned()
     }
 
-    /// 更新对端 NAT 信息；返回 true 表示发生了“身份级”变化
-    /// （网络切换/NAT 重启等，对称 NAT 的端口抖动不算）。
-    pub fn update_nat_info(&self, ip: Ipv4Addr, nat_info: NatInfo) -> bool {
-        let mut guard = self.inner.lock();
-        if let Some(v) = guard.get_mut(&ip) {
-            let changed = v
-                .nat_info
-                .as_ref()
-                .is_some_and(|old| nat::nat_identity_changed(old, &nat_info));
-            v.nat_info = Some(nat_info);
-            return changed;
+    pub fn update_nat_info(&self, ip: Ipv4Addr, nat_info: NatInfo, backoff: &nat::PunchBackoff) {
+        let (changed, new_ipv6) = {
+            let mut guard = self.inner.lock();
+            let old = guard.get(&ip).and_then(|info| info.nat_info.as_ref());
+            let changed = old.is_some_and(|old| nat::nat_identity_changed(old, &nat_info));
+            let new_ipv6 = nat::has_new_public_ipv6(old.and_then(|info| info.ipv6), nat_info.ipv6);
+            guard.insert(
+                ip,
+                PeerClientInfo {
+                    nat_info: Some(nat_info),
+                },
+            );
+            (changed, new_ipv6)
+        };
+        if new_ipv6 {
+            backoff.ipv6_candidate_ready(Some(ip));
+        } else if changed {
+            backoff.cap(ip);
         }
-        guard.insert(
-            ip,
-            PeerClientInfo {
-                nat_info: Some(nat_info),
-            },
-        );
-        false
     }
 
     pub fn clear(&self) {

@@ -11,12 +11,55 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+/// Android can change underlays without tearing down the VPN. Refresh the
+/// interface candidate independently of the public STUN schedule.
+#[cfg(target_os = "android")]
+pub(crate) async fn refresh_ipv6_candidate(
+    state: AppState,
+    puncher: Puncher,
+    interface: Option<LocalInterface>,
+    policy: RuntimePolicyStore,
+) {
+    let mut underlay = state.nat_info.subscribe_underlay();
+    let mut timer = tokio::time::interval(Duration::from_secs(2));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = timer.tick() => {},
+            _ = underlay.changed() => {},
+        }
+        if policy.load().no_punch {
+            continue;
+        }
+        // UDP connect selects the active IPv6 source without sending any
+        // datagrams and also works if Android hides cellular interfaces.
+        let current = state.nat_info.get().and_then(|info| info.ipv6);
+        let next = match rustp2p_core::util::addr::local_ipv6(interface.as_ref(), &[]).await {
+            Some(ip) => Some(ip),
+            None => {
+                let addresses = rustp2p_core::util::addr::local_ips(interface.as_ref()).ipv6s;
+                current
+                    .filter(|ip| addresses.contains(ip))
+                    .or_else(|| addresses.first().copied())
+            }
+        };
+        if let Some(ip) = next.filter(|ip| Some(*ip) != current)
+            && state
+                .nat_info
+                .update_ipv6(ip, puncher.local_ipv4_nat_info())
+        {
+            state.punch_backoff.ipv6_candidate_ready(None);
+        }
+    }
+}
+
 pub async fn my_nat_info(
     app_context: AppState,
     puncher: Puncher,
     default_interface: Option<LocalInterface>,
     policy: RuntimePolicyStore,
 ) {
+    let mut underlay = app_context.nat_info.subscribe_underlay();
     let mut changes = policy.subscribe_stun();
     let mut punch_changes = policy.subscribe_punch();
     loop {
@@ -26,9 +69,14 @@ pub async fn my_nat_info(
             }
             continue;
         }
-        my_nat_info_impl(&app_context, &puncher, &default_interface, &policy).await;
+        tokio::select! {
+            biased;
+            _ = underlay.changed() => continue,
+            _ = my_nat_info_impl(&app_context, &puncher, &default_interface, &policy) => {},
+        }
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(60 * 30)) => {}
+            _ = underlay.changed() => {},
             changed = changes.changed() => if changed.is_err() { return },
             changed = punch_changes.changed() => if changed.is_err() { return },
         }
@@ -89,7 +137,9 @@ async fn my_nat_info_impl(
                 nat_info.public_ips,
                 nat_info.public_port_range
             );
-            app_context.nat_info.replace_nat_info(nat_info);
+            if app_context.nat_info.replace_nat_info(nat_info) {
+                app_context.punch_backoff.ipv6_candidate_ready(None);
+            }
             if let Err(error) = puncher.apply_nat_model(nat_type) {
                 log::error!("apply_nat_model error: {error:?}");
             }
@@ -106,6 +156,7 @@ pub async fn query_udp_public_addr_loop(
 ) {
     let mut udp_count = 0;
     let stun_request = rustp2p_core::stun::send_stun_request();
+    let mut underlay = app_context.nat_info.subscribe_underlay();
     let mut changes = policy.subscribe_stun();
     let mut punch_changes = policy.subscribe_punch();
     loop {
@@ -121,7 +172,13 @@ pub async fn query_udp_public_addr_loop(
         {
             // NAT type can change while the task is alive. Keep polling so
             // UDP public-port discovery resumes after returning to Cone NAT.
-            wait_or_policy_change(Duration::from_secs(60), &mut changes, &mut punch_changes).await;
+            wait_or_policy_change(
+                Duration::from_secs(60),
+                &mut changes,
+                &mut punch_changes,
+                &mut underlay,
+            )
+            .await;
             continue;
         }
         let configured = policy.load().udp_stun.clone();
@@ -152,9 +209,21 @@ pub async fn query_udp_public_addr_loop(
             .map(|v| v.public_udp_ports.contains(&0))
             .unwrap_or(true);
         if not_port {
-            wait_or_policy_change(Duration::from_secs(2), &mut changes, &mut punch_changes).await;
+            wait_or_policy_change(
+                Duration::from_secs(2),
+                &mut changes,
+                &mut punch_changes,
+                &mut underlay,
+            )
+            .await;
         } else {
-            wait_or_policy_change(Duration::from_secs(60), &mut changes, &mut punch_changes).await;
+            wait_or_policy_change(
+                Duration::from_secs(60),
+                &mut changes,
+                &mut punch_changes,
+                &mut underlay,
+            )
+            .await;
         }
     }
 }
@@ -173,6 +242,7 @@ pub(crate) async fn query_tcp_public_addr_loop(
     }
 
     let stun_request = rustp2p_core::stun::send_stun_request();
+    let mut underlay = app_context.nat_info.subscribe_underlay();
     let mut changes = policy.subscribe_stun();
     let mut punch_changes = policy.subscribe_punch();
     loop {
@@ -193,7 +263,13 @@ pub(crate) async fn query_tcp_public_addr_loop(
         let target_count = tcp_stun_servers.len().min(2);
         if target_count == 0 {
             log::warn!("TCP STUN server list is empty");
-            wait_or_policy_change(Duration::from_secs(30), &mut changes, &mut punch_changes).await;
+            wait_or_policy_change(
+                Duration::from_secs(30),
+                &mut changes,
+                &mut punch_changes,
+                &mut underlay,
+            )
+            .await;
             continue;
         }
         let Some(local_ipv4) = app_context
@@ -202,22 +278,20 @@ pub(crate) async fn query_tcp_public_addr_loop(
             .filter(|ip| !ip.is_unspecified())
         else {
             log::debug!("local IPv4 is not available for TCP STUN port reuse");
-            wait_or_policy_change(Duration::from_secs(30), &mut changes, &mut punch_changes).await;
+            wait_or_policy_change(
+                Duration::from_secs(30),
+                &mut changes,
+                &mut punch_changes,
+                &mut underlay,
+            )
+            .await;
             continue;
         };
         let candidates = resolve_tcp_stun_candidates(&tcp_stun_servers, &default_interface).await;
         let request = &stun_request;
         let interface = default_interface.as_ref();
         let attempts = candidates.into_iter().map(|(stun, addr)| async move {
-            match connect_tcp_stun(
-                stun,
-                addr,
-                local_tcp_port,
-                local_ipv4,
-                interface,
-                request,
-            )
-            .await
+            match connect_tcp_stun(stun, addr, local_tcp_port, local_ipv4, interface, request).await
             {
                 Ok(connection) => Some(connection),
                 Err(error) => {
@@ -226,8 +300,11 @@ pub(crate) async fn query_tcp_public_addr_loop(
                 }
             }
         });
-        let (mut connections, replies) =
-            select_tcp_stun_matches(attempts, target_count, |c| c.public_addr).await;
+        let (mut connections, replies) = tokio::select! {
+            biased;
+            _ = underlay.changed() => continue,
+            result = select_tcp_stun_matches(attempts, target_count, |c| c.public_addr) => result,
+        };
         let Some(public_addr) =
             matching_tcp_public_addr(connections.iter().map(|connection| connection.public_addr))
         else {
@@ -241,7 +318,7 @@ pub(crate) async fn query_tcp_public_addr_loop(
                 log::debug!("TCP STUN returned {replies} of {target_count} required replies");
                 Duration::from_secs(30)
             };
-            wait_or_policy_change(delay, &mut changes, &mut punch_changes).await;
+            wait_or_policy_change(delay, &mut changes, &mut punch_changes, &mut underlay).await;
             continue;
         };
         app_context.nat_info.update_tcp_public_addr(public_addr);
@@ -250,6 +327,7 @@ pub(crate) async fn query_tcp_public_addr_loop(
             let sleep_secs = rand::rng().random_range(10u64..=15);
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}
+                _ = underlay.changed() => break,
                 changed = changes.changed() => {
                     if changed.is_err() { return; }
                     break;
@@ -274,11 +352,13 @@ async fn wait_or_policy_change(
     duration: Duration,
     changes: &mut tokio::sync::watch::Receiver<u64>,
     punch_changes: &mut tokio::sync::watch::Receiver<u64>,
+    underlay: &mut tokio::sync::watch::Receiver<u64>,
 ) {
     tokio::select! {
         _ = tokio::time::sleep(duration) => {}
         _ = changes.changed() => {}
         _ = punch_changes.changed() => {}
+        _ = underlay.changed() => {}
     }
 }
 
