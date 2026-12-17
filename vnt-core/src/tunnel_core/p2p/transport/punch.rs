@@ -627,9 +627,10 @@ async fn punch_now(
                 .record_lan_diagnostic(dest_ip, "probing", None);
             let udp = async {
                 let Some((socket, port)) = udp_socket.zip(udp_port) else {
-                    return false;
+                    return (false, false);
                 };
                 let mut sent = false;
+                let mut permission_denied = false;
                 for round in 0..2 {
                     if round > 0 {
                         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -646,17 +647,20 @@ async fn punch_now(
                                                 dest_ip, "udp_sent", Some(endpoint),
                                             );
                                         }
-                                        Err(error) => ctx.local_nat.record_punch_event(format_args!(
-                                            "peer={dest_ip} LAN UDP endpoint={endpoint} send_failed={:?}",
-                                            error.kind()
-                                        )),
+                                        Err(error) => {
+                                            permission_denied |= error.kind() == std::io::ErrorKind::PermissionDenied;
+                                            ctx.local_nat.record_punch_event(format_args!(
+                                                "peer={dest_ip} LAN UDP endpoint={endpoint} send_failed={:?} errno={:?}",
+                                                error.kind(), error.raw_os_error()
+                                            ));
+                                        }
                                     }
                                 }
                             })
                             .await;
                     }
                 }
-                sent
+                (sent, permission_denied)
             };
             let tcp = async {
                 let Some(port) = tcp_port else {
@@ -683,7 +687,7 @@ async fn punch_now(
                 }
                 attempted
             };
-            let (sent, attempted) = tokio::join!(udp, tcp);
+            let ((sent, permission_denied), attempted) = tokio::join!(udp, tcp);
             // Leave time for the final handshake before marking the round failed.
             tokio::time::sleep(Duration::from_secs(1)).await;
             if !stopped() {
@@ -693,7 +697,9 @@ async fn punch_now(
                     .and_then(|(_, endpoint)| endpoint);
                 ctx.local_nat.record_lan_diagnostic(
                     dest_ip,
-                    if sent || attempted {
+                    if !sent && permission_denied {
+                        "udp_permission_denied"
+                    } else if sent || attempted {
                         "unconfirmed"
                     } else {
                         "no_probe_sent"
