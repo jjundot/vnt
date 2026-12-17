@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 const MAX_ROUTES_PER_NODE: usize = 5;
 const UNREACHABLE_TTL: Duration = Duration::from_secs(10);
 const MAX_UNREACHABLE_PATHS: usize = 8192;
+const DIRECT_SWITCH_PROBES: u8 = 3;
+const DIRECT_PROBE_MAX_GAP: Duration = Duration::from_secs(15);
 
 #[derive(Copy, Clone, Debug)]
 pub struct Route {
@@ -134,6 +136,22 @@ struct RouteState {
     /// One peer may own several RouteKeys, so suppression must not be keyed by
     /// the physical route itself.
     unreachable_paths: HashMap<(Ipv4Addr, Ipv4Addr), Instant>,
+    direct_choices: HashMap<Ipv4Addr, DirectChoice>,
+}
+
+struct DirectChoice {
+    active: RouteKey,
+    challenger: Option<(RouteKey, u8, Instant, Option<i64>)>,
+}
+
+fn direct_rank(route: &Route) -> (bool, u32) {
+    (
+        route.is_direct()
+            && route.route_key().peer_addr().is_ipv6()
+            && route.rtt() < DEFAULT_RTT
+            && route.loss_rate() < 500,
+        route.score(),
+    )
 }
 
 impl Default for RouteTable {
@@ -349,7 +367,11 @@ impl RouteTable {
     /// physical tunnel terminates at `id`, so it may also refresh or migrate
     /// the RouteKey owner. Relayed probes must never claim the ingress tunnel.
     pub fn add_probe_route(&self, id: Ipv4Addr, route: Route, is_default: bool) {
-        self.inner.add_probe_route(id, route, is_default);
+        self.inner.add_probe_route(id, route, is_default, None);
+    }
+
+    pub fn record_pong_route(&self, id: Ipv4Addr, route: Route, sent_at: i64) {
+        self.inner.add_probe_route(id, route, false, Some(sent_at));
     }
 
     /// Adds a two-hop route advertised by a directly connected Gossip peer.
@@ -431,6 +453,9 @@ impl RouteTable {
         });
         let removed_owner = state.route_key_owner.remove(route_key);
         state.route_key_time.retain(|(_, key), _| key != route_key);
+        for (id, _) in &removed {
+            state.refresh_direct_choice(*id, None, Instant::now());
+        }
         if let Some(owner) = removed_owner
             && !state
                 .route_key_owner
@@ -460,6 +485,7 @@ impl RouteTable {
         state.route_key_time.clear();
         state.route_key_owner.clear();
         state.unreachable_paths.clear();
+        state.direct_choices.clear();
     }
 }
 
@@ -469,27 +495,27 @@ impl RouteTableInner {
         let state = self.state.read();
         let excluded_owner = exclude.and_then(|key| state.route_key_owner.get(key).copied());
         let list = state.route_table.get(id)?;
-        list.iter()
-            .filter(|route| {
-                let key = route.route_key();
-                if exclude == Some(&key) {
-                    return false;
-                }
-                let owner = state.route_key_owner.get(&key).copied();
-                if owner.is_some() && owner == excluded_owner {
-                    return false;
-                }
-                owner.is_none_or(|next_hop| !is_suppressed(&state, *id, next_hop, now))
-            })
-            // Keep the original score order until a direct IPv6 path has
-            // a measured RTT. Never promote an untested or lossy route.
-            .min_by_key(|route| {
-                !(route.is_direct()
-                    && route.route_key().peer_addr().is_ipv6()
-                    && route.rtt() < DEFAULT_RTT
-                    && route.loss_rate() < 500)
-            })
-            .copied()
+        let usable = |route: &&Route| {
+            let key = route.route_key();
+            if exclude == Some(&key) {
+                return false;
+            }
+            let owner = state.route_key_owner.get(&key).copied();
+            if owner.is_some() && owner == excluded_owner {
+                return false;
+            }
+            owner.is_none_or(|next_hop| !is_suppressed(&state, *id, next_hop, now))
+        };
+        let mut routes = list.iter().filter(usable);
+        let preferred = routes.clone().min_by_key(|route| !direct_rank(route).0)?;
+        if preferred.is_direct()
+            && let Some(choice) = state.direct_choices.get(id)
+            && let Some(active) =
+                routes.find(|route| route.is_direct() && route.route_key() == choice.active)
+        {
+            return Some(*active);
+        }
+        Some(*preferred)
     }
 
     fn direct_route_to_peer(
@@ -506,17 +532,19 @@ impl RouteTableInner {
         if is_suppressed(&state, destination, peer, now) {
             return None;
         }
-        state
-            .route_table
-            .get(&peer)?
-            .iter()
-            .filter(|route| {
-                route.is_direct()
-                    && exclude != Some(&route.route_key())
-                    && state.route_key_owner.get(&route.route_key()).copied() == Some(peer)
-            })
-            .max_by_key(|route| route.score())
-            .copied()
+        let routes = state.route_table.get(&peer)?.iter().filter(|route| {
+            route.is_direct()
+                && exclude != Some(&route.route_key())
+                && state.route_key_owner.get(&route.route_key()).copied() == Some(peer)
+        });
+        if let Some(choice) = state.direct_choices.get(&peer)
+            && let Some(active) = routes
+                .clone()
+                .find(|route| route.route_key() == choice.active)
+        {
+            return Some(*active);
+        }
+        routes.max_by_key(|route| route.score()).copied()
     }
 
     fn direct_candidate(
@@ -616,7 +644,7 @@ impl RouteTableInner {
         added
     }
 
-    fn add_probe_route(&self, id: Ipv4Addr, route: Route, is_default: bool) {
+    fn add_probe_route(&self, id: Ipv4Addr, route: Route, is_default: bool, sent_at: Option<i64>) {
         let now = Instant::now();
         let mut state = self.state.write();
         if route.metric() == 1 {
@@ -624,6 +652,9 @@ impl RouteTableInner {
         }
         add_route_locked(&mut state, id, route, false, is_default, now);
         clear_unreachable_for_route(&mut state, id, route.route_key());
+        if route.is_direct() && !is_default {
+            state.refresh_direct_choice(id, Some((route.route_key(), sent_at)), now);
+        }
     }
 
     fn remove_oldest_route(
@@ -651,7 +682,6 @@ impl RouteTableInner {
                     state.route_table.remove(id);
                 }
             }
-
             let owner = state.route_key_owner.get(route_key).copied();
             if owner == Some(*id) {
                 state.route_key_owner.remove(route_key);
@@ -676,8 +706,71 @@ impl RouteTableInner {
                 }
             }
         }
+        for (id, _) in &expired_keys {
+            state.refresh_direct_choice(*id, None, now);
+        }
 
         expired_keys
+    }
+}
+
+impl RouteState {
+    fn refresh_direct_choice(
+        &mut self,
+        id: Ipv4Addr,
+        probe: Option<(RouteKey, Option<i64>)>,
+        now: Instant,
+    ) {
+        let Some(routes) = self.route_table.get(&id) else {
+            self.direct_choices.remove(&id);
+            return;
+        };
+        let measured = || {
+            routes
+                .iter()
+                .filter(|r| r.is_direct() && r.rtt() < DEFAULT_RTT)
+        };
+        let Some(best) = measured().max_by_key(|route| direct_rank(route)) else {
+            self.direct_choices.remove(&id);
+            return;
+        };
+        let choice = self.direct_choices.entry(id).or_insert(DirectChoice {
+            active: best.route_key(),
+            challenger: None,
+        });
+        let Some(active) = measured().find(|route| route.route_key() == choice.active) else {
+            choice.active = best.route_key();
+            choice.challenger = None;
+            return;
+        };
+        if direct_rank(best) <= direct_rank(active) {
+            choice.challenger = None;
+            return;
+        }
+        let key = best.route_key();
+        if choice.challenger.is_some_and(|(candidate, _, last, _)| {
+            candidate != key || now.duration_since(last) > DIRECT_PROBE_MAX_GAP
+        }) {
+            choice.challenger = None;
+        }
+        if let Some((probed_key, sent_at)) = probe
+            && probed_key == key
+        {
+            if let Some(sent_at) = sent_at
+                && choice.challenger.is_some_and(|(_, _, _, previous)| {
+                    previous.is_some_and(|previous| sent_at <= previous)
+                })
+            {
+                return;
+            }
+            let wins = choice.challenger.map_or(1, |(_, wins, _, _)| wins + 1);
+            if wins == DIRECT_SWITCH_PROBES {
+                choice.active = key;
+                choice.challenger = None;
+            } else {
+                choice.challenger = Some((key, wins, now, sent_at));
+            }
+        }
     }
 }
 
@@ -1603,6 +1696,39 @@ mod tests {
             Instant::now() - UNREACHABLE_TTL - Duration::from_secs(1),
         );
         assert!(table.get_route_by_id(&target).is_ok());
+    }
+
+    #[test]
+    fn direct_switch_requires_three_distinct_consecutive_wins_and_fails_over_on_removal() {
+        let table = RouteTable::new();
+        let peer = Ipv4Addr::new(10, 26, 0, 2);
+        let udp = RouteKey::new(
+            Protocol::UDP,
+            "127.0.0.1:2340".parse().unwrap(),
+            "127.0.0.1:3340".parse().unwrap(),
+        );
+        let tcp = RouteKey::new(
+            Protocol::TCP,
+            "127.0.0.1:2341".parse().unwrap(),
+            "127.0.0.1:3341".parse().unwrap(),
+        );
+        let probe = |key, rtt, time| table.record_pong_route(peer, Route::from(key, 1, rtt), time);
+        let selected = || table.get_route_by_id(&peer).unwrap().route_key();
+        probe(udp, 30, 1);
+        probe(tcp, 8, 2);
+        probe(tcp, 8, 2); // Duplicate reply.
+        probe(tcp, 8, 3);
+        assert_eq!(selected(), udp);
+        probe(tcp, 70, 4); // Breaks the winning streak.
+        probe(tcp, 8, 5);
+        probe(tcp, 8, 6);
+        assert_eq!(selected(), udp);
+        probe(tcp, 8, 7);
+        assert_eq!(selected(), tcp);
+        table.remove_route_key(&tcp);
+        assert_eq!(selected(), udp);
+        probe(tcp, 8, 8);
+        assert_eq!(selected(), udp);
     }
 
     #[test]

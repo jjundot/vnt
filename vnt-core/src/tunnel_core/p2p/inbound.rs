@@ -548,10 +548,10 @@ impl P2pInboundHandler {
                         // 转换为万分率
                         let loss_rate = (loss_rate_f64 * 10000.0).round() as u16;
 
-                        self.route_table.add_probe_route(
+                        self.route_table.record_pong_route(
                             ctx.src_ip,
                             Route::from_with_loss(route_key, metric, (now - time) as _, loss_rate),
-                            false,
+                            time,
                         );
                     }
                 }

@@ -424,7 +424,16 @@ pub async fn ping_all(
         };
         let vec = route_table.route_table();
 
-        for (id, list) in vec {
+        for (id, mut list) in vec {
+            // Keep the selected route in the probe set while alternatives challenge it.
+            if let Ok(selected) = route_table.get_route_by_id(&id)
+                && let Some(index) = list
+                    .iter()
+                    .position(|route| route.route_key() == selected.route_key())
+                && index >= MAX_PINGED_ROUTES_PER_NODE
+            {
+                list.swap(index, MAX_PINGED_ROUTES_PER_NODE - 1);
+            }
             for route in ping_targets(&list) {
                 let ping = match build_route_ping(
                     src,
