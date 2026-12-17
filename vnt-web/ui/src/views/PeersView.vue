@@ -135,9 +135,9 @@ const getRouteModeText = (route) => {
   const isTcp = route.protocol === "tcp";
   if (isDirect) {
     return isTcp ? "打洞TCP直连" : "打洞UDP直连";
-  } else {
-    return isTcp ? "客户端TCP中继" : "客户端UDP中继";
   }
+  const mode = isTcp ? "客户端TCP中继" : "客户端UDP中继";
+  return route.relay_next_hop ? `${mode} (${route.relay_next_hop})` : mode;
 };
 
 const keyEqualText = (keyEqual) =>

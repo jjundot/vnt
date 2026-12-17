@@ -1001,6 +1001,8 @@ struct HttpRouteItem {
 #[derive(Serialize, Clone)]
 struct HttpRouteDetail {
     addr: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relay_next_hop: Option<Ipv4Addr>,
     protocol: String,
     metric: u8,
     rtt: u32,
@@ -2892,6 +2894,7 @@ async fn get_peers(
     let build_route = |ip: &Ipv4Addr| -> Option<HttpRouteDetail> {
         api.find_route(ip).map(|route| HttpRouteDetail {
             addr: route.route_key().to_string(),
+            relay_next_hop: api.relay_next_hop(&route),
             protocol: route.route_key().protocol().to_string(),
             metric: route.metric(),
             rtt: route.rtt(),
@@ -3047,6 +3050,7 @@ async fn get_routes(
                 .into_iter()
                 .map(|v| HttpRouteDetail {
                     addr: v.route_key().to_string(),
+                    relay_next_hop: api.relay_next_hop(&v),
                     protocol: v.route_key().protocol().to_string(),
                     metric: v.metric(),
                     rtt: v.rtt(),
