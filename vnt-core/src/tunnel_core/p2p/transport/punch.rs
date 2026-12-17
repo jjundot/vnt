@@ -309,7 +309,11 @@ impl NatPuncher {
         let policy = self.policy.load();
         effective_punch_model(&policy.punch_model, dest_ip, punch_info.punch_model.clone())
     }
-    pub(crate) fn lan_route_established(&self, peer: Ipv4Addr, endpoint: SocketAddr) {
+    pub(crate) fn lan_route_established(&self, peer: Ipv4Addr, endpoint: SocketAddr, lan: bool) {
+        if lan {
+            self.local_nat
+                .record_lan_diagnostic(peer, "confirmed", Some(endpoint));
+        }
         let mut failures = self.lan_attempts.lock();
         if let std::net::IpAddr::V4(ip) = endpoint.ip()
             && failures
@@ -601,6 +605,8 @@ async fn punch_now(
             .take(MAX_LAN_ADDRESSES)
             .collect();
         run_lan_probe(&ctx.lan_attempts, dest_ip, addresses, stopped, async {
+            ctx.local_nat
+                .record_lan_diagnostic(dest_ip, "probing", None);
             let udp = async {
                 let Some((socket, port)) = udp_socket.zip(udp_port) else {
                     return false;
@@ -614,9 +620,15 @@ async fn punch_now(
                         IPV4_PACER
                             .run(|| {
                                 if !stopped() {
-                                    sent |= socket
-                                        .try_send_to(&buf, SocketAddr::from((ip, port)))
-                                        .is_ok();
+                                    let endpoint = SocketAddr::from((ip, port));
+                                    if socket.try_send_to(&buf, endpoint).is_ok() {
+                                        sent = true;
+                                        ctx.local_nat.record_lan_diagnostic(
+                                            dest_ip,
+                                            "udp_sent",
+                                            Some(endpoint),
+                                        );
+                                    }
                                 }
                             })
                             .await;
@@ -635,6 +647,9 @@ async fn punch_now(
                         break;
                     }
                     attempted = true;
+                    let endpoint = SocketAddr::from((ip, port));
+                    ctx.local_nat
+                        .record_lan_diagnostic(dest_ip, "tcp_attempted", Some(endpoint));
                     puncher
                         .connect_tcp_punch(
                             Some(buf.clone()),
@@ -649,6 +664,21 @@ async fn punch_now(
             let (sent, attempted) = tokio::join!(udp, tcp);
             // Leave time for the final handshake before marking the round failed.
             tokio::time::sleep(Duration::from_secs(1)).await;
+            if !stopped() {
+                let endpoint = ctx
+                    .local_nat
+                    .lan_diagnostic(dest_ip)
+                    .and_then(|(_, endpoint)| endpoint);
+                ctx.local_nat.record_lan_diagnostic(
+                    dest_ip,
+                    if sent || attempted {
+                        "unconfirmed"
+                    } else {
+                        "no_probe_sent"
+                    },
+                    endpoint,
+                );
+            }
             sent || attempted
         })
         .await;

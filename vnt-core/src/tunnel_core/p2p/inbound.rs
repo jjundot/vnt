@@ -23,7 +23,7 @@ use prost::Message;
 use rustp2p_core::endpoint::TunnelWriteHalf;
 use rustp2p_core::route_table::RouteKey;
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 const GOSSIP_TTL: u8 = 15;
 
 #[derive(Clone, Copy)]
@@ -652,8 +652,7 @@ impl P2pInboundHandler {
                     }
                 };
                 let first = self.route_table.add_owner_route(ctx.src_ip, route_key);
-                self.puncher
-                    .lan_route_established(ctx.src_ip, route_key.peer_addr());
+                self.confirm_punch_route(ctx.src_ip, route_key.peer_addr());
                 if first {
                     self.punch_backoff.reset(ctx.src_ip);
                 }
@@ -697,8 +696,7 @@ impl P2pInboundHandler {
                     return Ok(());
                 }
                 let first = self.route_table.add_owner_route(ctx.src_ip, route_key);
-                self.puncher
-                    .lan_route_established(ctx.src_ip, route_key.peer_addr());
+                self.confirm_punch_route(ctx.src_ip, route_key.peer_addr());
                 if first {
                     self.punch_backoff.reset(ctx.src_ip);
                 }
@@ -920,6 +918,13 @@ impl P2pInboundHandler {
             .send(response.into_buffer().into_bytes().freeze())
             .await?;
         Ok(())
+    }
+
+    fn confirm_punch_route(&self, peer: Ipv4Addr, endpoint: SocketAddr) {
+        let lan = matches!(endpoint.ip(), IpAddr::V4(ip) if self.peer_map.get(&peer)
+            .and_then(|peer| peer.nat_info)
+            .is_some_and(|info| info.local_ipv4 == ip || info.local_ipv4s.contains(&ip)));
+        self.puncher.lan_route_established(peer, endpoint, lan);
     }
 
     pub fn tunnel_disconnect(&self, route_key: RouteKey) {

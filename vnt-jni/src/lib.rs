@@ -835,6 +835,12 @@ pub extern "system" fn Java_com_vnt_VntApi_nativeGetClientList<'local>(
                             "rx_bytes": info.rx_bytes,
                         })
                     });
+                    let lan_candidates = api.peer_nat_info(&ip)
+                        .map(|info| info.local_ipv4_addrs().into_iter().map(|addr| addr.to_string()).collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    let lan_probe = api.lan_probe_result(ip).map(|(status, endpoint)| serde_json::json!({
+                        "status": status, "endpoint": endpoint.map(|addr| addr.to_string()),
+                    }));
                     serde_json::json!({
                         "ip": ip.to_string(),
                         "name": server_client
@@ -866,6 +872,9 @@ pub extern "system" fn Java_com_vnt_VntApi_nativeGetClientList<'local>(
                         "direct": direct,
                         "route_protocol": route_protocol,
                         "route_metric": route_metric,
+                        "direct_endpoint": route.filter(|_| direct).map(|route| route.route_key().peer_addr().to_string()),
+                        "lan_udp_candidates": lan_candidates,
+                        "lan_probe": lan_probe,
                         "rtt": rtt,
                         "key_equal": server_client
                             .map(|client| if client.client_type != 0 {
@@ -948,14 +957,23 @@ pub extern "system" fn Java_com_vnt_VntApi_nativeNotifyUnderlayChanged(
     _class: JClass,
     api_handle: jlong,
     invalidate_paths: jboolean,
+    wifi_ipv4: JString,
 ) {
     jni_guard!(env, (), {
+        let Ok(wifi_ipv4) = env.get_string(&wifi_ipv4) else {
+            return;
+        };
+        let wifi_ipv4 = wifi_ipv4
+            .to_string_lossy()
+            .lines()
+            .filter_map(|address| address.parse().ok())
+            .collect();
         let api = GLOBAL_STATE
             .lock()
             .as_ref()
             .and_then(|state| state.vnt_apis.get(&api_handle).cloned());
         if let Some(api) = api {
-            api.notify_underlay_changed(invalidate_paths != 0);
+            api.notify_underlay_changed(invalidate_paths != 0, wifi_ipv4);
         }
     })
 }
@@ -982,6 +1000,8 @@ pub extern "system" fn Java_com_vnt_VntApi_nativeGetNatInfo<'local>(
                     "nat_type": format!("{:?}", nat_info.nat_type),
                     "public_ips": nat_info.public_ips.iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
                     "ipv6": nat_info.ipv6.map(|ip| ip.to_string()),
+                    "wifi_ipv4": api.wifi_ipv4().iter().map(ToString::to_string).collect::<Vec<_>>(),
+                    "lan_udp_candidates": nat_info.local_ipv4_addrs().iter().map(ToString::to_string).collect::<Vec<_>>(),
                 });
                 Ok(json.to_string())
             } else {

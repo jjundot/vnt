@@ -42,7 +42,7 @@ impl VntApi {
     }
     /// Refresh Android transport candidates without replacing the VPN session.
     #[cfg(target_os = "android")]
-    pub fn notify_underlay_changed(&self, invalidate_paths: bool) {
+    pub fn notify_underlay_changed(&self, invalidate_paths: bool, wifi_ipv4: Vec<ipnet::Ipv4Net>) {
         let state = &self.app_state;
         if invalidate_paths {
             state.nat_info.clear();
@@ -63,6 +63,7 @@ impl VntApi {
                 );
             }
         }
+        state.nat_info.set_wifi_ipv4(wifi_ipv4);
         state.punch_backoff.ipv6_candidate_ready(None);
         state.nat_info.underlay_changed();
     }
@@ -256,6 +257,17 @@ impl VntApi {
     pub fn has_verified_config_server(&self) -> bool {
         self.server_rpc.has_verified_config_server()
     }
+    pub fn wifi_ipv4(&self) -> Vec<ipnet::Ipv4Net> {
+        self.app_state.nat_info.wifi_ipv4()
+    }
+
+    pub fn lan_probe_result(
+        &self,
+        peer: Ipv4Addr,
+    ) -> Option<(&'static str, Option<std::net::SocketAddr>)> {
+        self.app_state.nat_info.lan_diagnostic(peer)
+    }
+
     pub fn peer_nat_info(&self, ip: &Ipv4Addr) -> Option<NatInfo> {
         self.app_state.get_peer_info(ip).and_then(|v| v.nat_info)
     }

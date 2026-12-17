@@ -37,6 +37,8 @@ pub(crate) fn has_new_public_ipv6(old: Option<Ipv6Addr>, new: Option<Ipv6Addr>) 
 #[derive(Clone, Default)]
 pub struct MyNatInfo {
     nat_info: Arc<RwLock<Option<NatInfo>>>,
+    wifi_ipv4: Arc<RwLock<Vec<ipnet::Ipv4Net>>>,
+    lan_diagnostics: Arc<Mutex<HashMap<Ipv4Addr, (&'static str, Option<SocketAddr>)>>>,
     underlay_revision: Arc<tokio::sync::watch::Sender<u64>>,
     /// 本机 NAT 信息实际变化时触发（用于压缩打洞退避）
     on_change: Arc<Mutex<Option<NatChangeCallback>>>,
@@ -48,13 +50,59 @@ impl MyNatInfo {
 
     #[cfg(any(target_os = "android", test))]
     pub(crate) fn underlay_changed(&self) {
+        self.lan_diagnostics.lock().clear();
         self.underlay_revision
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
     pub fn get(&self) -> Option<NatInfo> {
-        self.nat_info.read().clone()
+        let mut info = self.nat_info.read().clone()?;
+        let wifi = self.wifi_ipv4.read();
+        if let Some(first) = wifi.first() {
+            info.local_ipv4 = first.addr();
+            let mut candidates: Vec<_> = wifi.iter().map(ipnet::Ipv4Net::addr).collect();
+            for ip in info.local_ipv4s {
+                if !candidates.contains(&ip) {
+                    candidates.push(ip);
+                }
+            }
+            info.local_ipv4s = candidates;
+        }
+        Some(info)
     }
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn set_wifi_ipv4(&self, mut addresses: Vec<ipnet::Ipv4Net>) {
+        addresses.retain(|address| {
+            !address.addr().is_unspecified()
+                && !address.addr().is_loopback()
+                && !address.addr().is_multicast()
+                && !address.addr().is_broadcast()
+        });
+        addresses.sort_unstable();
+        addresses.dedup();
+        *self.wifi_ipv4.write() = addresses;
+    }
+
+    pub(crate) fn wifi_ipv4(&self) -> Vec<ipnet::Ipv4Net> {
+        self.wifi_ipv4.read().clone()
+    }
+
+    pub(crate) fn lan_diagnostic(
+        &self,
+        peer: Ipv4Addr,
+    ) -> Option<(&'static str, Option<SocketAddr>)> {
+        self.lan_diagnostics.lock().get(&peer).copied()
+    }
+
+    pub(crate) fn record_lan_diagnostic(
+        &self,
+        peer: Ipv4Addr,
+        status: &'static str,
+        endpoint: Option<SocketAddr>,
+    ) {
+        self.lan_diagnostics.lock().insert(peer, (status, endpoint));
+    }
+
     /// 注册 NAT 信息变化回调（同一实例的 clone 共享）
     pub fn set_on_change(&self, f: impl Fn() + Send + Sync + 'static) {
         *self.on_change.lock() = Some(Arc::new(f));
@@ -128,7 +176,7 @@ impl MyNatInfo {
         }
     }
     pub(crate) fn update_local_ipv4(&self, local: NatInfo) {
-        if local.local_ipv4s.is_empty() {
+        if local.local_ipv4s.is_empty() && self.wifi_ipv4.read().is_empty() {
             return;
         }
         let changed = {
@@ -383,6 +431,28 @@ mod tests {
             public_tcp_port: 0,
             stun_mapped_ports: vec![],
         }
+    }
+
+    #[test]
+    fn wifi_address_is_preferred_and_clearing_it_restores_native_candidates() {
+        let nat = MyNatInfo::default();
+        let native = Ipv4Addr::new(10, 1, 2, 3);
+        let wifi = "192.168.60.101/24".parse::<ipnet::Ipv4Net>().unwrap();
+        nat.update_local_ipv4(NatInfo {
+            local_ipv4: native,
+            local_ipv4s: vec![native],
+            local_udp_ports: vec![45123],
+            ..Default::default()
+        });
+        nat.set_wifi_ipv4(vec![wifi]);
+        let info = nat.get().unwrap();
+        assert_eq!(info.local_ipv4, wifi.addr());
+        assert_eq!(
+            info.local_ipv4_addrs()[0],
+            SocketAddr::from((wifi.addr(), 45123))
+        );
+        nat.set_wifi_ipv4(vec![]);
+        assert_eq!(nat.get().unwrap().local_ipv4, native);
     }
 
     #[tokio::test]
