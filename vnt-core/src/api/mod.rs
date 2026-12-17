@@ -69,6 +69,9 @@ impl VntApi {
             .find(|listener| listener.protocol == "UDP" && listener.addr.is_ipv4())
             .map(|listener| listener.addr.port());
         let overlay = state.network.network();
+        state.nat_info.record_punch_event(format_args!(
+            "underlay invalidate={invalidate_paths} wifi={wifi_ipv4:?} overlay={overlay:?} IPv4 UDP port={ipv4_udp_port:?}"
+        ));
         state.nat_info.set_wifi_ipv4(
             wifi_ipv4
                 .into_iter()
@@ -78,6 +81,11 @@ impl VntApi {
         );
         state.punch_backoff.ipv6_candidate_ready(None);
         state.nat_info.underlay_changed();
+        let candidates = state
+            .get_nat_info()
+            .map(|info| info.local_ipv4_addrs())
+            .unwrap_or_default();
+        state.nat_info.record_punch_event(format_args!("local LAN candidates={candidates:?}"));
     }
 
     /// 获取启动配置
@@ -212,6 +220,9 @@ impl VntApi {
     /// 获取当前的nat信息
     pub fn nat_info(&self) -> Option<NatInfo> {
         self.app_state.get_nat_info()
+    }
+    pub fn punch_events(&self) -> Vec<String> {
+        self.app_state.nat_info.punch_events()
     }
     /// Returns the P2P TCP/UDP sockets that are actually bound by this instance.
     pub fn p2p_listen_addrs(&self) -> Vec<TunnelListenAddr> {

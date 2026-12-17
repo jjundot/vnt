@@ -53,11 +53,29 @@ pub struct MyNatInfo {
     udp_stun: Arc<Mutex<UdpStunStatus>>,
     wifi_ipv4: Arc<RwLock<WifiIpv4Candidates>>,
     lan_diagnostics: Arc<Mutex<HashMap<Ipv4Addr, (&'static str, Option<SocketAddr>)>>>,
+    punch_events: Arc<Mutex<std::collections::VecDeque<String>>>,
     underlay_revision: Arc<tokio::sync::watch::Sender<u64>>,
     /// 本机 NAT 信息实际变化时触发（用于压缩打洞退避）
     on_change: Arc<Mutex<Option<NatChangeCallback>>>,
 }
 impl MyNatInfo {
+    pub(crate) fn record_punch_event(&self, event: std::fmt::Arguments<'_>) {
+        if !cfg!(target_os = "android") {
+            return;
+        }
+        const MAX_EVENTS: usize = 120;
+        let mut events = self.punch_events.lock();
+        if events.len() == MAX_EVENTS {
+            events.pop_front();
+        }
+        let timestamp = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+        events.push_back(format!("{timestamp} {event}"));
+    }
+
+    pub(crate) fn punch_events(&self) -> Vec<String> {
+        self.punch_events.lock().iter().cloned().collect()
+    }
+
     pub(crate) fn subscribe_underlay(&self) -> tokio::sync::watch::Receiver<u64> {
         self.underlay_revision.subscribe()
     }
@@ -127,6 +145,7 @@ impl MyNatInfo {
         endpoint: Option<SocketAddr>,
     ) {
         self.lan_diagnostics.lock().insert(peer, (status, endpoint));
+        self.record_punch_event(format_args!("peer={peer} LAN {status} endpoint={endpoint:?}"));
     }
 
     /// 注册 NAT 信息变化回调（同一实例的 clone 共享）

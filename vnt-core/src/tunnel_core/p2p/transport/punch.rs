@@ -310,6 +310,11 @@ impl NatPuncher {
         effective_punch_model(&policy.punch_model, dest_ip, punch_info.punch_model.clone())
     }
     pub(crate) fn lan_route_established(&self, peer: Ipv4Addr, endpoint: SocketAddr, lan: bool) {
+        if !lan {
+            self.local_nat.record_punch_event(format_args!(
+                "peer={peer} direct confirmed endpoint={endpoint}"
+            ));
+        }
         if lan {
             self.local_nat
                 .record_lan_diagnostic(peer, "confirmed", Some(endpoint));
@@ -555,15 +560,28 @@ async fn punch_now(
     if stopped() {
         return Ok(());
     }
+    ctx.local_nat.record_punch_event(format_args!(
+        "peer={dest_ip} punch round IPv6 UDP targets={} IPv6 TCP target={:?} IPv4 UDP targets={} IPv4 TCP targets={}",
+        plan.udp6.len(), plan.tcp6, plan.udp4.len(), plan.tcp4.len()
+    ));
     probe_ipv6(
         !plan.udp6.is_empty(),
         plan.tcp6,
         || {
             for &addr in &plan.udp6 {
-                let _ = puncher.send_to(&buf, addr);
+                let result = puncher.send_to(&buf, addr);
+                ctx.local_nat.record_punch_event(format_args!(
+                    "peer={dest_ip} IPv6 UDP endpoint={addr} result={:?}",
+                    result.as_ref().map_err(std::io::Error::kind)
+                ));
             }
         },
-        |addr| puncher.connect_tcp_punch(Some(buf.clone()), addr, None, Duration::from_secs(3)),
+        |addr| {
+            ctx.local_nat.record_punch_event(format_args!(
+                "peer={dest_ip} IPv6 TCP attempt endpoint={addr}"
+            ));
+            puncher.connect_tcp_punch(Some(buf.clone()), addr, None, Duration::from_secs(3))
+        },
         stopped,
     )
     .await;
@@ -621,13 +639,17 @@ async fn punch_now(
                             .run(|| {
                                 if !stopped() {
                                     let endpoint = SocketAddr::from((ip, port));
-                                    if socket.try_send_to(&buf, endpoint).is_ok() {
-                                        sent = true;
-                                        ctx.local_nat.record_lan_diagnostic(
-                                            dest_ip,
-                                            "udp_sent",
-                                            Some(endpoint),
-                                        );
+                                    match socket.try_send_to(&buf, endpoint) {
+                                        Ok(_) => {
+                                            sent = true;
+                                            ctx.local_nat.record_lan_diagnostic(
+                                                dest_ip, "udp_sent", Some(endpoint),
+                                            );
+                                        }
+                                        Err(error) => ctx.local_nat.record_punch_event(format_args!(
+                                            "peer={dest_ip} LAN UDP endpoint={endpoint} send_failed={:?}",
+                                            error.kind()
+                                        )),
                                     }
                                 }
                             })
@@ -682,6 +704,17 @@ async fn punch_now(
             sent || attempted
         })
         .await;
+    } else if ctx.local_nat.lan_diagnostic(dest_ip).is_none() {
+        let reason = if addresses.remote.is_empty() {
+            "no_peer_lan_address"
+        } else if !punch_model.is_match(PunchPolicy::IPv4Udp)
+            && !punch_model.is_match(PunchPolicy::IPv4Tcp)
+        {
+            "ipv4_blocked_by_policy"
+        } else {
+            "no_compatible_lan_transport"
+        };
+        ctx.local_nat.record_lan_diagnostic(dest_ip, reason, None);
     }
     if stopped() {
         return Ok(());
@@ -702,13 +735,24 @@ async fn punch_now(
         .filter(|s| s.local_addr().is_ok_and(|a| a.is_ipv4()))
         .take(5)
         .collect();
-    let udp = |index: usize, addr: SocketAddr| {
+    ctx.local_nat.record_punch_event(format_args!(
+        "peer={dest_ip} IPv4 public punch sockets={} symmetric port guesses={}",
+        sockets.len(), guesses.len()
+    ));
+    let udp = |index: usize, addr: SocketAddr, log_endpoint: bool| {
         let socket = &sockets[index];
         let payload = &buf;
         let cancelled = &stopped;
         IPV4_PACER.run(move || {
             if !cancelled() {
-                if let Err(err) = socket.try_send_to(payload, addr) {
+                let result = socket.try_send_to(payload, addr);
+                if log_endpoint {
+                    ctx.local_nat.record_punch_event(format_args!(
+                        "peer={dest_ip} IPv4 UDP endpoint={addr} result={:?}",
+                        result.as_ref().map_err(std::io::Error::kind)
+                    ));
+                }
+                if let Err(err) = result {
                     log::debug!("IPv4 punch to {addr} failed: {err}");
                 }
             }
@@ -728,7 +772,7 @@ async fn punch_now(
                     .iter()
                     .any(|ip| addr.ip() == *ip)
             {
-                udp(index, addr).await;
+                udp(index, addr, index == 0).await;
             }
         }
     }
@@ -737,6 +781,9 @@ async fn punch_now(
         if stopped() {
             return Ok(());
         }
+        ctx.local_nat.record_punch_event(format_args!(
+            "peer={dest_ip} IPv4 TCP attempt endpoint={addr}"
+        ));
         puncher
             .connect_tcp_punch(Some(buf.clone()), addr, None, Duration::from_millis(500))
             .await;
@@ -746,7 +793,7 @@ async fn punch_now(
             if stopped() {
                 return Ok(());
             }
-            udp(i % sockets.len(), addr).await;
+            udp(i % sockets.len(), addr, false).await;
         }
     }
     Ok(())
