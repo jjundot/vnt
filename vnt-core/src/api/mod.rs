@@ -63,7 +63,13 @@ impl VntApi {
                 );
             }
         }
-        state.nat_info.set_wifi_ipv4(wifi_ipv4);
+        let overlay = state.network.network();
+        state.nat_info.set_wifi_ipv4(
+            wifi_ipv4
+                .into_iter()
+                .filter(|candidate| !overlay.is_some_and(|net| net.contains(&candidate.addr())))
+                .collect(),
+        );
         state.punch_backoff.ipv6_candidate_ready(None);
         state.nat_info.underlay_changed();
     }
