@@ -412,26 +412,23 @@ pub(crate) fn cleanup_stale_policy_routes() -> io::Result<usize> {
         }
     }
 
-    let table = command(&["route", "show", "table", TABLE])?;
-    if table.status.success() && !table.stdout.iter().all(u8::is_ascii_whitespace) {
-        let line_count = String::from_utf8_lossy(&table.stdout)
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .count();
+    let table = read_policy_table()?;
+    let line_count = table.lines().filter(|line| !line.trim().is_empty()).count();
+    if line_count != 0 {
         flush_table()?;
-        cleaned += line_count.max(1);
+        cleaned += line_count;
     }
     Ok(cleaned)
 }
 
 fn flush_table() -> io::Result<()> {
-    let output = command(&["route", "flush", "table", TABLE])?;
-    if output.status.success()
-        || String::from_utf8_lossy(&output.stderr).contains("FIB table does not exist")
-    {
+    let args = ["route", "flush", "table", TABLE];
+    let output = command(&args)?;
+    // A failed flush is harmless only if a fresh dump confirms no routes remain.
+    if output.status.success() || read_policy_table().is_ok_and(|table| table.is_empty()) {
         return Ok(());
     }
-    Err(command_error(&["route", "flush", "table", TABLE], &output))
+    Err(command_error(&args, &output))
 }
 
 fn run_batch(lines: &[String]) -> io::Result<()> {
@@ -532,7 +529,8 @@ fn classify_policy_resources(rules_output: &str, table_output: &str) -> PolicyRe
         saw_table_entry = true;
         // An active VNT instance always has a `default ... dev <tun>` route in table 40226.
         // Only `throw` routes survive a SIGKILL/crash after the TUN interface disappears.
-        if !trimmed.starts_with("throw ") {
+        // ip -N prints the Linux RTN_THROW route type as 9.
+        if !matches!(trimmed.split_ascii_whitespace().next(), Some("throw" | "9")) {
             return PolicyResourceState::Conflict;
         }
     }
@@ -544,18 +542,25 @@ fn classify_policy_resources(rules_output: &str, table_output: &str) -> PolicyRe
     }
 }
 
+fn policy_table_entries(dump: &str) -> impl Iterator<Item = &str> {
+    dump.lines().filter(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        fields.find(|field| *field == "table").is_some() && fields.next() == Some(TABLE)
+    })
+}
+
+fn read_policy_table() -> io::Result<String> {
+    let dump = run(&["-N", "route", "show", "table", "all"])?;
+    Ok(policy_table_entries(&String::from_utf8_lossy(&dump.stdout))
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
 fn inspect_policy_resources() -> io::Result<PolicyResourceState> {
     let rules = run(&["rule", "show"])?;
     let rules = String::from_utf8_lossy(&rules.stdout);
-    let table = command(&["route", "show", "table", TABLE])?;
-    let table_text = if table.status.success() {
-        String::from_utf8_lossy(&table.stdout).into_owned()
-    } else if String::from_utf8_lossy(&table.stderr).contains("FIB table does not exist") {
-        String::new()
-    } else {
-        return Err(command_error(&["route", "show", "table", TABLE], &table));
-    };
-    Ok(classify_policy_resources(&rules, &table_text))
+    let table = read_policy_table()?;
+    Ok(classify_policy_resources(&rules, &table))
 }
 
 fn reclaim_stale_or_check_policy_resources() -> io::Result<()> {
@@ -630,6 +635,28 @@ mod tests {
     use crate::system_subnet_routes::prepare;
     use rustp2p_core::socket::bind_udp;
     use std::net::UdpSocket;
+
+    #[test]
+    fn numeric_route_dump_filters_exact_table_and_keeps_conflict_detection() {
+        let unrelated = "default via 192.168.1.1 dev wan\n2 127.0.0.1 dev lo table 255\ndefault dev tun0 table 402260";
+        assert_eq!(policy_table_entries(unrelated).count(), 0);
+
+        let stale = "9 223.5.5.0/24 table 40226";
+        let active = "default via 192.168.226.69 dev tun0 table 40226";
+        let dump = format!("{unrelated}\n{stale}\n{active}");
+        assert_eq!(
+            policy_table_entries(&dump).collect::<Vec<_>>(),
+            [stale, active]
+        );
+        assert_eq!(
+            classify_policy_resources("", stale),
+            PolicyResourceState::StaleVntLeftover
+        );
+        assert_eq!(
+            classify_policy_resources("", active),
+            PolicyResourceState::Conflict
+        );
+    }
 
     fn ip(args: &[&str]) -> String {
         String::from_utf8(run(args).unwrap().stdout).unwrap()
