@@ -284,9 +284,6 @@ impl P2pInboundHandler {
             peer_map: config.peer_map,
         }
     }
-    fn network_contains(&self, ip: &Ipv4Addr) -> bool {
-        self.network_route.network_contains(ip)
-    }
     pub async fn next_handle(
         &self,
         buf: TransmissionBytes,
@@ -633,7 +630,7 @@ impl P2pInboundHandler {
                     return Ok(());
                 }
                 if let IpAddr::V4(ip) = route_key.peer_addr().ip()
-                    && self.network_contains(&ip)
+                    && self.network_route.network.contains(&ip)
                 {
                     log::info!("===========loop PunchReq {route_key:?} {:?}", ctx.src_ip);
                     return Ok(());
@@ -680,7 +677,7 @@ impl P2pInboundHandler {
                     return Ok(());
                 }
                 if let IpAddr::V4(ip) = route_key.peer_addr().ip()
-                    && self.network_contains(&ip)
+                    && self.network_route.network.contains(&ip)
                 {
                     log::info!("===========loop PunchRes {route_key:?} {:?}", ctx.src_ip);
                     return Ok(());

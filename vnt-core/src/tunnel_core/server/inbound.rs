@@ -120,19 +120,9 @@ impl ServerTurnInboundHandler {
             last_unverified_push_log: Arc::new(AtomicI64::new(0)),
         }
     }
-    fn network_contains(&self, ip: &Ipv4Addr) -> bool {
-        self.network_route.network_contains(ip)
-    }
-    fn filter_ip(&self, mut info: NatInfo) -> NatInfo {
-        if self.network_contains(&info.local_ipv4) {
-            info.local_ipv4 = Ipv4Addr::UNSPECIFIED;
-        }
-        info.local_ipv4s.retain(|ip| !self.network_contains(ip));
-        info
-    }
     fn get_punch_info(&self, target: Ipv4Addr) -> Option<PunchInfo> {
         self.nat_info.get().map(|info| PunchInfo {
-            nat_info: self.filter_ip(info),
+            nat_info: self.network_route.network.filter_punch_candidates(info),
             punch_model: punch_model_for(&self.policy.load().punch_model, &target),
         })
     }
@@ -614,6 +604,30 @@ mod tests {
         packet.set_destination(destination);
         drop(packet);
         bytes
+    }
+
+    #[test]
+    fn punch_candidates_keep_wifi_ipv4_with_a_vnt_default_route() {
+        let virtual_ip = Ipv4Addr::new(10, 26, 0, 8);
+        let wifi = Ipv4Addr::new(192, 168, 195, 148);
+        let network_addr = SharedNetworkAddr::default();
+        network_addr.set(network(virtual_ip));
+        let subnet_routes = crate::nat::SubnetExternalRoute::new(vec![
+            "0.0.0.0/0,10.26.0.9".parse().unwrap(),
+        ]);
+        subnet_routes.apply_routes(subnet_routes.all_route());
+        let network_route = NetworkRoute::new(network_addr, subnet_routes);
+        assert!(network_route.subnet_route.route(&wifi).is_some());
+        assert!(!network_route.network.contains(&wifi));
+        assert!(network_route.network.contains(&virtual_ip));
+
+        let info = network_route.network.filter_punch_candidates(NatInfo {
+            local_ipv4: wifi,
+            local_ipv4s: vec![wifi, virtual_ip],
+            local_udp_ports: vec![42581],
+            ..NatInfo::default()
+        });
+        assert_eq!(info.local_ipv4_addrs(), vec![(wifi, 42581).into()]);
     }
 
     #[test]

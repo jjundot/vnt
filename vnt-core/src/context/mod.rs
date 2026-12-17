@@ -329,6 +329,20 @@ impl SharedNetworkAddr {
     pub fn network(&self) -> Option<Ipv4Net> {
         self.inner.lock().as_ref().map(|v| v.network())
     }
+    pub(crate) fn contains(&self, ip: &Ipv4Addr) -> bool {
+        self.network().is_some_and(|network| network.contains(ip))
+    }
+    pub(crate) fn filter_punch_candidates(&self, mut info: NatInfo) -> NatInfo {
+        // Forwarding rules can cover physical LANs, including via a default route.
+        // Only the virtual subnet identifies an endpoint that would loop into VNT.
+        let overlay = self.network();
+        let in_overlay = |ip: &Ipv4Addr| overlay.is_some_and(|network| network.contains(ip));
+        if in_overlay(&info.local_ipv4) {
+            info.local_ipv4 = Ipv4Addr::UNSPECIFIED;
+        }
+        info.local_ipv4s.retain(|ip| !in_overlay(ip));
+        info
+    }
     pub fn ip(&self) -> Option<Ipv4Addr> {
         self.inner.lock().map(|v| v.ip)
     }
@@ -388,15 +402,6 @@ impl NetworkRoute {
         }
     }
 
-    /// 检查 IP 是否在本地网络或子网路由中
-    pub fn network_contains(&self, ip: &Ipv4Addr) -> bool {
-        if let Some(network) = self.network.network()
-            && network.contains(ip)
-        {
-            return true;
-        }
-        self.subnet_route.route(ip).is_some()
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1166,20 +1171,8 @@ impl AppState {
         self.p2p_listen_addrs.lock().clear();
     }
 
-    fn network(&self) -> Option<Ipv4Net> {
-        self.network.network()
-    }
     pub fn get_network(&self) -> Option<NetworkAddr> {
         self.network.get()
-    }
-    fn network_contains(&self, ip: &Ipv4Addr) -> bool {
-        let Some(network) = self.network() else {
-            return false;
-        };
-        if network.contains(ip) {
-            return true;
-        }
-        self.subnet_route.route(ip).is_some()
     }
     pub fn client_ips(&self) -> Vec<ClientSimpleInfo> {
         self.server_info_collection.client_ips()
@@ -1357,18 +1350,13 @@ impl AppState {
             .map(|config| punch_model_for(&config.punch_model, &target))
             .unwrap_or_else(rustp2p_core::punch::PunchPolicySet::all);
         self.nat_info.get().map(|info| PunchInfo {
-            nat_info: self.filter_ip(info),
+            nat_info: self.network.filter_punch_candidates(info),
             punch_model,
         })
     }
     pub fn get_nat_info(&self) -> Option<NatInfo> {
-        self.nat_info.get().map(|info| self.filter_ip(info))
-    }
-    pub fn filter_ip(&self, mut info: NatInfo) -> NatInfo {
-        if self.network_contains(&info.local_ipv4) {
-            info.local_ipv4 = Ipv4Addr::UNSPECIFIED;
-        }
-        info.local_ipv4s.retain(|ip| !self.network_contains(ip));
-        info
+        self.nat_info
+            .get()
+            .map(|info| self.network.filter_punch_candidates(info))
     }
 }
