@@ -28,6 +28,7 @@ export const emptyFormData = () => ({
   fec: false,
   compress: false,
   no_punch: false,
+  allow_client_relay: true,
   no_broadcast: false,
   allow_ikev2: false,
   allow_wireguard: false,
@@ -225,6 +226,9 @@ server = ["tcp://1.2.3.4:29872"]
 
 # 是否关闭 P2P 打洞 (默认 false,设置为true时关闭)
 # no_punch = false
+
+# 是否允许为其他 VNT 客户端中继流量（默认开启）
+# allow_client_relay = true
 
 # 是否关闭 IPv4 广播和组播转发 (默认 false，即开启)
 # no_broadcast = false

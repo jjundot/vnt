@@ -708,6 +708,15 @@ const sectionChevronClass = (expanded) =>
                   </div>
                   <input v-model="formData.no_punch" type="checkbox" :class="checkboxClass" />
                 </label>
+                <label :class="toggleLabelClass">
+                  <div class="flex-1">
+                    <div class="flex items-center text-sm font-medium text-slate-800 dark:text-white">
+                      允许作为客户端中继 <ConfigHelp :help="configHelp.allow_client_relay" />
+                    </div>
+                    <div class="text-xs text-slate-400 mt-0.5">允许其他 VNT 设备经本机转发流量</div>
+                  </div>
+                  <input v-model="formData.allow_client_relay" type="checkbox" :class="checkboxClass" />
+                </label>
               </div>
             </div>
           </div>
@@ -1611,6 +1620,18 @@ const sectionChevronClass = (expanded) =>
                 配置名称 <ConfigHelp :help="configHelp.config_name" />
               </label>
               <input v-model="formData.config_name" type="text" placeholder="例如: 我的VPN配置" class="input" />
+            </div>
+
+            <div class="mb-5">
+              <label :class="toggleLabelClass">
+              <div class="flex-1">
+                <div class="flex items-center text-sm font-medium text-slate-800 dark:text-white">
+                  允许作为客户端中继 <ConfigHelp :help="configHelp.allow_client_relay" />
+                </div>
+                <div class="text-xs text-slate-400 mt-0.5">允许其他 VNT 设备经本机转发流量</div>
+              </div>
+              <input v-model="formData.allow_client_relay" type="checkbox" :class="checkboxClass" />
+            </label>
             </div>
 
             <label class="mb-2 flex items-center text-sm font-medium text-slate-600 dark:text-slate-300">

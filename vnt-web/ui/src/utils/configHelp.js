@@ -169,6 +169,12 @@ export const configHelp = {
     usage: "开启后普通节点间流量主要通过服务器中继；显式配置的可直连节点地址仍会尝试直连。适用于严格防火墙或希望固定链路的环境。",
     format: "开关；默认关闭，即允许 P2P 打洞。",
   },
+  allow_client_relay: {
+    param: "allow_client_relay / --allow-client-relay",
+    summary: "允许其他 VNT 设备经本机转发流量。",
+    usage: "保存并重新连接后生效。关闭时，本机仍可使用其他设备或服务器中继。",
+    format: "开关；默认开启。",
+  },
   no_broadcast: {
     param: "no_broadcast",
     summary: "停止把本机发出的 IPv4 广播和组播转发到虚拟网络。",
