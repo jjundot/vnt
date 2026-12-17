@@ -544,6 +544,8 @@ pub struct Config {
     pub ip: Option<VirtualIp>,
     pub password: Option<String>,
     pub no_punch: bool,
+    /// Whether this client forwards traffic for other VNT clients.
+    pub allow_client_relay: Option<bool>,
     pub no_broadcast: bool,
     /// 允许与由服务端终结的 IKEv2/IPsec 客户端互通。
     pub allow_ikev2: bool,
@@ -779,6 +781,9 @@ impl Config {
         insert_string_array(&mut table, "port_mapping", &self.port_mapping);
         insert_string_array(&mut table, "udp_stun", &self.udp_stun);
         insert_string_array(&mut table, "tcp_stun", &self.tcp_stun);
+        if let Some(value) = self.allow_client_relay {
+            table.insert("allow_client_relay".into(), value.into());
+        }
         for (key, value) in [
             ("no_punch", self.no_punch),
             ("no_broadcast", self.no_broadcast),

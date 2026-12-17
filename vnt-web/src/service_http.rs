@@ -526,6 +526,7 @@ pub struct StartConfig {
     pub password: Option<String>,
     #[serde(default)]
     pub no_punch: bool,
+    pub allow_client_relay: Option<bool>,
     #[serde(default)]
     pub no_broadcast: bool,
     #[serde(default)]
@@ -2775,6 +2776,7 @@ fn convert_config(cfg: StartConfig) -> anyhow::Result<CoreConfig> {
         network_code: cfg.network_code,
         ip: cfg.ip,
         no_punch: cfg.no_punch,
+        allow_client_relay: cfg.allow_client_relay,
         no_broadcast: cfg.no_broadcast,
         allow_ikev2: cfg.allow_ikev2,
         allow_wireguard: cfg.allow_wireguard,
@@ -3466,6 +3468,7 @@ config_name = "local-label"
             ip: Some("10.26.0.2/24".parse().unwrap()),
             password: None,
             no_punch: false,
+            allow_client_relay: None,
             no_broadcast: false,
             allow_ikev2: false,
             allow_wireguard: false,

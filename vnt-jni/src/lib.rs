@@ -872,6 +872,7 @@ pub extern "system" fn Java_com_vnt_VntApi_nativeGetClientList<'local>(
                         "direct": direct,
                         "route_protocol": route_protocol,
                         "route_metric": route_metric,
+                        "relay_next_hop": route.as_ref().and_then(|route| api.relay_next_hop(route)).map(|ip| ip.to_string()),
                         "direct_endpoint": route.filter(|_| direct).map(|route| route.route_key().peer_addr().to_string()),
                         "lan_udp_candidates": lan_candidates,
                         "lan_probe": lan_probe,
@@ -1446,6 +1447,8 @@ fn parse_config_from_json(json_str: &str, managed: bool) -> anyhow::Result<Confi
         #[serde(default)]
         no_punch: bool,
         #[serde(default)]
+        allow_client_relay: Option<bool>,
+        #[serde(default)]
         no_broadcast: bool,
         #[serde(default)]
         allow_ikev2: bool,
@@ -1681,6 +1684,7 @@ fn parse_config_from_json(json_str: &str, managed: bool) -> anyhow::Result<Confi
         network_code: cfg.network_code,
         ip: cfg.ip,
         no_punch: cfg.no_punch,
+        allow_client_relay: cfg.allow_client_relay,
         no_broadcast: cfg.no_broadcast,
         allow_ikev2: cfg.allow_ikev2,
         allow_wireguard: cfg.allow_wireguard,

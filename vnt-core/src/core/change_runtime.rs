@@ -189,6 +189,7 @@ impl NetworkManager {
         self.config.rtx = change.config.rtx;
         self.config.fec = change.config.fec;
         self.config.no_punch = change.config.no_punch;
+        self.config.allow_client_relay = change.config.allow_client_relay;
         self.config.no_nat = change.config.no_nat;
         self.config.no_broadcast = change.config.no_broadcast;
         self.config.auto_sync_subnet = change.config.auto_sync_subnet;
@@ -715,6 +716,7 @@ fn policy_fields_differ(current: &Config, target: &Config) -> bool {
         || current.rtx != target.rtx
         || current.fec != target.fec
         || current.no_punch != target.no_punch
+        || current.allow_client_relay != target.allow_client_relay
         || current.no_nat != target.no_nat
         || current.no_broadcast != target.no_broadcast
         || current.auto_sync_subnet != target.auto_sync_subnet
@@ -805,6 +807,10 @@ mod tests {
 
         let mut target = current.clone();
         target.no_punch = true;
+        assert!(policy_fields_differ(&current, &target));
+
+        let mut target = current.clone();
+        target.allow_client_relay = Some(false);
         assert!(policy_fields_differ(&current, &target));
 
         let mut target = current.clone();

@@ -390,6 +390,7 @@ impl NetworkManager {
                 basic_outbound.clone(),
                 app_state.route_table.clone(),
                 node_identity.clone(),
+                runtime_policy.clone(),
             ));
         }
         {

@@ -26,6 +26,7 @@ pub(crate) struct RuntimePolicy {
     pub allow_mapping: bool,
     pub allow_reverse_proxy: bool,
     pub no_punch: bool,
+    pub allow_client_relay: bool,
     pub no_nat: bool,
     #[cfg(feature = "quic")]
     pub rtx: bool,
@@ -58,6 +59,9 @@ impl RuntimePolicy {
             allow_mapping: config.allow_port_mapping,
             allow_reverse_proxy: config.allow_reverse_proxy,
             no_punch: config.no_punch,
+            allow_client_relay: config
+                .allow_client_relay
+                .unwrap_or(!cfg!(target_os = "android")),
             no_nat: config.no_nat,
             #[cfg(feature = "quic")]
             rtx: config.rtx,

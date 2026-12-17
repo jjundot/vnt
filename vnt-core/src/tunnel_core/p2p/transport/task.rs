@@ -203,6 +203,7 @@ pub(crate) async fn node_announcement_task(
     outbound: BasicOutbound,
     route_table: RouteTable,
     identity: SharedNodeIdentity,
+    policy: RuntimePolicyStore,
 ) {
     loop {
         tokio::select! {
@@ -215,7 +216,11 @@ pub(crate) async fn node_announcement_task(
         let identity = identity.get();
         let payload = NodeAnnouncement {
             identity: identity.with_ip(ip),
-            direct_peer_ips: sample_direct_peer_ips(route_table.direct_peer_ips()),
+            direct_peer_ips: if policy.load().allow_client_relay {
+                sample_direct_peer_ips(route_table.direct_peer_ips())
+            } else {
+                Vec::new()
+            },
         }
         .encode();
         let packet = (|| -> anyhow::Result<_> {

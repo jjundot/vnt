@@ -104,6 +104,13 @@ impl VntApi {
     pub fn find_route(&self, ip: &Ipv4Addr) -> Option<Route> {
         self.app_state.route_table.get_route_by_id(ip).ok()
     }
+    /// Virtual IP of the immediate peer forwarding this non-direct route.
+    pub fn relay_next_hop(&self, route: &Route) -> Option<Ipv4Addr> {
+        if route.metric() == 1 {
+            return None;
+        }
+        self.app_state.route_table.route_owner(&route.route_key())
+    }
     pub fn get_rtt(&self, ip: &Ipv4Addr) -> Option<u32> {
         if let Some(route) = self.find_route(ip) {
             Some(route.rtt())

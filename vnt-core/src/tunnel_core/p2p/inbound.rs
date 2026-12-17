@@ -340,7 +340,8 @@ impl P2pInboundHandler {
                 return Ok(());
             }
             // 帮忙转发数据包
-            if ttl >= 1
+            if self.policy.load().allow_client_relay
+                && ttl >= 1
                 && self
                     .basic_outbound
                     .try_send_raw(net, dest_ip, net_packet, Some(&route_key))
@@ -860,7 +861,7 @@ impl P2pInboundHandler {
             && self
                 .basic_outbound
                 .broadcast_first_delivery(source, inner.seq());
-        if remaining.is_empty() {
+        if remaining.is_empty() || !self.policy.load().allow_client_relay {
             if deliver_local {
                 // BytesMut::clone performs a full packet copy. Local-only
                 // delivery can consume the received packet directly.

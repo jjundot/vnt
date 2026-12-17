@@ -37,6 +37,7 @@ pub struct FileConfig {
     pub network_code: Option<String>,
     pub ip: Option<VirtualIp>,
     pub no_punch: Option<bool>,
+    pub allow_client_relay: Option<bool>,
     pub no_broadcast: Option<bool>,
     pub allow_ikev2: Option<bool>,
     pub allow_wireguard: Option<bool>,
@@ -138,6 +139,7 @@ impl FileConfig {
             network_code,
             ip,
             no_punch,
+            allow_client_relay,
             no_broadcast,
             allow_ikev2,
             allow_wireguard,
@@ -357,6 +359,9 @@ pub struct Args {
     /// 关闭自动 P2P 打洞；显式 peer-address 仍可直连
     #[clap(long)]
     pub no_punch: bool,
+    /// 是否为其他 VNT 客户端中继流量
+    #[clap(long, action = clap::ArgAction::Set)]
+    pub allow_client_relay: Option<bool>,
     /// UDP 打洞使用的 STUN 服务器，可重复指定；未指定端口的域名默认使用 3478
     #[clap(long, value_name = "SERVER")]
     pub udp_stun: Option<Vec<String>>,
@@ -535,6 +540,7 @@ fn build_from_args_and_file(args: Args, file: FileConfig) -> anyhow::Result<(Con
         network_code,
         ip: args.ip.or(file.ip),
         no_punch: args.no_punch || file.no_punch.unwrap_or(false),
+        allow_client_relay: args.allow_client_relay.or(file.allow_client_relay),
         no_broadcast: args.no_broadcast || file.no_broadcast.unwrap_or(false),
         allow_ikev2: args.allow_ikev2 || file.allow_ikev2.unwrap_or(false),
         allow_wireguard: args.allow_wireguard || file.allow_wireguard.unwrap_or(false),
@@ -652,6 +658,7 @@ fn build_from_args_only(args: Args) -> anyhow::Result<(Config, CtrlConfig)> {
             .ok_or_else(|| anyhow!("network_code is required"))?,
         ip: args.ip,
         no_punch: args.no_punch,
+        allow_client_relay: args.allow_client_relay,
         no_broadcast: args.no_broadcast,
         allow_ikev2: args.allow_ikev2,
         allow_wireguard: args.allow_wireguard,
@@ -734,6 +741,7 @@ fn build_from_file_only(file: FileConfig) -> anyhow::Result<(Config, CtrlConfig)
             .ok_or_else(|| anyhow!("network_code is required"))?,
         ip: file.ip,
         no_punch: file.no_punch.unwrap_or(false),
+        allow_client_relay: file.allow_client_relay,
         no_broadcast: file.no_broadcast.unwrap_or(false),
         allow_ikev2: file.allow_ikev2.unwrap_or(false),
         allow_wireguard: file.allow_wireguard.unwrap_or(false),
@@ -915,6 +923,8 @@ server = ["{example_protocol}://1.2.3.4:29872"]
 
 # 是否关闭自动 P2P 打洞 (默认 false；显式 peer_address 仍可直连)
 # no_punch = false
+# 是否为其他 VNT 客户端中继流量，非 Android 平台默认开启
+# allow_client_relay = true
 
 # 是否关闭 IPv4 广播和组播转发 (默认 false，即开启)
 # no_broadcast = false

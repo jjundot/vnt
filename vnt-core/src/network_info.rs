@@ -75,7 +75,7 @@ pub fn merge_present_config(
     overlay!("no_broadcast", no_broadcast);
     overlay!("auto_sync_subnet", auto_sync_subnet);
     overlay!("allow_port_mapping", allow_port_mapping);
-    // Reverse proxy permission is owned by the local client configuration.
+    // Client relay and reverse proxy permissions are owned by the local client configuration.
     overlay!("allow_ikev2", allow_ikev2);
     overlay!("allow_wireguard", allow_wireguard);
     overlay!("udp_stun", udp_stun);
