@@ -17,13 +17,13 @@ mod linux_default;
 pub(crate) mod windows_default;
 #[cfg(target_os = "linux")]
 pub(crate) use linux_default::TRANSPORT_MARK;
-#[cfg(any(not(target_os = "linux"), feature = "route-manager"))]
+#[cfg(not(target_os = "linux"))]
 use route_manager::{Route, RouteManager};
 
-#[cfg(all(target_os = "linux", not(feature = "route-manager")))]
-mod ip_command;
-#[cfg(all(target_os = "linux", not(feature = "route-manager")))]
-use ip_command::{Route, SystemRouteBackend};
+#[cfg(target_os = "linux")]
+mod linux_netlink;
+#[cfg(target_os = "linux")]
+use linux_netlink::{Route, SystemRouteBackend};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SystemRoutePlan {
@@ -251,6 +251,13 @@ impl SystemRouteReconciler {
         #[cfg(not(any(target_os = "linux", windows)))]
         let default_installed_count = 0usize;
 
+        #[cfg(target_os = "linux")]
+        let default_gateway = default_gateway.filter(|_| self.default_route.is_some());
+        #[cfg(target_os = "linux")]
+        if default_gateway.is_none() {
+            dns_routed_via_tunnel.retain(|ip| !forced_dns_cidrs.iter().any(|net| net.contains(ip)));
+        }
+
         let mode = if default_gateway.is_some() {
             if direct_count > 0 {
                 "split-direct"
@@ -310,18 +317,12 @@ impl SystemRouteReconciler {
         };
 
         if let Some(route) = &mut self.default_route {
-            if route.gateway() != gateway
-                && let Err(error) = route.replace_gateway(gateway)
+            if let Err(error) =
+                route.update(gateway, &effective_direct, forced_dns_cidrs, &client_policy)
             {
                 log::error!("cannot update VNT default route: {error}");
             }
-            if let Err(error) = route.reconcile_split(&effective_direct, forced_dns_cidrs) {
-                log::error!("cannot reconcile VNT Linux split routes: {error}");
-            }
-            if let Err(error) = route.reconcile_client_policy(&client_policy) {
-                log::error!("cannot reconcile VNT Linux LAN client policy rules: {error}");
-            }
-            return effective_direct.len();
+            return route.direct_count();
         }
 
         let Some(active) = &self.transport_route_active else {
@@ -333,14 +334,14 @@ impl SystemRouteReconciler {
         // Resolve bootstrap traffic through its protected sockets even if it
         // starts concurrently with installation of the OS default route.
         active.store(true, Ordering::Release);
-        match linux_default::DefaultRoute::install(gateway, self.inner.if_index) {
-            Ok(mut route) => {
-                if let Err(error) = route.reconcile_split(&effective_direct, forced_dns_cidrs) {
-                    log::error!("cannot install VNT Linux split routes: {error}");
-                }
-                if let Err(error) = route.reconcile_client_policy(&client_policy) {
-                    log::error!("cannot install VNT Linux LAN client policy rules: {error}");
-                }
+        match linux_default::DefaultRoute::install(
+            gateway,
+            self.inner.if_index,
+            &effective_direct,
+            forced_dns_cidrs,
+            &client_policy,
+        ) {
+            Ok(route) => {
                 self.default_route = Some(route);
                 effective_direct.len()
             }
@@ -477,7 +478,9 @@ fn compute_effective_direct_cidrs(
     }
     let base = cidr_set::cidrs_to_intervals(direct_cidrs.iter().copied());
     let mut exclude = Vec::with_capacity(
-        forced_dns_cidrs.len() + explicit_tunnel_routes.len() + usize::from(virtual_network.is_some()),
+        forced_dns_cidrs.len()
+            + explicit_tunnel_routes.len()
+            + usize::from(virtual_network.is_some()),
     );
     exclude.extend_from_slice(forced_dns_cidrs);
     for route in explicit_tunnel_routes {
@@ -507,17 +510,17 @@ pub(crate) trait RouteBackend {
     fn contains(&mut self, route: &Route) -> std::io::Result<bool>;
 }
 
-#[cfg(any(not(target_os = "linux"), feature = "route-manager"))]
+#[cfg(not(target_os = "linux"))]
 pub(crate) struct SystemRouteBackend(RouteManager);
 
-#[cfg(any(not(target_os = "linux"), feature = "route-manager"))]
+#[cfg(not(target_os = "linux"))]
 impl SystemRouteBackend {
     fn new() -> std::io::Result<Self> {
         Ok(Self(RouteManager::new()?))
     }
 }
 
-#[cfg(any(not(target_os = "linux"), feature = "route-manager"))]
+#[cfg(not(target_os = "linux"))]
 impl RouteBackend for SystemRouteBackend {
     fn contains(&mut self, route: &Route) -> std::io::Result<bool> {
         Ok(self.0.list()?.iter().any(|existing| {
@@ -789,17 +792,13 @@ mod tests {
         let vnet = Some("10.26.0.0/24".parse().unwrap());
         let explicit = vec![input("8.8.8.8/32", [10, 26, 0, 5])];
         let dns = vec![
-            Ipv4Addr::new(10, 26, 0, 3),   // overlay IP -> already on TUN
-            Ipv4Addr::new(8, 8, 8, 8),     // explicit exit 10.26.0.5 -> must not be forced to default
-            Ipv4Addr::new(1, 1, 1, 1),     // no explicit route -> force to default exit
-            Ipv4Addr::new(223, 5, 5, 5),   // inside geoip:cn, no explicit route -> force to default exit
+            Ipv4Addr::new(10, 26, 0, 3), // overlay IP -> already on TUN
+            Ipv4Addr::new(8, 8, 8, 8),   // explicit exit 10.26.0.5 -> must not be forced to default
+            Ipv4Addr::new(1, 1, 1, 1),   // no explicit route -> force to default exit
+            Ipv4Addr::new(223, 5, 5, 5), // inside geoip:cn, no explicit route -> force to default exit
         ];
-        let forced = select_default_exit_dns_cidrs(
-            &dns,
-            vnet,
-            &explicit,
-            Some(Ipv4Addr::new(10, 26, 0, 2)),
-        );
+        let forced =
+            select_default_exit_dns_cidrs(&dns, vnet, &explicit, Some(Ipv4Addr::new(10, 26, 0, 2)));
         assert_eq!(
             forced,
             vec![
