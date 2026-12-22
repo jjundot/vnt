@@ -24,7 +24,9 @@ pub(crate) fn apply_interface_dns(alias: &str, servers: &[Ipv4Addr]) -> anyhow::
         if alias.trim().is_empty() {
             anyhow::bail!("虚拟网卡名为空，无法设置接口 DNS");
         }
-        apply_interface_dns_windows(alias, servers)
+        crate::system_subnet_routes::windows_default::blocking_network_change(|| {
+            apply_interface_dns_windows(alias, servers)
+        })
     }
     #[cfg(target_os = "linux")]
     {
@@ -55,24 +57,41 @@ pub fn cleanup_stale_dns() -> anyhow::Result<bool> {
 
 #[cfg(windows)]
 fn apply_interface_dns_windows(alias: &str, servers: &[Ipv4Addr]) -> anyhow::Result<()> {
-    use std::process::Command;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
 
-    let run = |args: &[&str]| -> anyhow::Result<()> {
-        let output = Command::new("netsh")
+    // Never let a stuck network utility pin the device and route locks.
+    let command = |program: &str, args: &[&str], seconds: u64| -> anyhow::Result<()> {
+        let mut child = Command::new(program)
             .args(args)
-            .output()
-            .map_err(|error| anyhow::anyhow!("执行 netsh 失败: {error}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            anyhow::bail!("netsh {args:?} 失败: {stdout}{stderr}");
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        loop {
+            if let Some(status) = child.try_wait()? {
+                anyhow::ensure!(status.success(), "{program} {args:?} 失败: {status}");
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                child.kill()?;
+                child.wait()?;
+                anyhow::bail!("{program} {args:?} 超时 ({seconds}s)");
+            }
+            std::thread::sleep(Duration::from_millis(25));
         }
-        Ok(())
+    };
+    let run = |args: &[&str]| command("netsh", args, 5);
+    let flush = || {
+        if let Err(error) = command("ipconfig", &["/flushdns"], 2) {
+            log::warn!("刷新 DNS 缓存失败: {error:#}");
+        }
     };
 
     if servers.is_empty() {
         run(&["interface", "ip", "set", "dns", alias, "dhcp"])?;
-        let _ = Command::new("ipconfig").arg("/flushdns").output();
+        flush();
         return Ok(());
     }
     run(&[
@@ -98,7 +117,7 @@ fn apply_interface_dns_windows(alias: &str, servers: &[Ipv4Addr]) -> anyhow::Res
             "validate=no",
         ])?;
     }
-    let _ = Command::new("ipconfig").arg("/flushdns").output();
+    flush();
     Ok(())
 }
 

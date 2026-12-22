@@ -125,6 +125,8 @@ pub async fn init_tunnel(
             crate::system_subnet_routes::windows_default::maintain_p2p_egress(
                 puncher.clone(),
                 interface,
+                app_state.nat_info.clone(),
+                app_state.punch_backoff.clone(),
             ),
         );
     }

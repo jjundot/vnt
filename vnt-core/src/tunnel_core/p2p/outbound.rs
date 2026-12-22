@@ -64,13 +64,18 @@ impl P2pOutbound {
     //         .await?;
     //     Ok(())
     // }
-    pub async fn send_raw_to(
+    pub fn try_send_raw_to(
         &self,
         buf: NetPacket<Bytes>,
         route_key: &RouteKey,
-    ) -> anyhow::Result<()> {
-        self.tunnel(route_key)?.send(buf.into_buffer()).await?;
-        Ok(())
+    ) -> std::io::Result<()> {
+        let tunnel = self
+            .tunnels
+            .read()
+            .get(route_key)
+            .cloned()
+            .ok_or_else(|| std::io::Error::other(format!("tunnel not found for {route_key}")))?;
+        tunnel.try_send(buf.into_buffer())
     }
     pub async fn send_to(
         &self,
@@ -81,6 +86,16 @@ impl P2pOutbound {
         self.tunnel(route_key)?
             .send(buf.into_buffer().into_bytes().freeze())
             .await?;
+        Ok(())
+    }
+    pub fn try_send_to(
+        &self,
+        mut buf: NetPacket<TransmissionBytes>,
+        route_key: &RouteKey,
+    ) -> anyhow::Result<()> {
+        self.packet_crypto.encrypt_in_place(&mut buf)?;
+        self.tunnel(route_key)?
+            .try_send(buf.into_buffer().into_bytes().freeze())?;
         Ok(())
     }
 

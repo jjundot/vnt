@@ -13,10 +13,12 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
 pub(crate) fn automatic_interface() -> io::Result<LocalInterface> {
-    let index = select_interface(None, 0)?;
+    let index = select_default_interface(true, 0)?;
+    let ipv6_index = select_default_interface(false, 0).unwrap_or(0);
     let mut interface = LocalInterface::new(index);
     interface.tunnel_index = Some(Arc::new(AtomicU32::new(0)));
     interface.preferred_index = Some(Arc::new(AtomicU32::new(index)));
+    interface.preferred_ipv6_index = Some(Arc::new(AtomicU32::new(ipv6_index)));
     Ok(interface)
 }
 
@@ -37,43 +39,126 @@ pub(crate) fn interface_for_peer(
     Ok(LocalInterface::new(index))
 }
 
-/// Keep the long-lived P2P UDP pool bound when the default uplink changes.
-/// New sockets read the same preferred index when they are created.
+/// Keep the long-lived P2P UDP pool bound when the default IPv4 or IPv6 uplink changes.
+/// IPv4 and IPv6 sockets track their own address-family default route independently so a
+/// virtual IPv4 VPN/proxy adapter never hijacks IPv6 P2P sockets.
 pub(crate) async fn maintain_p2p_egress(
     puncher: rustp2p_core::punch::Puncher,
     interface: LocalInterface,
+    nat_info: crate::context::nat::MyNatInfo,
+    punch_backoff: crate::context::nat::PunchBackoff,
 ) {
-    let (Some(tunnel), Some(preferred)) = (&interface.tunnel_index, &interface.preferred_index)
-    else {
+    let (Some(tunnel), Some(preferred_v4), Some(preferred_v6)) = (
+        &interface.tunnel_index,
+        &interface.preferred_index,
+        &interface.preferred_ipv6_index,
+    ) else {
         return;
     };
-    let mut rebound = Some(interface.index);
+    let mut rebound_v4 = Some(preferred_v4.load(Ordering::Acquire));
+    let mut rebound_v6 = Some(preferred_v6.load(Ordering::Acquire));
     let mut timer = tokio::time::interval(std::time::Duration::from_secs(5));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         timer.tick().await;
-        let Ok(index) = select_interface(None, tunnel.load(Ordering::Acquire)) else {
-            continue;
-        };
-        preferred.store(index, Ordering::Release);
-        if Some(index) == rebound {
+        let excluded = tunnel.load(Ordering::Acquire);
+        let next_v4 = select_default_interface(true, excluded).ok();
+        let next_v6 = select_default_interface(false, excluded).unwrap_or(0);
+        if let Some(index) = next_v4 {
+            preferred_v4.store(index, Ordering::Release);
+        }
+        preferred_v6.store(next_v6, Ordering::Release);
+
+        let v4_changed = next_v4.is_some() && next_v4 != rebound_v4;
+        let v6_changed = Some(next_v6) != rebound_v6;
+        if !v4_changed && !v6_changed {
             continue;
         }
-        let mut all_rebound = true;
+        let mut all_v4_rebound = true;
+        let mut all_v6_rebound = true;
         for socket in puncher.udp_sockets() {
-            if let Err(error) = crate::utils::socket::rebind_udp_socket(&socket, &interface) {
-                all_rebound = false;
-                log::debug!("cannot rebind P2P UDP socket to interface {index}: {error}");
+            let Ok(local_addr) = socket.local_addr() else {
+                continue;
+            };
+            if local_addr.is_ipv4() && v4_changed {
+                if let Err(error) = crate::utils::socket::rebind_udp_socket(&socket, &interface) {
+                    all_v4_rebound = false;
+                    log::debug!(
+                        "cannot rebind IPv4 P2P UDP socket to interface {:?}: {error}",
+                        next_v4
+                    );
+                }
+            } else if local_addr.is_ipv6()
+                && v6_changed
+                && let Err(error) = crate::utils::socket::rebind_udp_socket(&socket, &interface)
+            {
+                all_v6_rebound = false;
+                log::debug!("cannot rebind IPv6 P2P UDP socket to interface {next_v6}: {error}");
             }
         }
-        rebound = all_rebound.then_some(index);
+        if v4_changed {
+            rebound_v4 = all_v4_rebound.then_some(next_v4).flatten();
+        }
+        if v6_changed {
+            rebound_v6 = all_v6_rebound.then_some(next_v6);
+        }
+        if (v4_changed && all_v4_rebound) || (v6_changed && all_v6_rebound) {
+            log::info!(
+                "Windows P2P egress updated: ipv4_if={:?}, ipv6_if={}",
+                rebound_v4,
+                next_v6
+            );
+            punch_backoff.ipv6_candidate_ready(None);
+            nat_info.underlay_changed();
+        }
     }
 }
 
+fn select_default_interface(ipv4: bool, excluded: u32) -> io::Result<u32> {
+    blocking_network_change(|| select_non_tunnel_interface(None, ipv4, excluded))
+}
+
 fn select_interface(destination: Option<IpAddr>, excluded: u32) -> io::Result<u32> {
-    let routes = RouteManager::new()?.list()?;
+    let mut manager = RouteManager::new()?;
+    // GetBestRoute2 performs a single destination lookup. In smart mode a
+    // table dump would resolve the adapter alias for thousands of Wintun
+    // routes on every domestic DNS query, before the DNS timeout even starts.
+    if let Some(address) = destination
+        && let Ok(Some(route)) = manager.find_route(&address)
+        && let Some(index) = route.if_index()
+        && index != 0 && index != excluded
+        && interface_row(index, address.is_ipv4()).is_ok_and(|row| row.Connected)
+    {
+        return Ok(index);
+    }
     let ipv4 = destination.is_none_or(|address| address.is_ipv4());
-    best_interface(routes.iter(), destination, excluded, |index| {
+    // A best route through our own tunnel would recurse. Preserve longest
+    // prefix and combined metric selection across the remaining interfaces.
+    blocking_network_change(|| select_non_tunnel_interface(destination, ipv4, excluded))
+}
+
+// Keep the operation synchronous with respect to its owner (in particular,
+// cancellation must not leave a detached task modifying a replacement NIC).
+pub(crate) fn blocking_network_change<T>(work: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+        handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+    }) {
+        tokio::task::block_in_place(work)
+    } else {
+        work()
+    }
+}
+
+// The five-second uplink check and reconnects via an excluded best route
+// need a fallback. Filter Wintun rows before converting any addresses and
+// never resolve adapter names for every prefix in the GeoIP complement.
+fn select_non_tunnel_interface(
+    destination: Option<IpAddr>,
+    ipv4: bool,
+    excluded: u32,
+) -> io::Result<u32> {
+    let routes = transport_routes(destination, ipv4, excluded)?;
+    best_interface(routes.iter(), destination, ipv4, excluded, |index| {
         interface_row(index, ipv4)
             .ok()
             .filter(|row| row.Connected)
@@ -82,13 +167,63 @@ fn select_interface(destination: Option<IpAddr>, excluded: u32) -> io::Result<u3
     .ok_or_else(|| io::Error::new(io::ErrorKind::NetworkUnreachable, "no non-VNT route"))
 }
 
+fn transport_routes(
+    destination: Option<IpAddr>,
+    ipv4: bool,
+    excluded: u32,
+) -> io::Result<Vec<Route>> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
+    };
+    struct Table(*mut MIB_IPFORWARD_TABLE2);
+    impl Drop for Table {
+        fn drop(&mut self) {
+            // SAFETY: only constructed for a successful GetIpForwardTable2.
+            unsafe { FreeMibTable(self.0.cast()) };
+        }
+    }
+
+    let family = if ipv4 { AF_INET } else { AF_INET6 };
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: the API initializes raw with a caller-owned table on success.
+    result(unsafe { GetIpForwardTable2(family, &mut raw) })?;
+    let table = Table(raw);
+    // SAFETY: Table is a trailing array with NumEntries initialized rows.
+    // The owning allocation remains live until after iteration.
+    let rows = unsafe {
+        std::slice::from_raw_parts(
+            std::ptr::addr_of!((*table.0).Table).cast::<MIB_IPFORWARD_ROW2>(),
+            (*table.0).NumEntries as usize,
+        )
+    };
+    let mut routes = Vec::new();
+    for row in rows {
+        let prefix = &row.DestinationPrefix;
+        if row.InterfaceIndex == excluded || (destination.is_none() && prefix.PrefixLength != 0) {
+            continue;
+        }
+        // SAFETY: inspect the discriminant before reading the address union.
+        let address = unsafe {
+            match prefix.Prefix.si_family {
+                AF_INET => IpAddr::from(prefix.Prefix.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes()),
+                AF_INET6 => IpAddr::from(prefix.Prefix.Ipv6.sin6_addr.u.Byte),
+                _ => continue,
+            }
+        };
+        routes.push(Route::new(address, prefix.PrefixLength)
+            .with_if_index(row.InterfaceIndex)
+            .with_metric(row.Metric));
+    }
+    Ok(routes)
+}
+
 fn best_interface<'a>(
     routes: impl Iterator<Item = &'a Route>,
     destination: Option<IpAddr>,
+    ipv4: bool,
     excluded: u32,
     mut interface_metric: impl FnMut(u32) -> Option<u32>,
 ) -> Option<u32> {
-    let ipv4 = destination.is_none_or(|address| address.is_ipv4());
     routes
         .filter(|route| route.destination().is_ipv4() == ipv4)
         .filter(|route| match destination {
@@ -282,15 +417,20 @@ impl DefaultRoute {
     }
 
     pub(super) fn reconcile_split(&mut self, complement_cidrs: &[Ipv4Net]) -> io::Result<()> {
-        if let Some(old_default) = self.default_route.take()
-            && let Err(error) = self.manager.delete(&old_default)
-        {
-            log::warn!("cannot remove previous VNT default route when switching to split mode: {error}");
+        if let Some(old_default) = &self.default_route {
+            // Do not forget a full-tunnel route if Windows refused removal.
+            if let Err(error) = self.manager.delete(old_default)
+                && !route_already_removed(&error)
+            {
+                return Err(error);
+            }
+            self.default_route = None;
         }
         let desired: HashSet<Ipv4Net> = complement_cidrs.iter().map(|net| net.trunc()).collect();
         if desired == self.installed_complement {
             return Ok(());
         }
+        let started = std::time::Instant::now();
         let stale: Vec<Ipv4Net> = self
             .installed_complement
             .difference(&desired)
@@ -302,9 +442,11 @@ impl DefaultRoute {
                 Ok(()) => {
                     self.installed_complement.remove(&net);
                 }
-                Err(error) => {
-                    log::debug!("delete Wintun complement route [{route}] error: {error}");
+                Err(error) if route_already_removed(&error) => {
                     self.installed_complement.remove(&net);
+                }
+                Err(error) => {
+                    log::warn!("cannot remove Wintun route [{route}], will retry: {error}");
                 }
             }
         }
@@ -322,6 +464,11 @@ impl DefaultRoute {
                 }
             }
         }
+        log::info!(
+            "Windows 智能分流路由更新：网卡 {}，出口 {}，目标 {} 条，已记录 {} 条，耗时 {} ms",
+            self.if_index, self.gateway, desired.len(), self.installed_complement.len(),
+            started.elapsed().as_millis()
+        );
         Ok(())
     }
 
@@ -370,6 +517,11 @@ impl DefaultRoute {
     }
 }
 
+fn route_already_removed(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
+        || error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_NOT_FOUND as i32)
+}
+
 fn default_route(gateway: Ipv4Addr, if_index: u32) -> Route {
     Route::new(Ipv4Addr::UNSPECIFIED.into(), 0)
         .with_gateway(gateway.into())
@@ -416,6 +568,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn excluded_tunnel_never_becomes_the_transport_uplink() {
+        let tunnel = Route::new("1.1.1.0".parse().unwrap(), 24).with_if_index(7);
+        let physical = Route::new("0.0.0.0".parse().unwrap(), 0).with_if_index(2);
+        let peer = Some("1.1.1.1".parse().unwrap());
+        let routes = [tunnel, physical];
+        assert_eq!(best_interface(routes.iter(), peer, true, 7, |_| Some(1)), Some(2));
+        assert_eq!(best_interface(routes[..1].iter(), peer, true, 7, |_| Some(1)), None);
+    }
+
+    #[test]
+    fn windows_route_table_can_be_read_without_modifying_routes() {
+        let defaults = transport_routes(None, true, 0).unwrap();
+        assert!(defaults.iter().all(|r| r.prefix() == 0 && r.destination().is_ipv4()));
+        let localhost = "127.0.0.1".parse::<IpAddr>().unwrap();
+        let routes = transport_routes(Some(localhost), true, 0).unwrap();
+        let index = best_interface(routes.iter(), Some(localhost), true, 0, |_| Some(1))
+            .expect("IPv4 loopback route");
+        let filtered = transport_routes(Some(localhost), true, index).unwrap();
+        assert!(filtered.iter().all(|r| r.if_index() != Some(index)));
+    }
+
+    #[test]
     fn automatic_egress_excludes_vnt_and_uses_the_combined_metric() {
         let route = |address: &str, prefix, index, metric| {
             Route::new(address.parse().unwrap(), prefix)
@@ -427,13 +601,16 @@ mod tests {
             route("0.0.0.0", 0, 3, 3),
             route("0.0.0.0", 0, 4, 0),
             route("203.0.113.0", 24, 4, 5),
+            route("::", 0, 6, 0),
         ];
         let metric = |index| Some(if index == 4 { 25 } else { 10 });
-        assert_eq!(best_interface(routes.iter(), None, 2, metric), Some(3));
+        assert_eq!(best_interface(routes.iter(), None, true, 2, metric), Some(3));
+        assert_eq!(best_interface(routes.iter(), None, false, 2, metric), Some(6));
         assert_eq!(
             best_interface(
                 routes.iter(),
                 Some("203.0.113.9".parse().unwrap()),
+                true,
                 2,
                 metric
             ),

@@ -347,6 +347,7 @@ fn child_running(runtime: &mut KernelRuntime) -> bool {
 fn kernel_client() -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .no_proxy()
+        .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(15))
         .build()?)
 }
@@ -419,6 +420,7 @@ async fn wait_until_ready(state: &DesktopState) -> anyhow::Result<()> {
         let result = state
             .client
             .get(api_url(&config, "/api/version")?)
+            .timeout(Duration::from_secs(2))
             .bearer_auth(&config.token)
             .send()
             .await;
@@ -439,6 +441,7 @@ async fn kernel_health(state: &DesktopState, config: &KernelConfig) -> bool {
             Ok(url) => url,
             Err(_) => return false,
         })
+        .timeout(Duration::from_secs(2))
         .bearer_auth(&config.token)
         .send()
         .await
@@ -446,7 +449,7 @@ async fn kernel_health(state: &DesktopState, config: &KernelConfig) -> bool {
 }
 
 async fn ensure_process_kernel(state: &DesktopState) -> anyhow::Result<bool> {
-    if service_snapshot().installed {
+    if tokio::task::spawn_blocking(service_snapshot).await?.installed {
         return Ok(false);
     }
     let mut runtime = state.kernel.lock().await;
@@ -501,7 +504,13 @@ async fn api_request(
     if !path.starts_with("/api/") {
         return Err("只允许调用 VNT API".to_string());
     }
-    if ensure_process_kernel(&state)
+    // In service mode there is no child. Do not make every local HTTP
+    // request wait for synchronous Windows SCM status/config RPCs.
+    let child_exited = {
+        let mut runtime = state.kernel.lock().await;
+        runtime.child.is_some() && !child_running(&mut runtime)
+    };
+    if child_exited && ensure_process_kernel(&state)
         .await
         .map_err(|error| error.to_string())?
     {
@@ -511,6 +520,8 @@ async fn api_request(
     }
     let config = state.kernel.lock().await.config.clone();
     let method: reqwest::Method = method.parse().map_err(|_| "HTTP 方法无效".to_string())?;
+    let config_read = method == reqwest::Method::GET
+        && (path.starts_with("/api/config?") || path == "/api/config/list");
     let mut request = state
         .client
         .request(
@@ -518,6 +529,9 @@ async fn api_request(
             api_url(&config, &path).map_err(|error| error.to_string())?,
         )
         .bearer_auth(&config.token);
+    if config_read {
+        request = request.timeout(Duration::from_secs(5));
+    }
     if let Some(body) = body {
         request = request
             .header(reqwest::header::CONTENT_TYPE, "application/json")

@@ -78,11 +78,12 @@ impl SocketTrait for Socket {
         };
 
         let raw_socket = self.as_raw_socket();
+        let index = interface.interface_index_for(is_ipv6);
         // Windows 的 IPv4 接口索引用网络字节序，IPV6_UNICAST_IF 用主机字节序
         let best_interface = if is_ipv6 {
-            interface.interface_index()
+            index
         } else {
-            unsafe { htonl(interface.interface_index()) }
+            unsafe { htonl(index) }
         };
         let (level, option) = if is_ipv6 {
             (IPPROTO_IPV6, IPV6_UNICAST_IF)

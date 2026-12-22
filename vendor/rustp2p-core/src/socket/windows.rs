@@ -11,7 +11,7 @@ use crate::socket::{LocalInterface, SocketTrait};
 
 impl SocketTrait for socket2::Socket {
     fn set_ip_unicast_if(&self, interface: &LocalInterface, is_ipv6: bool) -> io::Result<()> {
-        let index = interface.interface_index();
+        let index = interface.interface_index_for(is_ipv6);
         let raw_socket = self.as_raw_socket();
         let result = unsafe {
             // Windows expects the IPv4 interface index in network byte order,

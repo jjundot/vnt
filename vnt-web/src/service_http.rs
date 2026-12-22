@@ -97,6 +97,7 @@ struct InstanceState {
     /// 当前生效配置的 TOML 文本快照，由启动与监测循环发布。管理器锁在
     /// 等待运行期事件时被监测循环持有，读取方不能直接去锁管理器。
     config_text: Option<String>,
+    managed_identity: Option<(String, String)>,
     reverse_proxy_control: Option<tokio::sync::watch::Sender<bool>>,
     saved_reverse_proxy: Option<bool>,
 }
@@ -130,6 +131,7 @@ impl HttpAppState {
             control.send_replace(allowed);
         }
         instance.reverse_proxy_control = Some(control);
+        instance.managed_identity = manager.managed_identity();
         inner.runtime_managers.insert(
             file_name.to_string(),
             Arc::new(tokio::sync::Mutex::new(manager)),
@@ -343,7 +345,9 @@ impl HttpAppState {
             .and_then(|handler| handler.api.clone())
     }
 
-    fn publish_runtime_api(&self, file_name: &str, generation: u64, api: Option<VntApi>) {
+    fn publish_runtime_api(&self, file_name: &str, generation: u64, manager: &RuntimeChangeManager) {
+        let api = manager.api();
+        let identity = manager.managed_identity();
         let config_text = api
             .as_ref()
             .and_then(VntApi::get_config)
@@ -353,6 +357,7 @@ impl HttpAppState {
             && instance.generation == generation
             && let Some(handler) = instance.vnt.as_mut()
         {
+            instance.managed_identity = identity;
             handler.api = api;
             instance.config_text = config_text;
         }
@@ -697,11 +702,16 @@ fn load_subscription_state(file_name: &str) -> SubscriptionStateFile {
 /// 订阅身份（network_code, device_id）来自运行中管理器持有的最新订阅信封：
 /// 订阅链接只携带服务端签发的 join_id，身份由服务端认证成功后下发。
 /// 管理器不存在或首份信封尚未到达时返回空串。
-async fn subscription_identity(state: &HttpAppState, file_name: &str) -> (String, String) {
-    let Some(manager) = state.runtime_manager(file_name) else {
-        return (String::new(), String::new());
-    };
-    manager.lock().await.managed_identity().unwrap_or_default()
+fn subscription_identity(state: &HttpAppState, file_name: &str) -> (String, String) {
+    // next_event holds the manager lock even when the network is idle.
+    // Read the snapshot published alongside the active configuration.
+    let inner = state.inner.lock();
+    if !inner.runtime_managers.contains_key(file_name) {
+        return Default::default();
+    }
+    inner.instances.get(file_name)
+        .and_then(|instance| instance.managed_identity.clone())
+        .unwrap_or_default()
 }
 
 /// 解析本地配置并创建配置管理器（订阅模式在此等待服务端首份配置并启动
@@ -1871,7 +1881,7 @@ async fn start_vnt_network(context: StartNetworkContext) -> anyhow::Result<()> {
                         }
                         // Recovery replaces the API; a failed rebuild must not
                         // expose the stopped instance.
-                        state.publish_runtime_api(&file_name_for_wait, generation, guard.api());
+                        state.publish_runtime_api(&file_name_for_wait, generation, &guard);
                         result
                     };
                     match outcome {
@@ -2065,9 +2075,11 @@ async fn get_info(
             (None, _) => false,
         };
 
-    let info = if let Some(handler) = inst.vnt.as_ref()
-        && let Some(api) = &handler.api
-    {
+    let runtime = inst.vnt.as_ref().and_then(|handler| {
+        Some((handler.api.clone()?, handler.config_name.clone(), handler.config_file_name.clone()))
+    });
+    drop(lock);
+    let info = if let Some((api, config_name, config_file_name)) = runtime {
         let config = api.get_config();
         let ips = api.client_ips();
         let server_node_list = api.server_node_list();
@@ -2104,8 +2116,8 @@ async fn get_info(
                 .map(|v| v.device_id.clone())
                 .unwrap_or_default(),
             status,
-            current_config_name: Some(handler.config_name.clone()),
-            current_config_file: Some(handler.config_file_name.clone()),
+            current_config_name: Some(config_name),
+            current_config_file: Some(config_file_name),
             online_client_num: ips.iter().filter(|v| v.online).count(),
             offline_client_num: ips.iter().filter(|v| !v.online).count(),
             direct_client_num: ips.iter().filter(|ip| api.is_direct(&ip.ip)).count(),
@@ -2323,7 +2335,7 @@ async fn get_subscription_status(
         let sync_state = load_subscription_state(&request.file_name);
         // 身份由运行中管理器持有的最新订阅信封提供（链接只携带 join_id）；
         // 管理器不存在或首份信封未达时返回空串
-        let (network_code, device_id) = subscription_identity(&state, &request.file_name).await;
+        let (network_code, device_id) = subscription_identity(&state, &request.file_name);
         let local_overrides = if sync_state.remote_toml.is_empty() {
             local
                 .as_table()
@@ -2410,7 +2422,7 @@ async fn clear_subscription_overrides(
         let _link = Subscription::parse(&link_value)?;
         let sync_state = load_subscription_state(&request.file_name);
         // 身份由运行中管理器持有的最新订阅信封提供（链接只携带 join_id）
-        let (network_code, device_id) = subscription_identity(&state, &request.file_name).await;
+        let (network_code, device_id) = subscription_identity(&state, &request.file_name);
         let local_overrides = if sync_state.remote_toml.is_empty() {
             value
                 .as_table()
@@ -4008,6 +4020,32 @@ ip = "10.26.0.2"
     }
 
     #[tokio::test]
+    async fn subscription_status_is_readable_while_event_loop_owns_manager() {
+        let state = new_test_state();
+        let file = "busy.toml";
+        let generation = state.starting(file).unwrap();
+        let config = CoreConfig {
+            network_code: "identity-test".into(),
+            device_id: "identity-test".into(),
+            device_mode: DeviceMode::No,
+            ip: Some("10.26.0.2/24".parse().unwrap()),
+            tunnel_addr: vec!["127.0.0.1:0".parse().unwrap()],
+            ..CoreConfig::default()
+        };
+        let manager = RuntimeChangeManager::new(config, None, state.logs.instance(file))
+            .await.unwrap();
+        state.install_runtime_manager(file, generation, manager).unwrap();
+        let identity = ("network".to_owned(), "device".to_owned());
+        state.inner.lock().instances.get_mut(file).unwrap().managed_identity = Some(identity.clone());
+        let manager = state.runtime_manager(file).unwrap();
+        let mut busy = manager.lock().await;
+        assert_eq!(subscription_identity(&state, file), identity);
+        state.take_runtime_manager(file);
+        assert_eq!(subscription_identity(&state, file), Default::default());
+        busy.stop().await;
+    }
+
+    #[tokio::test]
     async fn policy_only_updates_are_visible_in_effective_config_endpoint() {
         let state = new_test_state();
         let file_name = "policy.toml";
@@ -4045,7 +4083,7 @@ ip = "10.26.0.2"
             ChangeOutcome::Applied
         ));
 
-        state.publish_runtime_api(file_name, generation, manager.api());
+        state.publish_runtime_api(file_name, generation, &manager);
         let Json(response) = get_instance_config(
             State(state),
             Query(FileReq {

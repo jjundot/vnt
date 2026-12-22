@@ -60,6 +60,8 @@ pub struct LocalInterface {
     pub tunnel_index: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
     #[cfg(windows)]
     pub preferred_index: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
+    #[cfg(windows)]
+    pub preferred_ipv6_index: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub name: String,
     #[cfg(target_os = "linux")]
@@ -76,6 +78,19 @@ impl LocalInterface {
         })
     }
 
+    #[cfg(windows)]
+    pub fn interface_index_for(&self, is_ipv6: bool) -> u32 {
+        if is_ipv6 {
+            self.preferred_ipv6_index
+                .as_ref()
+                .map_or(self.index, |index| {
+                    index.load(std::sync::atomic::Ordering::Acquire)
+                })
+        } else {
+            self.interface_index()
+        }
+    }
+
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     pub fn new(index: u32) -> Self {
         Self {
@@ -84,6 +99,8 @@ impl LocalInterface {
             tunnel_index: None,
             #[cfg(windows)]
             preferred_index: None,
+            #[cfg(windows)]
+            preferred_ipv6_index: None,
             #[cfg(windows)]
             default_route_active: None,
         }

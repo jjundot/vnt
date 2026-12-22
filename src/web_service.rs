@@ -54,25 +54,32 @@ fn run_service() -> anyhow::Result<()> {
         1,
         Duration::from_secs(10),
     ))?;
-    status_handle.set_service_status(service_status(
-        ServiceState::Running,
-        ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
-        0,
-        Duration::ZERO,
-    ))?;
+    let ready = || -> anyhow::Result<()> {
+        status_handle.set_service_status(service_status(
+            ServiceState::Running,
+            ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+            0,
+            Duration::ZERO,
+        ))?;
+        Ok(())
+    };
 
     let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("创建 Windows 服务异步运行时失败")?
-        .block_on(run_server(args, Some(cancellation)));
+        .block_on(run_server(args, Some(cancellation), ready));
 
-    status_handle.set_service_status(service_status(
+    let mut stopped = service_status(
         ServiceState::Stopped,
         ServiceControlAccept::empty(),
         0,
         Duration::ZERO,
-    ))?;
+    );
+    if result.is_err() {
+        stopped.exit_code = ServiceExitCode::ServiceSpecific(1);
+    }
+    status_handle.set_service_status(stopped)?;
     result
 }
 

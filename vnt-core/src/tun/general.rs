@@ -247,10 +247,13 @@ impl DeviceIOManager {
                 }
             }
         }
-        binding
-            .as_mut()
-            .expect("route reconciler initialized")
-            .apply_plan(plan)
+        let routes = binding.as_mut().expect("route reconciler initialized");
+        #[cfg(windows)]
+        return crate::system_subnet_routes::windows_default::blocking_network_change(|| {
+            routes.apply_plan(plan)
+        });
+        #[cfg(not(windows))]
+        routes.apply_plan(plan)
     }
 
     #[cfg(not(target_os = "android"))]
@@ -413,14 +416,18 @@ impl DeviceIOManager {
             bail!("虚拟网卡尚未启动")
         };
         let alias = task.device.name()?;
-        apply_dns_update(&mut guard.dns, servers, || {
+        // A multi-command update may fail after setting the first server.
+        // Retain ownership until a successful reset, even with no cached list.
+        if !servers.is_empty() {
+            guard.dns_alias = Some(alias.clone());
+        }
+        let managed = guard.dns_alias.is_some();
+        apply_dns_update(&mut guard.dns, servers, managed, || {
             crate::tun::dns::apply_interface_dns(&alias, servers)
         })?;
-        guard.dns_alias = if servers.is_empty() {
-            None
-        } else {
-            Some(alias)
-        };
+        if servers.is_empty() {
+            guard.dns_alias = None;
+        }
         self.dns_update_pending.store(false, Ordering::Release);
         Ok(())
     }
@@ -481,7 +488,13 @@ impl DeviceIOManager {
     /// 接口已不存在，其 Drop 会尝试清理旧接口上的路由。
     #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
     pub async fn clear_applied_system_routes(&self) {
-        *self.applied_system_routes.lock().await = None;
+        let mut binding = self.applied_system_routes.lock().await;
+        #[cfg(windows)]
+        crate::system_subnet_routes::windows_default::blocking_network_change(|| {
+            *binding = None;
+        });
+        #[cfg(not(windows))]
+        { *binding = None; }
     }
 
     /// 通用任务替换：停止当前任务并用 `replacement_device` 启动新任务；
@@ -682,12 +695,13 @@ fn device_creation_error_context(mode: DeviceMode, error: &io::Error) -> &'stati
 fn apply_dns_update(
     applied: &mut Option<Vec<Ipv4Addr>>,
     servers: &[Ipv4Addr],
+    managed: bool,
     apply: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     if applied.as_deref() == Some(servers) {
         return Ok(());
     }
-    if applied.is_none() && servers.is_empty() {
+    if !managed && applied.is_none() && servers.is_empty() {
         *applied = Some(Vec::new());
         return Ok(());
     }
@@ -701,7 +715,6 @@ fn apply_dns_update(
 impl Drop for DeviceState {
     fn drop(&mut self) {
         if let Some(alias) = self.dns_alias.take()
-            && self.dns.as_ref().is_some_and(|servers| !servers.is_empty())
             && let Err(error) = crate::tun::dns::apply_interface_dns(&alias, &[])
         {
             log::warn!("退出时恢复虚拟网卡 {alias} DNS 失败: {error:#}");
@@ -802,6 +815,9 @@ async fn in_device_loop(
         };
         match device_framed_write.send(data).await {
             Ok(_) => {}
+            Err(e) if is_recoverable_tun_io_error(&e) => {
+                log::debug!("recoverable send to virtual device error, dropping packet: {e:?}");
+            }
             Err(e) => {
                 log::error!("send to virtual device error: {:?}", e);
                 return Err(anyhow::anyhow!(e));
@@ -823,7 +839,14 @@ async fn out_device_loop(
     #[cfg(target_os = "android")]
     let mut interface_addresses = super::android_tcp_nat::InterfaceAddresses::default();
     while let Some(rs) = device_framed_read.next().await {
-        let bytes_mut = rs?;
+        let bytes_mut = match rs {
+            Ok(bytes) => bytes,
+            Err(e) if is_recoverable_tun_io_error(&e) => {
+                log::debug!("recoverable read from virtual device error, skipping packet: {e:?}");
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
         if device_mode == DeviceMode::Tap {
             if let Some(reply) = enhanced_outbound.ethernet_outbound(bytes_mut).await {
                 device.send(reply.as_ref()).await?;
@@ -847,6 +870,53 @@ async fn out_device_loop(
     Ok(())
 }
 
+fn is_recoverable_tun_io_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::InvalidInput
+    ) {
+        return true;
+    }
+
+    #[cfg(unix)]
+    if let Some(code) = error.raw_os_error() {
+        return matches!(
+            code,
+            libc::EINTR | libc::EAGAIN | libc::ENOBUFS | libc::EMSGSIZE | libc::EINVAL
+        );
+    }
+
+    #[cfg(windows)]
+    if let Some(code) = error.raw_os_error() {
+        return is_recoverable_windows_tun_error_code(code);
+    }
+
+    false
+}
+
+#[cfg(any(windows, test))]
+fn is_recoverable_windows_tun_error_code(code: i32) -> bool {
+    // Transient Win32 / Wintun ring-buffer exhaustion or per-packet errors
+    // must drop the single packet rather than tearing down the whole instance.
+    const ERROR_NOT_ENOUGH_MEMORY: i32 = 8;
+    const ERROR_BUFFER_OVERFLOW: i32 = 111;
+    const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+    const ERROR_IO_PENDING: i32 = 997;
+    const ERROR_NO_SYSTEM_RESOURCES: i32 = 1450;
+
+    matches!(
+        code,
+        ERROR_NOT_ENOUGH_MEMORY
+            | ERROR_BUFFER_OVERFLOW
+            | ERROR_INSUFFICIENT_BUFFER
+            | ERROR_IO_PENDING
+            | ERROR_NO_SYSTEM_RESOURCES
+    )
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Default)]
 pub struct BytesCodec(());
 impl BytesCodec {
@@ -860,7 +930,12 @@ impl Decoder for BytesCodec {
 
     fn decode(&mut self, buf: &mut BytesMut) -> Result<Option<TransmissionBytes>, io::Error> {
         if !buf.is_empty() {
-            let mut bytes = TransmissionBytes::new_offset(HEAD_LENGTH);
+            let needed = HEAD_LENGTH + buf.len();
+            let mut bytes = if needed <= 2048 {
+                TransmissionBytes::new_offset(HEAD_LENGTH)
+            } else {
+                TransmissionBytes::with_capacity(HEAD_LENGTH, needed)
+            };
             bytes.put(buf)?;
             buf.clear();
             Ok(Some(bytes))
@@ -902,28 +977,44 @@ mod tests {
 
     #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
     #[test]
+    fn partial_dns_change_requires_reset_even_without_cached_servers() {
+        let mut applied = None;
+        apply_dns_update(&mut applied, &[], false, || panic!("untouched adapter")).unwrap();
+        let server = [Ipv4Addr::LOCALHOST];
+        assert!(apply_dns_update(&mut applied, &server, true, || anyhow::bail!("partial")).is_err());
+        assert!(apply_dns_update(&mut applied, &[], true, || anyhow::bail!("reset failed")).is_err());
+        let mut reset = false;
+        apply_dns_update(&mut applied, &[], true, || {
+            reset = true;
+            Ok(())
+        }).unwrap();
+        assert!(reset);
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+    #[test]
     fn failed_dns_update_can_retry_or_restore_previous_servers() {
         let first = vec![Ipv4Addr::new(10, 26, 0, 3)];
         let second = vec![Ipv4Addr::new(10, 26, 0, 4)];
         let mut applied = None;
         // A failed startup attempt must not suppress an identical retry.
-        assert!(apply_dns_update(&mut applied, &first, || anyhow::bail!("netsh failed")).is_err());
+        assert!(apply_dns_update(&mut applied, &first, true, || anyhow::bail!("netsh failed")).is_err());
         assert!(applied.is_none());
-        apply_dns_update(&mut applied, &first, || Ok(())).unwrap();
-        apply_dns_update(&mut applied, &first, || panic!("already applied")).unwrap();
+        apply_dns_update(&mut applied, &first, true, || Ok(())).unwrap();
+        apply_dns_update(&mut applied, &first, true, || panic!("already applied")).unwrap();
         // A partial update can invalidate even the previously successful list.
         assert!(
-            apply_dns_update(&mut applied, &second, || anyhow::bail!("partial update")).is_err()
+            apply_dns_update(&mut applied, &second, true, || anyhow::bail!("partial update")).is_err()
         );
         assert!(applied.is_none());
         let mut restored = false;
-        apply_dns_update(&mut applied, &first, || {
+        apply_dns_update(&mut applied, &first, true, || {
             restored = true;
             Ok(())
         })
         .unwrap();
         assert!(restored);
-        apply_dns_update(&mut applied, &[], || Ok(())).unwrap();
+        apply_dns_update(&mut applied, &[], true, || Ok(())).unwrap();
         assert_eq!(applied, Some(Vec::new()));
     }
 
@@ -956,5 +1047,32 @@ mod tests {
             device_creation_error_context(DeviceMode::Tap, &error),
             "创建 TAP 失败：权限不足，请尝试以管理员身份运行程序"
         );
+    }
+
+    #[test]
+    fn bytes_codec_decodes_packets_larger_than_default_buffer() {
+        let mut codec = BytesCodec::new();
+        let mut buf = BytesMut::from(&vec![0x5a; 2048][..]);
+        let packet = codec.decode(&mut buf).unwrap().unwrap();
+        assert_eq!(packet.len(), 2048);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn tun_error_classifier_keeps_transient_windows_errors_recoverable() {
+        for code in [8, 111, 122, 997, 1450] {
+            assert!(is_recoverable_windows_tun_error_code(code));
+        }
+        assert!(!is_recoverable_windows_tun_error_code(6));
+        assert!(!is_recoverable_windows_tun_error_code(38));
+        assert!(is_recoverable_tun_io_error(&io::Error::from(
+            io::ErrorKind::WouldBlock
+        )));
+        assert!(is_recoverable_tun_io_error(&io::Error::from(
+            io::ErrorKind::InvalidInput
+        )));
+        assert!(!is_recoverable_tun_io_error(&io::Error::from(
+            io::ErrorKind::BrokenPipe
+        )));
     }
 }

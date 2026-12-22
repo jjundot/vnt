@@ -108,12 +108,13 @@ fn run() -> anyhow::Result<()> {
         .enable_all()
         .build()
         .context("创建异步运行时失败")?
-        .block_on(run_server(args, None))
+        .block_on(run_server(args, None, || Ok(())))
 }
 
 pub(crate) async fn run_server(
     mut args: Args,
     service_cancellation: Option<CancellationToken>,
+    ready: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     if let Some(config_path) = args.desktop_config.as_deref() {
         let config = DesktopKernelConfig::load(config_path)?;
@@ -139,17 +140,33 @@ pub(crate) async fn run_server(
 
     let service = vnt_web::VntService::new(args.conf).await?;
     let cancellation = CancellationToken::new();
-    let handle = service
+    let mut handle = service
         .start_http(addr, token, cancellation.clone())
         .await?;
 
-    if let Some(service_cancellation) = service_cancellation {
-        service_cancellation.cancelled().await;
-    } else {
-        shutdown_signal().await?;
+    ready()?;
+    let shutdown = async {
+        if let Some(token) = service_cancellation {
+            token.cancelled().await;
+            Ok(())
+        } else {
+            shutdown_signal().await
+        }
+    };
+    tokio::select! {
+        result = &mut handle => {
+            result??;
+            bail!("管理接口意外退出");
+        }
+        result = shutdown => result?,
     }
     cancellation.cancel();
-    handle.await??;
+    if let Ok(result) = tokio::time::timeout(std::time::Duration::from_secs(3), &mut handle).await {
+        result??;
+    } else {
+        log::warn!("管理接口关闭超时，终止监听任务");
+        handle.abort();
+    }
     Ok(())
 }
 

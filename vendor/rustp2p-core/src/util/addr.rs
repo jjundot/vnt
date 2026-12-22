@@ -81,7 +81,15 @@ fn interface_matches(iface: &if_addrs::Interface, bound: &LocalInterface) -> boo
     }
     #[cfg(windows)]
     {
-        iface.index == Some(bound.interface_index())
+        let target = match iface.addr {
+            if_addrs::IfAddr::V4(_) => bound.interface_index_for(false),
+            if_addrs::IfAddr::V6(_) => bound.interface_index_for(true),
+        };
+        if target == 0 && bound.preferred_ipv6_index.is_some() {
+            is_physical_interface(iface) && iface.is_oper_up() && !iface.is_p2p()
+        } else {
+            iface.index == Some(target)
+        }
     }
     #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
     {

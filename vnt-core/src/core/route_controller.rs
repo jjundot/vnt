@@ -466,7 +466,11 @@ impl RouteController {
             if let Some(existing) = guard.as_ref() {
                 let addr_matches = match state.dns_listen {
                     Some(explicit) => existing.listen_addr() == explicit,
-                    None => existing.listen_addr().port() == 53,
+                    None => {
+                        let addr = existing.listen_addr();
+                        addr.port() == 53 && (addr.ip().is_loopback()
+                            || state.virtual_ip.map(IpAddr::V4) == Some(addr.ip()))
+                    }
                 };
                 if addr_matches {
                     existing.reconfigure(next_cfg);

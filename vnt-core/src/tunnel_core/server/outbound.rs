@@ -457,14 +457,10 @@ async fn send_exclude_broadcast(
     broadcast.encode(&mut payload)?;
 
     sender
-        .send_timeout(
-            (
-                packet.into_buffer().into_bytes().freeze(),
-                Instant::now() + expired,
-            ),
-            expired,
-        )
-        .await
+        .try_send((
+            packet.into_buffer().into_bytes().freeze(),
+            Instant::now() + expired,
+        ))
         .context("failed to send exclude broadcast")?;
 
     Ok(())
@@ -488,14 +484,10 @@ async fn send_target_broadcast(
     target_broadcast.encode(&mut payload)?;
 
     sender
-        .send_timeout(
-            (
-                packet.into_buffer().into_bytes().freeze(),
-                Instant::now() + expired,
-            ),
-            expired,
-        )
-        .await
+        .try_send((
+            packet.into_buffer().into_bytes().freeze(),
+            Instant::now() + expired,
+        ))
         .context("failed to send target broadcast")?;
 
     Ok(())
@@ -600,5 +592,38 @@ mod tests {
             assert_eq!(packet.msg_type().unwrap(), expected);
             assert_eq!(Ipv4Addr::from(packet.src_id()), source);
         }
+    }
+
+    #[tokio::test]
+    async fn broadcast_send_drops_immediately_when_server_queue_is_full() {
+        let source = Ipv4Addr::new(10, 0, 0, 9);
+        let target = Ipv4Addr::new(10, 0, 0, 10);
+        let inner = Bytes::from_static(&[0u8; HEAD_LENGTH]);
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        sender
+            .try_send((Bytes::from_static(b"occupied"), Instant::now()))
+            .unwrap();
+
+        let started = Instant::now();
+        assert!(
+            send_exclude_broadcast(
+                sender.clone(),
+                inner.clone(),
+                &[target],
+                source,
+                Duration::from_secs(5),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            send_target_broadcast(sender, &[target], inner, source, Duration::from_secs(5))
+                .await
+                .is_err()
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "broadcast send must not block when the server channel is full"
+        );
     }
 }

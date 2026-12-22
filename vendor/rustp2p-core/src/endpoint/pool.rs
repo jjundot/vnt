@@ -18,6 +18,9 @@ use crate::route_table::{Protocol, RouteKey};
 #[cfg(all(feature = "sendmmsg", any(target_os = "linux", target_os = "android")))]
 const UDP_BATCH_SIZE: usize = 16;
 
+const UDP_WRITE_CHANNEL_CAPACITY: usize = 512;
+const TCP_WRITE_CHANNEL_CAPACITY: usize = 512;
+
 /// A managed assistant UDP socket entry with its own shutdown signal.
 struct UdpEntry {
     socket: Arc<UdpSocket>,
@@ -102,7 +105,7 @@ impl SocketPool {
         global_shutdown: &broadcast::Sender<()>,
         max_udp_datagram_size: usize,
     ) {
-        let (write_tx, write_rx) = mpsc::channel::<(Bytes, SocketAddr)>(64);
+        let (write_tx, write_rx) = mpsc::channel::<(Bytes, SocketAddr)>(UDP_WRITE_CHANNEL_CAPACITY);
 
         let mut global_shutdown_rx = global_shutdown.subscribe();
         let mut socket_shutdown_rx = global_shutdown.subscribe();
@@ -144,7 +147,7 @@ impl SocketPool {
 
         // Per-socket shutdown for this assistant socket
         let (socket_shutdown, mut socket_shutdown_rx) = broadcast::channel(4);
-        let (write_tx, write_rx) = mpsc::channel::<(Bytes, SocketAddr)>(64);
+        let (write_tx, write_rx) = mpsc::channel::<(Bytes, SocketAddr)>(UDP_WRITE_CHANNEL_CAPACITY);
         let accept_tx = self.accept_tx.clone();
         let udp_dispatcher = self.udp_dispatcher.clone();
         let mut global_shutdown_rx = self.global_shutdown.subscribe();
@@ -219,7 +222,7 @@ impl SocketPool {
             .local_addr()
             .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
         let (mut decoder, encoder) = self.init_codec.codec(peer_addr)?;
-        let (write_tx, mut write_rx) = mpsc::channel::<Bytes>(64);
+        let (write_tx, mut write_rx) = mpsc::channel::<Bytes>(TCP_WRITE_CHANNEL_CAPACITY);
         let (data_tx, data_rx) = mpsc::channel(64);
         let (read_shutdown, _) = broadcast::channel(1);
         let mut read_global_shutdown = self.global_shutdown.subscribe();
@@ -719,11 +722,18 @@ impl SocketPool {
 }
 
 fn is_recoverable_udp_recv_error(error: &io::Error) -> bool {
-    if error.kind() == io::ErrorKind::Interrupted {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+    ) {
         return true;
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(unix)]
     if let Some(code) = error.raw_os_error() {
         return matches!(
             code,
@@ -738,7 +748,44 @@ fn is_recoverable_udp_recv_error(error: &io::Error) -> bool {
         );
     }
 
+    #[cfg(windows)]
+    if let Some(code) = error.raw_os_error() {
+        return is_recoverable_windows_udp_error_code(code);
+    }
+
     false
+}
+
+#[cfg(any(windows, test))]
+fn is_recoverable_windows_udp_error_code(code: i32) -> bool {
+    // Stable WinSock2 error codes that represent per-datagram or transient
+    // network conditions rather than a permanently closed UDP socket.
+    const WSAEINTR: i32 = 10004;
+    const WSAEWOULDBLOCK: i32 = 10035;
+    const WSAEMSGSIZE: i32 = 10040;
+    const WSAEADDRNOTAVAIL: i32 = 10049;
+    const WSAENETDOWN: i32 = 10050;
+    const WSAENETUNREACH: i32 = 10051;
+    const WSAENETRESET: i32 = 10052;
+    const WSAECONNABORTED: i32 = 10053;
+    const WSAECONNRESET: i32 = 10054;
+    const WSAECONNREFUSED: i32 = 10061;
+    const WSAEHOSTUNREACH: i32 = 10065;
+
+    matches!(
+        code,
+        WSAEINTR
+            | WSAEWOULDBLOCK
+            | WSAEMSGSIZE
+            | WSAEADDRNOTAVAIL
+            | WSAENETDOWN
+            | WSAENETUNREACH
+            | WSAENETRESET
+            | WSAECONNABORTED
+            | WSAECONNRESET
+            | WSAECONNREFUSED
+            | WSAEHOSTUNREACH
+    )
 }
 
 #[cfg(all(feature = "sendmmsg", any(target_os = "linux", target_os = "android")))]
@@ -1044,5 +1091,37 @@ mod mmsg_tests {
             ]
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod udp_error_tests {
+    use super::{is_recoverable_udp_recv_error, is_recoverable_windows_udp_error_code};
+    use std::io;
+
+    #[test]
+    fn classifies_windows_udp_errors_as_recoverable() {
+        for code in [10004, 10035, 10040, 10049, 10050, 10051, 10052, 10053, 10054, 10061, 10065] {
+            assert!(
+                is_recoverable_windows_udp_error_code(code),
+                "expected Winsock error {code} to be recoverable"
+            );
+        }
+        // WSAENOTSOCK (10038) and WSAEBADF (10009) indicate a closed/invalid socket.
+        assert!(!is_recoverable_windows_udp_error_code(10009));
+        assert!(!is_recoverable_windows_udp_error_code(10038));
+    }
+
+    #[test]
+    fn classifies_common_io_error_kinds_as_recoverable() {
+        for kind in [
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::ConnectionAborted,
+        ] {
+            assert!(is_recoverable_udp_recv_error(&io::Error::from(kind)));
+        }
     }
 }

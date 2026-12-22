@@ -80,7 +80,7 @@ impl MyNatInfo {
         self.underlay_revision.subscribe()
     }
 
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(any(target_os = "android", windows, test))]
     pub(crate) fn underlay_changed(&self) {
         self.lan_diagnostics.lock().clear();
         *self.udp_stun.lock() = UdpStunStatus::default();

@@ -174,8 +174,16 @@ impl BasicOutbound {
                 return Ok(false);
             }
             if let Some(route) = selected_p2p {
-                p2p.send_raw_to(packet, &route.route_key()).await?;
-                return Ok(true);
+                match p2p.try_send_raw_to(packet, &route.route_key()) {
+                    Ok(()) => return Ok(true),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        // Tail-drop when a single peer tunnel queue is saturated so
+                        // one stalled peer cannot block the TUN outbound loop.
+                        log::debug!("P2P tunnel queue full, dropping packet for {dest}");
+                        return Ok(true);
+                    }
+                    Err(error) => return Err(error.into()),
+                }
             }
         }
         if self.server_outbound.exists_route(&dest) {
@@ -185,8 +193,14 @@ impl BasicOutbound {
         if let Some(p2p) = self.p2p_outbound.as_ref()
             && let Some((_peer, route)) = p2p.direct_candidate(dest, exclude)
         {
-            p2p.send_raw_to(packet, &route.route_key()).await?;
-            return Ok(true);
+            match p2p.try_send_raw_to(packet, &route.route_key()) {
+                Ok(()) => return Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    log::debug!("P2P relay candidate queue full, dropping packet for {dest}");
+                    return Ok(true);
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
         Ok(false)
     }
@@ -405,8 +419,7 @@ impl BasicOutbound {
             });
             for (target, route) in direct.into_iter().take(MAX_SELECTIVE_BROADCAST_IPS) {
                 if p2p
-                    .send_raw_to(packet.clone(), &route.route_key())
-                    .await
+                    .try_send_raw_to(packet.clone(), &route.route_key())
                     .is_ok()
                 {
                     sent_direct.push(target);
@@ -474,7 +487,7 @@ impl BasicOutbound {
                 if relay_owners.contains(target) {
                     continue;
                 }
-                match p2p.send_raw_to(packet.clone(), &route.route_key()).await {
+                match p2p.try_send_raw_to(packet.clone(), &route.route_key()) {
                     Ok(()) => sent += 1,
                     Err(_) => {
                         retry_targets.push(*target);
@@ -634,7 +647,7 @@ impl BasicOutbound {
         outer.set_dest_id(task.owner.into());
         let mut destination = outer.payload_mut();
         payload.encode(&mut destination)?;
-        p2p.send_to(outer, &task.route.route_key()).await
+        p2p.try_send_to(outer, &task.route.route_key())
     }
 
     /// 发送加密后的数据包

@@ -249,9 +249,6 @@ async fn bind_udp_v4(
     addr: SocketAddr,
     default_interface: Option<&LocalInterface>,
 ) -> io::Result<UdpSocket> {
-    if default_interface.is_none() {
-        return UdpSocket::bind(addr).await;
-    }
     let socket = crate::socket::bind_udp_ops(addr, true, default_interface)?;
     let std_socket: std::net::UdpSocket = socket.into();
     UdpSocket::from_std(std_socket)

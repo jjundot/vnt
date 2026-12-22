@@ -14,7 +14,7 @@ const asError = (error) => {
   }
   return new Error(detail ?? String(error));
 };
-const invokeSafe = (cmd, args) => invoke(cmd, args).catch(asError);
+const invokeSafe = (cmd, args) => invoke(cmd, args).catch((error) => { throw asError(error); });
 
 globalThis.__VNT_DESKTOP__ = true;
 globalThis.__VNT_API_REQUEST__ = ({ method, path, body }) =>
