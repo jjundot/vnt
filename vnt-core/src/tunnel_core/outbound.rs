@@ -1052,7 +1052,7 @@ impl HybridOutbound {
             || (ipv4.get_source() != net.ip
                 && !self.policy.load().relay_subnets.allow(&ipv4.get_source()))
             || (ipv4.get_destination() != dest
-                && self.external_route.route(&ipv4.get_destination()) != Some(dest))
+                && self.source_route(net, ipv4.get_source(), ipv4.get_destination()) != Some(dest))
         {
             return Ok(());
         }
@@ -1105,6 +1105,31 @@ impl HybridOutbound {
         };
         self.ipv4_outbound(net, data).await
     }
+    #[cfg(feature = "quic")]
+    pub(crate) fn has_source_gateway(&self, src: Ipv4Addr) -> bool {
+        cfg!(target_os = "linux")
+            && self
+                .policy
+                .load()
+                .lan_policies
+                .lookup(src)
+                .is_some_and(|p| p.mode != crate::context::config::LanMode::Direct)
+    }
+    fn source_route(&self, net: NetworkAddr, src: Ipv4Addr, dst: Ipv4Addr) -> Option<Ipv4Addr> {
+        if cfg!(target_os = "linux") && !net.network().contains(&dst) {
+            if let Some(p) = self.policy.load().lan_policies.lookup(src) {
+                if p.mode != crate::context::config::LanMode::Direct {
+                    return p.gateway.filter(|g| {
+                        net.network().contains(g)
+                            && *g != net.ip
+                            && *g != net.broadcast
+                            && *g != net.network().network()
+                    });
+                }
+            }
+        }
+        self.external_route.route(&dst)
+    }
     pub async fn ipv4_outbound(
         &self,
         net: NetworkAddr,
@@ -1118,7 +1143,7 @@ impl HybridOutbound {
         let len = data.len() as u64;
         let dest_is_overlay = net.network().contains(&dest);
         if !dest_is_overlay {
-            if let Some(v) = self.external_route.route(&dest) {
+            if let Some(v) = self.source_route(net, source, dest) {
                 dest = v;
             } else {
                 return Ok(());
@@ -1197,6 +1222,7 @@ impl HybridOutbound {
         &self,
         net: NetworkAddr,
         data: TransmissionBytes,
+        source: Ipv4Addr,
         mut dest: Ipv4Addr,
     ) -> anyhow::Result<()> {
         if self.is_relay_client(&dest) {
@@ -1219,7 +1245,7 @@ impl HybridOutbound {
         }
         let dest_is_overlay = net.network().contains(&dest);
         if !dest_is_overlay {
-            if let Some(route) = self.external_route.route(&dest) {
+            if let Some(route) = self.source_route(net, source, dest) {
                 dest = route;
             } else {
                 return Ok(());

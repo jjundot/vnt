@@ -51,6 +51,7 @@ pub(crate) struct RouteApplyConfig {
     pub overseas_dns: Vec<Ipv4Addr>,
     pub dns_listen: Option<SocketAddr>,
     pub lan_direct_src: Vec<Ipv4Net>,
+    pub lan_policies: Vec<String>,
     pub lan_proxy_src: Vec<Ipv4Net>,
     pub lan_proxy_ifaces: Vec<String>,
     pub direct_domains: Vec<String>,
@@ -73,6 +74,8 @@ struct RouteSnapshot {
     overseas_dns: Vec<Ipv4Addr>,
     dns_listen: Option<SocketAddr>,
     lan_direct_src: Vec<Ipv4Net>,
+    lan_policies: Vec<crate::context::config::LanPolicy>,
+    preset_gateway: Option<Ipv4Addr>,
     lan_proxy_src: Vec<Ipv4Net>,
     lan_proxy_ifaces: Vec<String>,
     direct_domains: Vec<String>,
@@ -250,8 +253,9 @@ impl RouteController {
         &self,
         policy_mode: Option<RoutePolicyMode>,
         direct_rules: &[DirectRouteRule],
+        preset: bool,
     ) {
-        let want_geoip = Self::effective_wants_geoip(policy_mode, direct_rules);
+        let want_geoip = preset || Self::effective_wants_geoip(policy_mode, direct_rules);
         let (need_init, new_cancel) = {
             let mut state = self.inner.state.lock().await;
             if !want_geoip {
@@ -281,8 +285,18 @@ impl RouteController {
         }
     }
 
-    async fn sync_geosite_lifecycle(&self, policy_mode: Option<RoutePolicyMode>) {
-        let want_geosite = matches!(policy_mode, Some(RoutePolicyMode::Smart));
+    fn wants_geosite(
+        mode: Option<RoutePolicyMode>,
+        policies: &[crate::context::config::LanPolicy],
+    ) -> bool {
+        mode == Some(RoutePolicyMode::Smart)
+            || (mode == Some(RoutePolicyMode::Full)
+                && policies
+                    .iter()
+                    .any(|p| p.mode == crate::context::config::LanMode::Smart))
+    }
+
+    async fn sync_geosite_lifecycle(&self, want_geosite: bool) {
         let (need_init, new_cancel) = {
             let mut state = self.inner.state.lock().await;
             if !want_geosite {
@@ -318,9 +332,39 @@ impl RouteController {
         self.inner
             .geosite
             .set_custom_domains(&cfg.direct_domains, &cfg.overseas_domains);
-        self.sync_geoip_lifecycle(cfg.route_policy, &cfg.direct_rules)
+        let mut policies =
+            crate::context::config::parse_lan_policies(&cfg.lan_policies, None).unwrap_or_default();
+        if !cfg!(target_os = "linux") {
+            policies.clear();
+        }
+        policies.retain(|p| {
+            let valid = p.gateway.is_none_or(|g| {
+                cfg.virtual_network
+                    .is_some_and(|n| n.contains(&g) && g != n.network() && g != n.broadcast())
+                    && Some(g) != cfg.virtual_ip
+            });
+            if !valid {
+                log::warn!("源网段 {} 的远端网关不在当前 VNT 网络中，跳过该规则", p.src);
+            }
+            valid
+        });
+        let preset_gateway = if cfg!(target_os = "linux") {
+            cfg.tunnel_routes
+                .iter()
+                .find(|r| r.net.prefix_len() == 0)
+                .map(|r| r.target_ip)
+                .or_else(|| policies.iter().find_map(|p| p.gateway))
+        } else {
+            None
+        };
+        self.sync_geoip_lifecycle(
+            cfg.route_policy,
+            &cfg.direct_rules,
+            preset_gateway.is_some(),
+        )
+        .await;
+        self.sync_geosite_lifecycle(Self::wants_geosite(cfg.route_policy, &policies))
             .await;
-        self.sync_geosite_lifecycle(cfg.route_policy).await;
         let protected_server_ips = extract_literal_ipv4s(&cfg.server_addrs);
         let mut state = self.inner.state.lock().await;
         state.tunnel_routes = cfg.tunnel_routes;
@@ -330,6 +374,8 @@ impl RouteController {
         state.domestic_dns = cfg.domestic_dns;
         state.overseas_dns = cfg.overseas_dns;
         state.dns_listen = cfg.dns_listen;
+        state.preset_gateway = preset_gateway;
+        state.lan_policies = policies;
         state.lan_direct_src = cfg.lan_direct_src;
         state.lan_proxy_src = cfg.lan_proxy_src;
         state.lan_proxy_ifaces = cfg.lan_proxy_ifaces;
@@ -344,24 +390,25 @@ impl RouteController {
     /// Instant runtime one-click switch between `smart`, `full`, and `lan` modes
     /// without disconnecting the VNT session.
     pub(crate) async fn set_policy_mode(&self, mode: RoutePolicyMode) -> RouteControlStatus {
-        let direct_rules = {
+        let (direct_rules, preset, geosite) = {
             let mut state = self.inner.state.lock().await;
             state.enabled = true;
             state.policy_mode = Some(mode);
-            if !Self::effective_wants_geoip(Some(mode), &state.direct_rules)
+            if state.preset_gateway.is_none()
+                && !Self::effective_wants_geoip(Some(mode), &state.direct_rules)
                 && let Some(cancel) = state.geoip_updater_cancel.take()
             {
                 cancel.cancel();
             }
-            if mode != RoutePolicyMode::Smart
-                && let Some(cancel) = state.geosite_updater_cancel.take()
-            {
-                cancel.cancel();
-            }
-            state.direct_rules.clone()
+            (
+                state.direct_rules.clone(),
+                state.preset_gateway.is_some(),
+                Self::wants_geosite(Some(mode), &state.lan_policies),
+            )
         };
-        self.sync_geoip_lifecycle(Some(mode), &direct_rules).await;
-        self.sync_geosite_lifecycle(Some(mode)).await;
+        self.sync_geoip_lifecycle(Some(mode), &direct_rules, preset)
+            .await;
+        self.sync_geosite_lifecycle(geosite).await;
         let state = self.inner.state.lock().await;
         self.apply_locked(&state).await;
         drop(state);
@@ -370,7 +417,7 @@ impl RouteController {
 
     /// Instant runtime on/off switch for external/split routes and tunnel DNS.
     pub(crate) async fn set_enabled(&self, enabled: bool) -> RouteControlStatus {
-        let (policy_mode, direct_rules) = {
+        let (policy_mode, direct_rules, preset, geosite) = {
             let mut state = self.inner.state.lock().await;
             state.enabled = enabled;
             if !enabled {
@@ -381,11 +428,17 @@ impl RouteController {
                     cancel.cancel();
                 }
             }
-            (state.policy_mode, state.direct_rules.clone())
+            (
+                state.policy_mode,
+                state.direct_rules.clone(),
+                state.preset_gateway.is_some(),
+                Self::wants_geosite(state.policy_mode, &state.lan_policies),
+            )
         };
         if enabled {
-            self.sync_geoip_lifecycle(policy_mode, &direct_rules).await;
-            self.sync_geosite_lifecycle(policy_mode).await;
+            self.sync_geoip_lifecycle(policy_mode, &direct_rules, preset)
+                .await;
+            self.sync_geosite_lifecycle(geosite).await;
         }
         let state = self.inner.state.lock().await;
         self.apply_locked(&state).await;
@@ -414,7 +467,8 @@ impl RouteController {
     pub(crate) async fn update_geoip_now(&self) -> anyhow::Result<GeoIpStatus> {
         let geoip_configured = {
             let state = self.inner.state.lock().await;
-            Self::effective_wants_geoip(state.policy_mode, &state.direct_rules)
+            state.preset_gateway.is_some()
+                || Self::effective_wants_geoip(state.policy_mode, &state.direct_rules)
         };
         if !geoip_configured {
             anyhow::bail!("当前未启用 geoip:cn 分流策略，未启用 GeoIP 热更新");
@@ -430,7 +484,10 @@ impl RouteController {
             runtime.clear_cache();
         }
         let state = self.inner.state.lock().await;
-        if state.enabled && Self::effective_wants_geoip(state.policy_mode, &state.direct_rules) {
+        if state.enabled
+            && (state.preset_gateway.is_some()
+                || Self::effective_wants_geoip(state.policy_mode, &state.direct_rules))
+        {
             self.apply_locked(&state).await;
         } else {
             let mut cached = self.inner.cached_status.lock();
@@ -456,6 +513,7 @@ impl RouteController {
             overseas_dns,
             physical_interface: self.inner.physical_interface.clone(),
             tunnel_local_ip: state.virtual_ip,
+            lan_policies: state.lan_policies.clone().into(),
             lan_direct_src: state.lan_direct_src.clone(),
             lan_proxy_src: state.lan_proxy_src.clone(),
         };
@@ -508,7 +566,8 @@ impl RouteController {
     async fn apply_locked(&self, state: &RouteSnapshot) {
         let effective_direct_rules = self.effective_direct_rules(state);
         let direct_cidrs = self.expand_direct_rules(&effective_direct_rules);
-        let geoip_enabled = Self::effective_wants_geoip(state.policy_mode, &state.direct_rules);
+        let geoip_enabled = state.preset_gateway.is_some()
+            || Self::effective_wants_geoip(state.policy_mode, &state.direct_rules);
 
         let effective_tunnel_routes: Vec<NetInput> = match state.policy_mode {
             Some(RoutePolicyMode::Lan) => state
@@ -536,6 +595,19 @@ impl RouteController {
 
         #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
         let (summary, effective_os_dns) = if state.has_device {
+            let shared_smart = state.preset_gateway.is_some()
+                && effective_direct_rules
+                    .iter()
+                    .any(DirectRouteRule::is_geoip_cn);
+            let smart_cidrs = if shared_smart || state.preset_gateway.is_none() {
+                Vec::new()
+            } else {
+                let mut rules = state.direct_rules.clone();
+                if !rules.iter().any(DirectRouteRule::is_geoip_cn) {
+                    rules.push(DirectRouteRule::GeoIpCn);
+                }
+                self.expand_direct_rules(&rules)
+            };
             let plan = SystemRoutePlan {
                 enabled: state.enabled,
                 tunnel_routes: effective_tunnel_routes.clone(),
@@ -544,6 +616,10 @@ impl RouteController {
                 virtual_network: state.virtual_network,
                 protected_server_ips: state.protected_server_ips.clone(),
                 lan_direct_src: state.lan_direct_src.clone(),
+                lan_policies: state.lan_policies.clone(),
+                preset_gateway: state.preset_gateway,
+                shared_smart,
+                smart_cidrs,
                 lan_proxy_src: state.lan_proxy_src.clone(),
                 lan_proxy_ifaces: state.lan_proxy_ifaces.clone(),
             };

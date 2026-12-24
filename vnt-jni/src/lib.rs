@@ -1712,6 +1712,7 @@ fn parse_config_from_json(json_str: &str, managed: bool) -> anyhow::Result<Confi
         overseas_dns,
         dns_listen: cfg.dns_listen,
         lan_direct_src,
+        lan_policies: Vec::new(),
         lan_proxy_src,
         lan_proxy_ifaces,
         direct_domains: cfg.direct_domains,

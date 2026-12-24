@@ -154,3 +154,16 @@ test("custom direct_domains and overseas_domains round-trip cleanly", () => {
   assert.deepEqual(parsed.direct_domains, form.direct_domains);
   assert.deepEqual(parsed.overseas_domains, form.overseas_domains);
 });
+
+test("LAN source policies round trip and can be cleared", () => {
+  const form = emptyFormData();
+  form.lan_policies = [
+    "192.168.60.2-192.168.60.10 smart 10.26.0.2",
+    "192.168.60.2,192.168.60.6 direct",
+    "192.168.2.0/24 lan 10.26.0.3",
+  ];
+  const toml = formToToml(form);
+  assert.deepEqual(parseTomlToForm(toml).lan_policies, form.lan_policies);
+  form.lan_policies = [];
+  assert.doesNotMatch(formToToml(form, toml), /lan_policies/);
+});

@@ -10,6 +10,7 @@ use std::sync::Arc;
 /// one packet cannot observe fields from two configuration revisions.
 #[derive(Clone)]
 pub(crate) struct RuntimePolicy {
+    pub lan_policies: crate::context::lan_trie::LanTrie,
     pub turn: Arc<Vec<TurnRule>>,
     pub punch_model: Arc<Vec<PunchRule>>,
     pub peer_address: Arc<Vec<PeerAddress>>,
@@ -43,6 +44,12 @@ impl RuntimePolicy {
         relay_subnets: AllowSubnetExternalRoute,
     ) -> Self {
         Self {
+            lan_policies: crate::context::config::parse_lan_policies(
+                &config.lan_policies,
+                config.ip,
+            )
+            .unwrap_or_default()
+            .into(),
             turn: Arc::new(config.turn.clone()),
             punch_model: Arc::new(config.punch_model.clone()),
             peer_address: Arc::new(config.peer_address.clone()),

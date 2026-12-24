@@ -20,6 +20,7 @@ export const emptyFormData = () => ({
   overseas_dns: [],
   dns_listen: "",
   lan_direct_src: [],
+  lan_policies: [],
   lan_proxy_src: [],
   lan_proxy_ifaces: [],
   direct_domains: [],
@@ -129,6 +130,7 @@ const formValue = (key, form) => {
       (key === "domestic_dns" ||
         key === "overseas_dns" ||
         key === "lan_direct_src" ||
+        key === "lan_policies" ||
         key === "lan_proxy_src" ||
         key === "lan_proxy_ifaces" ||
         key === "direct_domains" ||
@@ -266,6 +268,12 @@ server = ["tcp://1.2.3.4:29872"]
 
 # 局域网客户端仅代理白名单源 IP/CIDR（非空时仅命中设备走 VNT 分流，其余默认直连）
 # lan_proxy_src = ["192.168.60.100/30"]
+
+# Linux/OpenWrt 源子网策略，最长前缀优先，未匹配时沿用原策略。
+# direct 使用系统主表，smart 仅将需代理的流量交给指定节点，lan 仅转发已有非默认子网路由。
+# 远端节点需允许对应 output，进入 VNT 前须保留设备源 IP。
+# 源地址可用单个 IPv4、CIDR、含首尾的范围或逗号列表，分隔符两侧不加空格。
+# lan_policies = ["192.168.60.2-192.168.60.10 smart 10.26.0.2", "192.168.60.2,192.168.60.6 direct", "192.168.61.0/24 lan 10.26.0.3"]
 
 # Linux/OpenWrt 可选入接口白名单（如 macvlan 接口名，仅该接口进来的流量走 VNT 分流）
 # lan_proxy_ifaces = ["vnt_lan"]

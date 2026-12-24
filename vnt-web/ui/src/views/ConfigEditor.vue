@@ -74,9 +74,19 @@ const sectionExpanded = ref({ ...DEFAULT_SECTIONS });
 const toggleSection = (key) => {
   sectionExpanded.value[key] = !sectionExpanded.value[key];
 };
+const policyParts = (line) => line.split(/\s+/);
+const updatePolicy = (index, field, value) => {
+  const parts = policyParts(formData.value.lan_policies[index]);
+  parts[field] = field === 0 ? value.replace(/\s+/g, "") : value.trim();
+  if (field === 1 && value === "direct") parts.length = 2;
+  formData.value.lan_policies[index] = parts.join(" ");
+};
 // 打开编辑器时重置折叠状态；已有数据的分区自动展开，避免配置被藏起来
 const resetSections = (data) => {
+  if (!Array.isArray(data.lan_policies)) data.lan_policies = [];
   sectionExpanded.value = { ...DEFAULT_SECTIONS };
+  data.lan_policies = data.lan_policies.map((row) => row.trim());
+  if (data.lan_policies.length) sectionExpanded.value.network = true;
   // 隧道 DNS：至少保留一行可编辑地址（列表为空时补一行空地址）
   if (!Array.isArray(data.dns)) data.dns = [];
   if (data.dns.length === 0) data.dns = [""];
@@ -959,6 +969,26 @@ const sectionChevronClass = (expanded) =>
                   </div>
                 </div>
 
+                <section class="mt-4 border-t border-slate-200 pt-4 dark:border-slate-700">
+                  <div class="flex items-center justify-between">
+                    <h4 class="text-sm font-semibold">源子网策略 · Linux / OpenWrt</h4>
+                    <button type="button" class="text-xs font-semibold text-blue-600 dark:text-blue-400"
+                      @click="formData.lan_policies.push(' smart ')">＋ 添加规则</button>
+                  </div>
+                  <p class="mt-1 mb-3 text-xs text-slate-500">支持单个 IPv4、CIDR、连续范围（含首尾）和逗号列表。范围拆成 CIDR 后按最长前缀匹配，未命中时沿用名单和全局策略。</p>
+                  <p class="mb-3 break-words font-mono text-xs text-slate-500">192.168.60.2-192.168.60.10　或　192.168.60.2,192.168.60.6</p>
+                  <div v-for="(line, i) in formData.lan_policies" :key="i" class="mb-2 grid grid-cols-2 gap-2 md:grid-cols-[3fr_1fr_2fr_auto]">
+                    <input aria-label="源 IP、CIDR、范围或列表" class="min-w-0 rounded border bg-transparent px-2 py-2 font-mono text-xs" placeholder="192.168.1.0/24"
+                      :value="policyParts(line)[0]" @input="updatePolicy(i, 0, $event.target.value)" />
+                    <select aria-label="策略" class="rounded border bg-white px-2 text-xs dark:bg-slate-900" :value="policyParts(line)[1]" @change="updatePolicy(i, 1, $event.target.value)">
+                      <option value="direct">直连</option><option value="smart">智能分流</option><option value="lan">仅内网</option>
+                    </select>
+                    <input aria-label="远端 VNT 网关" class="min-w-0 rounded border bg-transparent px-2 py-2 font-mono text-xs disabled:opacity-50"
+                      :disabled="policyParts(line)[1] === 'direct'" :placeholder="policyParts(line)[1] === 'direct' ? '无需网关' : 'VNT 网关 10.26.0.2'"
+                      :value="policyParts(line)[2] || ''" @input="updatePolicy(i, 2, $event.target.value)" />
+                    <button type="button" class="text-xs text-red-500" @click="formData.lan_policies.splice(i, 1)">删除</button>
+                  </div>
+                </section>
                 <!-- 局域网客户端源 IP / 入接口分流控制（Linux / OpenWrt 路由模式） -->
                 <div class="mt-4 border-t border-slate-200 pt-4 dark:border-slate-700">
                   <div class="mb-2 flex items-center justify-between">

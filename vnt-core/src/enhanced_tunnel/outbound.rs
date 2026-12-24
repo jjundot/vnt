@@ -228,7 +228,7 @@ impl EnhancedOutboundInner {
                 return Ok(None);
             }
             self.hybrid_outbound
-                .ethernet_ipv4_outbound(net, data, dest)
+                .ethernet_ipv4_outbound(net, data, src, dest)
                 .await?;
             return Ok(None);
         }
@@ -296,10 +296,11 @@ impl EnhancedOutboundInner {
         };
         for data in packets {
             #[cfg(feature = "quic")]
-            if self
-                .enhanced_quic_outbound
-                .outbound(&net, data.as_ref())
-                .await
+            if (net.network().contains(&dest) || !self.hybrid_outbound.has_source_gateway(src))
+                && self
+                    .enhanced_quic_outbound
+                    .outbound(&net, data.as_ref())
+                    .await
             {
                 // 使用quic 通道传输
                 continue;

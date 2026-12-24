@@ -40,6 +40,7 @@ pub(crate) struct RuntimeDnsConfig {
     pub physical_interface: Option<LocalInterface>,
     pub tunnel_local_ip: Option<Ipv4Addr>,
     pub lan_direct_src: Vec<Ipv4Net>,
+    pub lan_policies: crate::context::lan_trie::LanTrie,
     pub lan_proxy_src: Vec<Ipv4Net>,
 }
 
@@ -179,6 +180,7 @@ impl SplitDnsRuntime {
             || prev.overseas_dns != next.overseas_dns
             || prev.tunnel_local_ip != next.tunnel_local_ip
             || prev.lan_direct_src != next.lan_direct_src
+            || prev.lan_policies != next.lan_policies
             || prev.lan_proxy_src != next.lan_proxy_src;
         self.config.store(Arc::new(next));
         if changed {
@@ -263,23 +265,29 @@ fn bind_listener(
     Err(last_err.unwrap_or_else(|| io::Error::other("no bind address for split DNS")))
 }
 
-/// Returns `true` when `peer_ip` belongs to a direct-only LAN client (excluded via
-/// `lan_direct_src` or outside a non-empty `lan_proxy_src` whitelist). Loopback and
-/// the local VNT virtual IP remain eligible for split DNS unless explicitly excluded.
-fn is_direct_only_client(peer_ip: IpAddr, cfg: &RuntimeDnsConfig) -> bool {
-    let IpAddr::V4(v4) = peer_ip else {
-        return false;
-    };
-    if cfg.lan_direct_src.iter().any(|net| net.contains(&v4)) {
-        return true;
-    }
-    if !cfg.lan_proxy_src.is_empty() {
-        if v4.is_loopback() || cfg.tunnel_local_ip == Some(v4) {
-            return false;
+// Select both the resolver and its cache partition from the same decision.
+// Explicit source rules take precedence over legacy lists and global mode.
+fn client_scope(peer_ip: IpAddr, cfg: &RuntimeDnsConfig) -> CacheScope {
+    if let IpAddr::V4(ip) = peer_ip {
+        if let Some(p) = cfg.lan_policies.lookup(ip) {
+            return match p.mode {
+                crate::context::config::LanMode::Smart => CacheScope::Split,
+                _ => CacheScope::DirectOnly,
+            };
         }
-        return !cfg.lan_proxy_src.iter().any(|net| net.contains(&v4));
+        if cfg.lan_direct_src.iter().any(|net| net.contains(&ip))
+            || (!cfg.lan_proxy_src.is_empty()
+                && !ip.is_loopback()
+                && cfg.tunnel_local_ip != Some(ip)
+                && !cfg.lan_proxy_src.iter().any(|net| net.contains(&ip)))
+        {
+            return CacheScope::DirectOnly;
+        }
     }
-    false
+    match cfg.mode {
+        DnsRouterMode::SmartSplit => CacheScope::Split,
+        DnsRouterMode::FullTunnel => CacheScope::FullTunnel,
+    }
 }
 
 fn qtype_name(qtype: u16) -> String {
@@ -350,13 +358,7 @@ async fn handle_dns_packet(
     let parsed = wire::parse_query(req)?;
     metrics.total_queries.fetch_add(1, Ordering::Relaxed);
 
-    let direct_only_client = is_direct_only_client(peer_ip, cfg);
-    let cache_scope = if direct_only_client {
-        CacheScope::DirectOnly
-    } else {
-        CacheScope::Split
-    };
-
+    let cache_scope = client_scope(peer_ip, cfg);
     if let Some(cached) = cache.get_response(
         cache_scope,
         &parsed.qname,
@@ -371,7 +373,7 @@ async fn handle_dns_packet(
 
     // Direct-only LAN clients always resolve via domestic DNS (preserving A & AAAA)
     // so they never receive overseas CDN IPs that do not match their physical WAN route.
-    if direct_only_client {
+    if cache_scope == CacheScope::DirectOnly {
         metrics.direct_queries.fetch_add(1, Ordering::Relaxed);
         let resp = forward_and_cache(
             req,
@@ -386,13 +388,13 @@ async fn handle_dns_packet(
         return Some(resp);
     }
 
-    let (action, resp) = match cfg.mode {
-        DnsRouterMode::FullTunnel => {
+    let (action, resp) = match cache_scope {
+        CacheScope::FullTunnel => {
             if parsed.qtype == QTYPE_AAAA {
                 metrics.ipv6_blocked.fetch_add(1, Ordering::Relaxed);
                 let empty = wire::build_empty_response(req, &parsed, RCODE_NOERROR);
                 cache.insert_response(
-                    CacheScope::Split,
+                    CacheScope::FullTunnel,
                     &parsed.qname,
                     parsed.qtype,
                     parsed.qclass,
@@ -409,14 +411,15 @@ async fn handle_dns_packet(
                         &parsed,
                         cfg,
                         UpstreamPath::Overseas,
-                        CacheScope::Split,
+                        CacheScope::FullTunnel,
                         cache,
                     )
                     .await,
                 )
             }
         }
-        DnsRouterMode::SmartSplit => {
+        CacheScope::DirectOnly => unreachable!("direct client handled above"),
+        CacheScope::Split => {
             handle_smart_split(req, &parsed, cfg, rules, geoip, cache, metrics).await
         }
     };
@@ -894,6 +897,7 @@ mod tests {
                 physical_interface: None,
                 tunnel_local_ip: None,
                 lan_direct_src: vec![],
+                lan_policies: Default::default(),
                 lan_proxy_src: vec![],
             };
             let rules = crate::dns_router::rules::DomainRules::builtin();
@@ -958,6 +962,7 @@ mod tests {
                 physical_interface: None,
                 tunnel_local_ip: None,
                 lan_direct_src: vec![],
+                lan_policies: Default::default(),
                 lan_proxy_src: vec![],
             };
             let rules = crate::dns_router::rules::DomainRules::builtin();
@@ -986,32 +991,32 @@ mod tests {
             physical_interface: None,
             tunnel_local_ip: Some(Ipv4Addr::new(10, 26, 0, 2)),
             lan_direct_src: vec!["192.168.60.10/32".parse().unwrap()],
+            lan_policies: Default::default(),
             lan_proxy_src: vec!["192.168.60.0/25".parse().unwrap()],
         };
-        // Explicit blacklist beats whitelist.
-        assert!(is_direct_only_client(
-            IpAddr::V4(Ipv4Addr::new(192, 168, 60, 10)),
-            &cfg
-        ));
-        // Inside whitelist -> split DNS.
-        assert!(!is_direct_only_client(
-            IpAddr::V4(Ipv4Addr::new(192, 168, 60, 20)),
-            &cfg
-        ));
-        // Outside whitelist -> direct-only DNS.
-        assert!(is_direct_only_client(
-            IpAddr::V4(Ipv4Addr::new(192, 168, 60, 200)),
-            &cfg
-        ));
-        // Host loopback & tunnel local IP stay split DNS.
-        assert!(!is_direct_only_client(
-            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
-            &cfg
-        ));
-        assert!(!is_direct_only_client(
-            IpAddr::V4(Ipv4Addr::new(10, 26, 0, 2)),
-            &cfg
-        ));
+        let scope = |addr: &str| client_scope(addr.parse().unwrap(), &cfg);
+        assert_eq!(scope("192.168.60.10"), CacheScope::DirectOnly);
+        assert_eq!(scope("192.168.60.20"), CacheScope::Split);
+        assert_eq!(scope("192.168.60.200"), CacheScope::DirectOnly);
+        assert_eq!(scope("127.0.0.1"), CacheScope::Split);
+        assert_eq!(scope("10.26.0.2"), CacheScope::Split);
+
+        let mut mixed = cfg;
+        mixed.mode = DnsRouterMode::FullTunnel;
+        mixed.lan_policies = crate::context::config::parse_lan_policies(
+            &[
+                "192.168.60.10,192.168.60.200 smart 10.26.0.3".into(),
+                "192.168.60.11 lan 10.26.0.3".into(),
+            ],
+            None,
+        )
+        .unwrap()
+        .into();
+        let scope = |addr: &str| client_scope(addr.parse().unwrap(), &mixed);
+        assert_eq!(scope("192.168.60.10"), CacheScope::Split);
+        assert_eq!(scope("192.168.60.200"), CacheScope::Split);
+        assert_eq!(scope("192.168.60.11"), CacheScope::DirectOnly);
+        assert_eq!(scope("192.168.60.20"), CacheScope::FullTunnel);
     }
 
     #[test]

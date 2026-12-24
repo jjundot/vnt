@@ -292,6 +292,7 @@ impl PacketLossStats {
 }
 
 pub mod config;
+pub(crate) mod lan_trie;
 pub(crate) mod nat;
 
 #[derive(Clone, Default)]

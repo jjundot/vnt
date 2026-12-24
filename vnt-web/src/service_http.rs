@@ -583,6 +583,9 @@ pub struct StartConfig {
     /// 局域网直连排除源 IP/CIDR（黑名单）
     #[serde(default)]
     pub lan_direct_src: Vec<String>,
+    /// Linux/OpenWrt 源地址规则，支持 IPv4、CIDR、起止范围及逗号列表，后接策略和远端节点 IP。
+    #[serde(default)]
+    pub lan_policies: Vec<String>,
     /// 局域网仅代理白名单源 IP/CIDR
     #[serde(default)]
     pub lan_proxy_src: Vec<String>,
@@ -623,6 +626,7 @@ impl StartConfig {
         parse_dns_servers(&self.domestic_dns)?;
         parse_dns_servers(&self.overseas_dns)?;
         parse_lan_source_cidrs(&self.lan_direct_src)?;
+        vnt_core::context::config::validate_lan_policies(&self.lan_policies, self.ip)?;
         parse_lan_source_cidrs(&self.lan_proxy_src)?;
         parse_lan_proxy_ifaces(&self.lan_proxy_ifaces)?;
         if let Some(url) = self
@@ -2841,6 +2845,7 @@ fn convert_config(cfg: StartConfig) -> anyhow::Result<CoreConfig> {
         overseas_dns,
         dns_listen: cfg.dns_listen,
         lan_direct_src,
+        lan_policies: cfg.lan_policies.clone(),
         lan_proxy_src,
         lan_proxy_ifaces,
         direct_domains: cfg.direct_domains,
@@ -3532,6 +3537,7 @@ config_name = "local-label"
             overseas_dns: Vec::new(),
             dns_listen: None,
             lan_direct_src: Vec::new(),
+            lan_policies: Vec::new(),
             lan_proxy_src: Vec::new(),
             lan_proxy_ifaces: Vec::new(),
             direct_domains: Vec::new(),
@@ -3611,11 +3617,16 @@ network_code = "test"
         let mut lan_cfg = new_test_config();
         lan_cfg.lan_direct_src = vec!["192.168.60.10".into(), "192.168.60.128/25".into()];
         lan_cfg.lan_proxy_src = vec!["192.168.60.100/30".into()];
+        lan_cfg.lan_policies = vec![
+            "192.168.60.2-192.168.60.10 smart 10.26.0.3".into(),
+            "192.168.60.2,192.168.60.6 direct".into(),
+        ];
         lan_cfg.lan_proxy_ifaces = vec!["vnt_lan".into()];
         lan_cfg.validate().unwrap();
         let lan_core = convert_config(lan_cfg.clone()).unwrap();
         assert_eq!(lan_core.lan_direct_src.len(), 2);
         assert_eq!(lan_core.lan_proxy_src.len(), 1);
+        assert_eq!(lan_core.lan_policies, lan_cfg.lan_policies);
         assert_eq!(lan_core.lan_proxy_ifaces, vec!["vnt_lan"]);
 
         lan_cfg.lan_proxy_ifaces = vec!["bad iface!".into()];

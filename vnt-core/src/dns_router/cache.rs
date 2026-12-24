@@ -18,6 +18,7 @@ pub enum DomainVerdict {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum CacheScope {
+    FullTunnel,
     Split,
     DirectOnly,
 }

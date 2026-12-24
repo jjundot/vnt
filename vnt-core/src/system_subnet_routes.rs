@@ -27,6 +27,10 @@ use linux_netlink::{Route, SystemRouteBackend};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SystemRoutePlan {
+    pub lan_policies: Vec<crate::context::config::LanPolicy>,
+    pub preset_gateway: Option<Ipv4Addr>,
+    pub shared_smart: bool,
+    pub smart_cidrs: Vec<Ipv4Net>,
     pub enabled: bool,
     pub tunnel_routes: Vec<NetInput>,
     pub direct_cidrs: Vec<Ipv4Net>,
@@ -213,16 +217,8 @@ impl SystemRouteReconciler {
         }
 
         #[cfg(target_os = "linux")]
-        let direct_count = self.apply_linux_default(
-            default_gateway,
-            &plan.direct_cidrs,
-            &forced_dns_cidrs,
-            &non_default,
-            plan.virtual_network,
-            &plan.lan_direct_src,
-            &plan.lan_proxy_src,
-            &plan.lan_proxy_ifaces,
-        );
+        let direct_count =
+            self.apply_linux_default(default_gateway, &forced_dns_cidrs, &non_default, &plan);
 
         #[cfg(windows)]
         let direct_count = self.apply_windows_default(
@@ -264,6 +260,8 @@ impl SystemRouteReconciler {
             } else {
                 "full-tunnel"
             }
+        } else if default_installed_count > 0 && !plan.lan_policies.is_empty() {
+            "source-policy"
         } else if !non_default.is_empty() {
             "subnet"
         } else {
@@ -283,19 +281,16 @@ impl SystemRouteReconciler {
     }
 
     #[cfg(target_os = "linux")]
-    #[allow(clippy::too_many_arguments)]
     fn apply_linux_default(
         &mut self,
         gateway: Option<Ipv4Addr>,
-        direct_cidrs: &[Ipv4Net],
         forced_dns_cidrs: &[Ipv4Net],
         explicit_tunnel_routes: &[NetInput],
-        virtual_network: Option<Ipv4Net>,
-        lan_direct_src: &[Ipv4Net],
-        lan_proxy_src: &[Ipv4Net],
-        lan_proxy_ifaces: &[String],
+        plan: &SystemRoutePlan,
     ) -> usize {
-        let Some(gateway) = gateway else {
+        let direct_cidrs = plan.direct_cidrs.as_slice();
+        let source_only = gateway.is_none();
+        let Some(gateway) = gateway.or(plan.preset_gateway) else {
             self.default_route = None;
             if let Some(active) = &self.transport_route_active {
                 active.store(false, Ordering::Release);
@@ -303,16 +298,28 @@ impl SystemRouteReconciler {
             return 0;
         };
 
-        let effective_direct = compute_effective_direct_cidrs(
-            direct_cidrs,
-            forced_dns_cidrs,
-            explicit_tunnel_routes,
-            virtual_network,
-        );
+        // Explicit routes already win via MAIN suppress_prefixlength 0.
+        // Shared split mode handles DNS exceptions in a separate lookup.
+        let effective_direct: std::borrow::Cow<'_, [Ipv4Net]> = if plan.shared_smart {
+            direct_cidrs.into()
+        } else {
+            compute_effective_direct_cidrs(
+                direct_cidrs,
+                forced_dns_cidrs,
+                explicit_tunnel_routes,
+                plan.virtual_network,
+            )
+            .into()
+        };
         let client_policy = linux_default::ClientPolicySpec {
-            lan_direct_src: lan_direct_src.to_vec(),
-            lan_proxy_src: lan_proxy_src.to_vec(),
-            lan_proxy_ifaces: lan_proxy_ifaces.to_vec(),
+            source_only,
+            shared_smart: plan.shared_smart,
+            policies: plan.lan_policies.clone(),
+            smart: plan.smart_cidrs.clone(),
+            lan: explicit_tunnel_routes.iter().map(|r| r.net).collect(),
+            lan_direct_src: plan.lan_direct_src.clone(),
+            lan_proxy_src: plan.lan_proxy_src.clone(),
+            lan_proxy_ifaces: plan.lan_proxy_ifaces.clone(),
             local_forced_tunnel_dns: forced_dns_cidrs.to_vec(),
         };
 

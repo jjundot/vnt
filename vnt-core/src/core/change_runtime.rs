@@ -55,6 +55,7 @@ impl NetworkManager {
             || change.config.overseas_dns != self.config.overseas_dns
             || change.config.dns_listen != self.config.dns_listen
             || change.config.lan_direct_src != self.config.lan_direct_src
+            || change.config.lan_policies != self.config.lan_policies
             || change.config.lan_proxy_src != self.config.lan_proxy_src
             || change.config.lan_proxy_ifaces != self.config.lan_proxy_ifaces
             || change.config.direct_domains != self.config.direct_domains
@@ -291,6 +292,7 @@ impl NetworkManager {
                     overseas_dns: change.config.overseas_dns.clone(),
                     dns_listen: change.config.dns_listen,
                     lan_direct_src: change.config.lan_direct_src.clone(),
+                    lan_policies: change.config.lan_policies.clone(),
                     lan_proxy_src: change.config.lan_proxy_src.clone(),
                     lan_proxy_ifaces: change.config.lan_proxy_ifaces.clone(),
                     direct_domains: change.config.direct_domains.clone(),
@@ -675,6 +677,7 @@ impl NetworkManager {
         self.config.overseas_dns = change.config.overseas_dns.clone();
         self.config.dns_listen = change.config.dns_listen;
         self.config.lan_direct_src = change.config.lan_direct_src.clone();
+        self.config.lan_policies = change.config.lan_policies.clone();
         self.config.lan_proxy_src = change.config.lan_proxy_src.clone();
         self.config.lan_proxy_ifaces = change.config.lan_proxy_ifaces.clone();
         self.config.direct_domains = change.config.direct_domains.clone();
@@ -709,7 +712,8 @@ fn server_fields_differ(current: &Config, target: &Config) -> bool {
 
 /// 策略类字段差分：可通过 apply_policy_change 热应用的字段集合。
 fn policy_fields_differ(current: &Config, target: &Config) -> bool {
-    current.turn != target.turn
+    current.lan_policies != target.lan_policies
+        || current.turn != target.turn
         || current.punch_model != target.punch_model
         || current.peer_address != target.peer_address
         || current.compress != target.compress
@@ -804,6 +808,11 @@ mod tests {
     fn policy_field_changes_are_detected() {
         let current = Config::default();
         assert!(!policy_fields_differ(&current, &current));
+        let mut target = current.clone();
+        target
+            .lan_policies
+            .push("192.168.1.0/24 smart 10.26.0.2".into());
+        assert!(policy_fields_differ(&current, &target));
 
         let mut target = current.clone();
         target.no_punch = true;

@@ -68,6 +68,8 @@ pub struct FileConfig {
     pub dns_listen: Option<SocketAddr>,
     /// 局域网客户端直连排除源 IP/CIDR（黑名单）
     pub lan_direct_src: Option<Vec<String>>,
+    /// Linux/OpenWrt 源地址规则，支持 IPv4、CIDR、起止范围及逗号列表，后接策略和远端节点 IP。
+    pub lan_policies: Option<Vec<String>>,
     /// 局域网客户端仅代理白名单源 IP/CIDR
     pub lan_proxy_src: Option<Vec<String>>,
     /// Linux/OpenWrt 可选入接口白名单（如 macvlan 接口）
@@ -163,6 +165,7 @@ impl FileConfig {
             overseas_dns,
             dns_listen,
             lan_direct_src,
+            lan_policies,
             lan_proxy_src,
             lan_proxy_ifaces,
             direct_domains,
@@ -600,6 +603,7 @@ fn build_from_args_and_file(args: Args, file: FileConfig) -> anyhow::Result<(Con
                 args.lan_direct_src.clone()
             },
         )?,
+        lan_policies: file.lan_policies.clone().unwrap_or_default(),
         lan_proxy_src: parse_lan_sources(
             if args.lan_proxy_src.is_empty() {
                 file.lan_proxy_src.clone().unwrap_or_default()
@@ -689,6 +693,7 @@ fn build_from_args_only(args: Args) -> anyhow::Result<(Config, CtrlConfig)> {
         overseas_dns: parse_dns_servers(args.overseas_dns.clone())?,
         dns_listen: args.dns_listen,
         lan_direct_src: parse_lan_sources(args.lan_direct_src.clone())?,
+        lan_policies: Vec::new(),
         lan_proxy_src: parse_lan_sources(args.lan_proxy_src.clone())?,
         lan_proxy_ifaces: parse_lan_ifaces(args.lan_proxy_ifaces.clone())?,
         direct_domains: args.direct_domain.clone(),
@@ -770,6 +775,7 @@ fn build_from_file_only(file: FileConfig) -> anyhow::Result<(Config, CtrlConfig)
         overseas_dns: parse_dns_servers(file.overseas_dns.clone().unwrap_or_default())?,
         dns_listen: file.dns_listen,
         lan_direct_src: parse_lan_sources(file.lan_direct_src.clone().unwrap_or_default())?,
+        lan_policies: file.lan_policies.clone().unwrap_or_default(),
         lan_proxy_src: parse_lan_sources(file.lan_proxy_src.clone().unwrap_or_default())?,
         lan_proxy_ifaces: parse_lan_ifaces(file.lan_proxy_ifaces.clone().unwrap_or_default())?,
         direct_domains: file.direct_domains.clone().unwrap_or_default(),
@@ -962,6 +968,12 @@ server = ["{example_protocol}://1.2.3.4:29872"]
 
 # 局域网客户端仅代理白名单源 IP/CIDR（非空时仅命中设备走 VNT 分流，其余 LAN 设备默认直连）
 # lan_proxy_src = ["192.168.60.100/30"]
+
+# Linux/OpenWrt 源子网策略，最长前缀优先，未匹配时沿用原策略。
+# direct 使用系统主表，smart 仅将需代理的流量交给指定节点，lan 仅转发已有非默认子网路由。
+# 远端节点需允许对应 output，进入 VNT 前须保留设备源 IP。
+# 源地址可用单个 IPv4、CIDR、含首尾的范围或逗号列表，分隔符两侧不加空格。
+# lan_policies = ["192.168.60.2-192.168.60.10 smart 10.26.0.2", "192.168.60.2,192.168.60.6 direct", "192.168.61.0/24 lan 10.26.0.3"]
 
 # Linux/OpenWrt 可选入接口白名单（配合 OpenWrt macvlan 双网关，仅指定接口进入 VNT 分流）
 # lan_proxy_ifaces = ["vnt_lan"]

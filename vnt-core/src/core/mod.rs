@@ -889,6 +889,7 @@ impl NetworkManager {
                     overseas_dns: self.config.overseas_dns.clone(),
                     dns_listen: self.config.dns_listen,
                     lan_direct_src: self.config.lan_direct_src.clone(),
+                    lan_policies: self.config.lan_policies.clone(),
                     lan_proxy_src: self.config.lan_proxy_src.clone(),
                     lan_proxy_ifaces: self.config.lan_proxy_ifaces.clone(),
                     direct_domains: self.config.direct_domains.clone(),

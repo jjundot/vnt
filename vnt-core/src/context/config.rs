@@ -582,6 +582,8 @@ pub struct Config {
     pub dns_listen: Option<SocketAddr>,
     /// 局域网客户端直连排除源 IP/CIDR（黑名单：命中设备始终直连物理口且 DNS 走国内，如 NAS/下载机）。
     pub lan_direct_src: Vec<Ipv4Net>,
+    /// Linux/OpenWrt 源地址规则，支持 IPv4、CIDR、起止范围及逗号列表，后接策略和远端节点 IP。
+    pub lan_policies: Vec<String>,
     /// 局域网客户端仅代理白名单源 IP/CIDR（非空时仅命中设备走 VNT 分流，其余 LAN 设备默认直连）。
     pub lan_proxy_src: Vec<Ipv4Net>,
     /// Linux/OpenWrt 可选入接口白名单（`ip rule iif <iface>`，如 macvlan 接口 `vnt_lan` 配合 60.1/60.2 双网关）。
@@ -752,6 +754,7 @@ impl Config {
             table.insert("dns_listen".into(), dns_listen.to_string().into());
         }
         insert_string_array(&mut table, "lan_direct_src", &self.lan_direct_src);
+        insert_string_array(&mut table, "lan_policies", &self.lan_policies);
         insert_string_array(&mut table, "lan_proxy_src", &self.lan_proxy_src);
         insert_string_array(&mut table, "lan_proxy_ifaces", &self.lan_proxy_ifaces);
         insert_string_array(&mut table, "direct_domains", &self.direct_domains);
@@ -822,6 +825,7 @@ impl Config {
     }
 
     pub fn normalize(&mut self) -> anyhow::Result<()> {
+        validate_lan_policies(&self.lan_policies, self.ip)?;
         self.check_turn_rules()?;
         if let Some(url) = self
             .geoip_url
@@ -967,6 +971,7 @@ impl Config {
     }
 
     pub fn check(&self) -> anyhow::Result<()> {
+        parse_lan_policies(&self.lan_policies, self.ip)?;
         self.check_transport_features()?;
         self.check_tunnel_addr()?;
         #[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
@@ -1613,4 +1618,79 @@ mod tests {
         let config = Config::default();
         assert!(config.dns.is_empty());
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LanMode {
+    Direct,
+    Smart,
+    Lan,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LanPolicy {
+    pub src: Ipv4Net,
+    pub mode: LanMode,
+    pub gateway: Option<Ipv4Addr>,
+}
+pub fn validate_lan_policies(rows: &[String], ip: Option<VirtualIp>) -> anyhow::Result<()> {
+    parse_lan_policies(rows, ip).map(|_| ())
+}
+pub(crate) fn parse_lan_policies(
+    rows: &[String],
+    ip: Option<VirtualIp>,
+) -> anyhow::Result<Vec<LanPolicy>> {
+    let mut seen = HashSet::new();
+    let mut rules = Vec::new();
+    for row in rows {
+        let mut fields = row.split_whitespace();
+        let sources = fields.next().unwrap_or_default();
+        let mode = match fields.next() {
+            Some("direct") => LanMode::Direct,
+            Some("smart") => LanMode::Smart,
+            Some("lan") => LanMode::Lan,
+            _ => bail!("lan_policies 策略应为 direct、smart 或 lan: {row}"),
+        };
+        let gateway = fields.next().map(str::parse::<Ipv4Addr>).transpose()?;
+        if fields.next().is_some() || (mode != LanMode::Direct && gateway.is_none()) {
+            bail!("lan_policies 格式: 源地址 策略 远端网关: {row}")
+        }
+        if let Some(g) = gateway {
+            if g.is_unspecified()
+                || g.is_multicast()
+                || g.is_loopback()
+                || g.is_broadcast()
+                || ip.is_some_and(|i| {
+                    !i.network().contains(&g)
+                        || i.ip() == g
+                        || g == i.network().network()
+                        || g == i.network().broadcast()
+                })
+            {
+                bail!("lan_policies 网关必须为 VNT 网段中的其他节点: {g}")
+            }
+        }
+        for item in sources.split(',') {
+            let nets = if let Some((first, last)) = item.split_once('-') {
+                let first = u32::from(first.parse::<Ipv4Addr>()?);
+                let last = u32::from(last.parse::<Ipv4Addr>()?);
+                if first > last {
+                    bail!("lan_policies 地址范围起点大于终点: {item}")
+                }
+                // Inclusive user range, half-open u64 intervals (including 255.255.255.255).
+                crate::nat::cidr_set::intervals_to_cidrs(&[(u64::from(first), u64::from(last) + 1)])
+            } else if item.contains('/') {
+                vec![item.parse::<Ipv4Net>()?.trunc()]
+            } else {
+                vec![Ipv4Net::new_assert(item.parse()?, 32)]
+            };
+            for src in nets {
+                if src.prefix_len() == 0 || !seen.insert(src) {
+                    bail!("lan_policies 源网段重复或为 /0: {src}")
+                }
+                rules.push(LanPolicy { src, mode, gateway });
+            }
+        }
+    }
+    rules.sort_by_key(|r| std::cmp::Reverse(r.src.prefix_len()));
+    Ok(rules)
 }

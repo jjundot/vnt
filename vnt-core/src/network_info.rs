@@ -59,6 +59,7 @@ pub fn merge_present_config(
     overlay!("overseas_dns", overseas_dns);
     overlay!("dns_listen", dns_listen);
     overlay!("lan_direct_src", lan_direct_src);
+    overlay!("lan_policies", lan_policies);
     overlay!("lan_proxy_src", lan_proxy_src);
     overlay!("lan_proxy_ifaces", lan_proxy_ifaces);
     overlay!("direct_domains", direct_domains);
