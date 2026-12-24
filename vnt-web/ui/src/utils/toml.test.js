@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { emptyFormData, formToToml, parseTomlToForm } from "./toml.js";
+import {
+  DEFAULT_DOMESTIC_DNS,
+  DEFAULT_OVERSEAS_DNS,
+  NEW_CONFIG_TEMPLATE,
+  emptyFormData,
+  formToToml,
+  parseTomlToForm,
+} from "./toml.js";
 
 test("DNS addresses work without a separate switch", () => {
   const form = emptyFormData();
@@ -174,4 +181,29 @@ test("LAN source policies round trip and can be cleared", () => {
   assert.deepEqual(parseTomlToForm(toml).lan_policies, form.lan_policies);
   form.lan_policies = [];
   assert.doesNotMatch(formToToml(form, toml), /lan_policies/);
+});
+
+test("domestic and overseas DNS default to three servers each and save edits cleanly", () => {
+  const fresh = emptyFormData();
+  assert.deepEqual(fresh.domestic_dns, DEFAULT_DOMESTIC_DNS);
+  assert.deepEqual(fresh.overseas_dns, DEFAULT_OVERSEAS_DNS);
+
+  const templateForm = parseTomlToForm(NEW_CONFIG_TEMPLATE);
+  assert.deepEqual(templateForm.domestic_dns, DEFAULT_DOMESTIC_DNS);
+  assert.deepEqual(templateForm.overseas_dns, DEFAULT_OVERSEAS_DNS);
+
+  const source = 'network_code = "demo"\nroute_policy = "direct"\n';
+  const loaded = parseTomlToForm(source);
+  assert.deepEqual(loaded.domestic_dns, DEFAULT_DOMESTIC_DNS);
+  assert.deepEqual(loaded.overseas_dns, DEFAULT_OVERSEAS_DNS);
+  assert.equal(formToToml(loaded, source), source);
+
+  loaded.domestic_dns = ["223.5.5.5", "180.76.76.76", "114.114.114.114"];
+  loaded.overseas_dns = ["1.1.1.1", "8.8.4.4", "9.9.9.9"];
+  const saved = formToToml(loaded, source);
+  assert.match(saved, /domestic_dns = \["223\.5\.5\.5", "180\.76\.76\.76", "114\.114\.114\.114"\]/);
+  assert.match(saved, /overseas_dns = \["1\.1\.1\.1", "8\.8\.4\.4", "9\.9\.9\.9"\]/);
+  const reparsed = parseTomlToForm(saved);
+  assert.deepEqual(reparsed.domestic_dns, loaded.domestic_dns);
+  assert.deepEqual(reparsed.overseas_dns, loaded.overseas_dns);
 });

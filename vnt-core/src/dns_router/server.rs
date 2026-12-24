@@ -16,6 +16,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
+#[cfg(target_os = "android")]
+use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -88,6 +90,8 @@ impl SplitDnsRuntime {
         geosite: GeoSiteManager,
     ) -> io::Result<Self> {
         let (socket, listen_addr) = bind_listener(preferred_bind, virtual_ip)?;
+        #[cfg(target_os = "android")]
+        let tcp_listener = TcpListener::bind(listen_addr).await?;
         let socket = Arc::new(socket);
         let config = Arc::new(ArcSwap::from_pointee(initial_config));
         let cache = Arc::new(DnsCache::new());
@@ -98,11 +102,60 @@ impl SplitDnsRuntime {
         let task_socket = socket.clone();
         let task_config = config.clone();
         let task_geosite = geosite.clone();
-        let task_geoip = geoip;
+        let task_geoip = geoip.clone();
         let task_cache = cache.clone();
         let task_metrics = metrics.clone();
         let task_logs = query_logs.clone();
         let task_cancel = cancel.clone();
+
+        #[cfg(target_os = "android")]
+        {
+            let config = config.clone();
+            let geosite = geosite.clone();
+            let cache = cache.clone();
+            let metrics = metrics.clone();
+            let logs = query_logs.clone();
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_QUERIES));
+                loop {
+                    let accepted = tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        accepted = tcp_listener.accept() => accepted,
+                    };
+                    let Ok((mut stream, peer)) = accepted else { break };
+                    let Ok(permit) = semaphore.clone().try_acquire_owned() else { continue };
+                    let (config, geosite, geoip) = (config.clone(), geosite.clone(), geoip.clone());
+                    let (cache, metrics, logs, cancel) =
+                        (cache.clone(), metrics.clone(), logs.clone(), cancel.clone());
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        loop {
+                            let exchange = async {
+                                let len = usize::from(stream.read_u16().await?);
+                                let mut req = vec![0; len];
+                                stream.read_exact(&mut req).await?;
+                                let response = handle_dns_packet(
+                                    peer.ip(), &req, &config.load(), &geosite.rules(),
+                                    &geoip, &cache, &metrics, Some(&logs),
+                                ).await.ok_or(io::ErrorKind::InvalidData)?;
+                                let len = u16::try_from(response.len())
+                                    .map_err(|_| io::ErrorKind::InvalidData)?;
+                                stream.write_u16(len).await?;
+                                stream.write_all(&response).await
+                            };
+                            let result = tokio::select! {
+                                _ = cancel.cancelled() => break,
+                                result = tokio::time::timeout(Duration::from_secs(10), exchange) => result,
+                            };
+                            if !matches!(result, Ok(Ok(()))) {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+        }
 
         tokio::spawn(async move {
             let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_QUERIES));
@@ -775,6 +828,11 @@ fn bind_upstream_udp(
             cfg.physical_interface.as_ref(),
         ),
         UpstreamPath::Overseas => {
+            #[cfg(target_os = "android")]
+            return {
+                let ip = cfg.tunnel_local_ip.ok_or(io::ErrorKind::AddrNotAvailable)?;
+                crate::utils::socket::bind_udp(SocketAddr::from((ip, 0)), None)
+            };
             #[cfg(windows)]
             if let Some(tun_ip) = cfg.tunnel_local_ip {
                 let tun_local = SocketAddr::V4(SocketAddrV4::new(tun_ip, 0));
@@ -782,6 +840,7 @@ fn bind_upstream_udp(
                     return Ok(sock);
                 }
             }
+            #[cfg(not(target_os = "android"))]
             crate::utils::socket::bind_udp(any_local, None)
         }
     }
@@ -809,6 +868,8 @@ async fn query_tcp_fallback(
             }
         }
         UpstreamPath::Overseas => {
+            #[cfg(target_os = "android")]
+            socket.bind(&SocketAddr::from((cfg.tunnel_local_ip?, 0)).into()).ok()?;
             #[cfg(windows)]
             if let Some(tun_ip) = cfg.tunnel_local_ip {
                 let _ = socket.bind(&SocketAddr::V4(SocketAddrV4::new(tun_ip, 0)).into());

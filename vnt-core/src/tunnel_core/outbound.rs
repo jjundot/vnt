@@ -1035,8 +1035,18 @@ impl HybridOutbound {
     pub async fn server_relay_outbound(
         &self,
         net: NetworkAddr,
+        data: TransmissionBytes,
+        dest: Ipv4Addr,
+    ) -> anyhow::Result<()> {
+        self.server_relay_outbound_to(net, data, dest, None).await
+    }
+
+    async fn server_relay_outbound_to(
+        &self,
+        net: NetworkAddr,
         mut data: TransmissionBytes,
         dest: Ipv4Addr,
+        tagged_gateway: Option<Ipv4Addr>,
     ) -> anyhow::Result<()> {
         let Some(msg_type) = self.relay_msg_type(&dest) else {
             return Ok(());
@@ -1052,6 +1062,7 @@ impl HybridOutbound {
             || (ipv4.get_source() != net.ip
                 && !self.policy.load().relay_subnets.allow(&ipv4.get_source()))
             || (ipv4.get_destination() != dest
+                && tagged_gateway != Some(dest)
                 && self.source_route(net, ipv4.get_source(), ipv4.get_destination()) != Some(dest))
         {
             return Ok(());
@@ -1070,6 +1081,24 @@ impl HybridOutbound {
         self.basic_outbound.send_server_raw(dest, packet).await?;
         self.traffic_stats.record_tx(dest, len);
         Ok(())
+    }
+    #[cfg(target_os = "android")]
+    pub(crate) fn android_tagged_gateway(
+        &self,
+        net: NetworkAddr,
+        packet: &Ipv4Packet<'_>,
+    ) -> Option<Ipv4Addr> {
+        let destination = packet.get_destination();
+        if packet.get_source() != net.ip
+            || net.network().contains(&destination)
+            || self.external_route.specific_route(&destination).is_some()
+        {
+            return None;
+        }
+        self.policy.android_gateway(packet.get_dscp()).filter(|gateway| {
+            net.network().contains(gateway) && *gateway != net.ip
+                && *gateway != net.broadcast && *gateway != net.network().network()
+        })
     }
     #[cfg(feature = "quic")]
     pub async fn outbound_raw(
@@ -1106,29 +1135,25 @@ impl HybridOutbound {
         self.ipv4_outbound(net, data).await
     }
     #[cfg(feature = "quic")]
-    pub(crate) fn has_source_gateway(&self, src: Ipv4Addr) -> bool {
-        cfg!(target_os = "linux")
-            && self
-                .policy
-                .load()
-                .lan_policies
-                .lookup(src)
+    pub(crate) fn has_source_gateway(&self, src: Ipv4Addr, dst: Ipv4Addr) -> bool {
+        if self.external_route.specific_route(&dst).is_some() {
+            return false;
+        }
+        let policy = self.policy.load();
+        (cfg!(target_os = "linux") || cfg!(target_os = "android") && policy.no_nat)
+            && policy.lan_policies.lookup(src)
                 .is_some_and(|p| p.mode != crate::context::config::LanMode::Direct)
     }
     fn source_route(&self, net: NetworkAddr, src: Ipv4Addr, dst: Ipv4Addr) -> Option<Ipv4Addr> {
-        if cfg!(target_os = "linux") && !net.network().contains(&dst) {
-            if let Some(p) = self.policy.load().lan_policies.lookup(src) {
-                if p.mode != crate::context::config::LanMode::Direct {
-                    return p.gateway.filter(|g| {
-                        net.network().contains(g)
-                            && *g != net.ip
-                            && *g != net.broadcast
-                            && *g != net.network().network()
-                    });
-                }
-            }
-        }
-        self.external_route.route(&dst)
+        let policy = self.policy.load();
+        resolve_source_route(
+            net,
+            src,
+            dst,
+            &self.external_route,
+            &policy.lan_policies,
+            cfg!(target_os = "linux") || (cfg!(target_os = "android") && policy.no_nat),
+        )
     }
     pub async fn ipv4_outbound(
         &self,
@@ -1142,8 +1167,23 @@ impl HybridOutbound {
         let mut dest = ipv4.get_destination();
         let len = data.len() as u64;
         let dest_is_overlay = net.network().contains(&dest);
+        #[cfg(target_os = "android")]
+        let tagged_gateway = self.android_tagged_gateway(net, &ipv4);
+        #[cfg(not(target_os = "android"))]
+        let tagged_gateway = None;
+        #[cfg(target_os = "android")]
+        let data = if tagged_gateway.is_some() {
+            let mut data = data;
+            let mut packet = pnet_packet::ipv4::MutableIpv4Packet::new(data.as_mut())
+                .expect("already parsed IPv4 packet");
+            packet.set_dscp(0);
+            packet.set_checksum(pnet_packet::ipv4::checksum(&packet.to_immutable()));
+            data
+        } else {
+            data
+        };
         if !dest_is_overlay {
-            if let Some(v) = self.source_route(net, source, dest) {
+            if let Some(v) = tagged_gateway.or_else(|| self.source_route(net, source, dest)) {
                 dest = v;
             } else {
                 return Ok(());
@@ -1165,7 +1205,7 @@ impl HybridOutbound {
         };
         if self.is_relay_client(&dest) {
             for data in packets {
-                self.server_relay_outbound(net, data, dest).await?;
+                self.server_relay_outbound_to(net, data, dest, tagged_gateway).await?;
             }
             return Ok(());
         }
@@ -1398,5 +1438,103 @@ impl HybridOutbound {
 
     pub fn no_nat(&self) -> bool {
         self.policy.load().no_nat
+    }
+}
+
+fn resolve_source_route(
+    net: NetworkAddr,
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    external_route: &SubnetExternalRoute,
+    lan_policies: &crate::context::lan_trie::LanTrie,
+    use_lan_policies: bool,
+) -> Option<Ipv4Addr> {
+    // Explicit non-default subnet routes (e.g. 192.168.69.0/24 -> 192.168.226.69)
+    // always take precedence over per-source egress gateway policies.
+    if let Some(target) = external_route.specific_route(&dst) {
+        return Some(target);
+    }
+    if use_lan_policies
+        && !net.network().contains(&dst)
+        && let Some(p) = lan_policies.lookup(src)
+        && p.mode != crate::context::config::LanMode::Direct
+    {
+        return p.gateway.filter(|g| {
+            net.network().contains(g)
+                && *g != net.ip
+                && *g != net.broadcast
+                && *g != net.network().network()
+        });
+    }
+    external_route.route(&dst)
+}
+
+#[cfg(test)]
+mod source_route_tests {
+    use super::*;
+    use crate::context::config::parse_lan_policies;
+    use crate::context::lan_trie::LanTrie;
+    use crate::nat::NetInput;
+
+    #[test]
+    fn explicit_subnet_route_wins_over_lan_policy_gateway() {
+        let net = NetworkAddr {
+            ip: Ipv4Addr::new(192, 168, 226, 60),
+            prefix_len: 24,
+            broadcast: Ipv4Addr::new(192, 168, 226, 255),
+            gateway: Some(Ipv4Addr::new(192, 168, 226, 1)),
+        };
+        let external_route = SubnetExternalRoute::default();
+        external_route.apply_routes(vec![
+            NetInput {
+                net: "192.168.69.0/24".parse().unwrap(),
+                target_ip: Ipv4Addr::new(192, 168, 226, 69),
+            },
+            NetInput {
+                net: "0.0.0.0/0".parse().unwrap(),
+                target_ip: Ipv4Addr::new(192, 168, 226, 99),
+            },
+        ]);
+        let lan_policies = LanTrie::from(
+            parse_lan_policies(&["192.168.60.123 smart 192.168.226.23".into()], None).unwrap(),
+        );
+
+        let src = Ipv4Addr::new(192, 168, 60, 123);
+        // Custom subnet route 192.168.69.0/24 must go to 192.168.226.69, not smart gateway 192.168.226.23.
+        assert_eq!(
+            resolve_source_route(
+                net,
+                src,
+                Ipv4Addr::new(192, 168, 69, 9),
+                &external_route,
+                &lan_policies,
+                true,
+            ),
+            Some(Ipv4Addr::new(192, 168, 226, 69))
+        );
+        // Public overseas traffic (matching only 0.0.0.0/0) still uses the client's smart gateway.
+        assert_eq!(
+            resolve_source_route(
+                net,
+                src,
+                Ipv4Addr::new(8, 8, 8, 8),
+                &external_route,
+                &lan_policies,
+                true,
+            ),
+            Some(Ipv4Addr::new(192, 168, 226, 23))
+        );
+        // Other clients without a lan_policy fall back to the default 0.0.0.0/0 route.
+        assert_eq!(
+            resolve_source_route(
+                net,
+                Ipv4Addr::new(192, 168, 60, 200),
+                Ipv4Addr::new(8, 8, 8, 8),
+                &external_route,
+                &lan_policies,
+                true,
+            ),
+            Some(Ipv4Addr::new(192, 168, 226, 99))
+        );
     }
 }

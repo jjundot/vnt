@@ -135,8 +135,12 @@ const resetSections = (data) => {
   // 隧道 DNS：至少保留一行可编辑地址（列表为空时补一行空地址）
   if (!Array.isArray(data.dns)) data.dns = [];
   if (data.dns.length === 0) data.dns = [""];
-  if (!Array.isArray(data.domestic_dns)) data.domestic_dns = [];
-  if (!Array.isArray(data.overseas_dns)) data.overseas_dns = [];
+  if (!Array.isArray(data.domestic_dns) || data.domestic_dns.length === 0) {
+    data.domestic_dns = [...DEFAULT_DOMESTIC_DNS];
+  }
+  if (!Array.isArray(data.overseas_dns) || data.overseas_dns.length === 0) {
+    data.overseas_dns = [...DEFAULT_OVERSEAS_DNS];
+  }
   if (!Array.isArray(data.lan_proxy_ifaces)) data.lan_proxy_ifaces = [];
   if (!Array.isArray(data.direct_domains)) data.direct_domains = [];
   if (!Array.isArray(data.overseas_domains)) data.overseas_domains = [];
@@ -379,22 +383,28 @@ const removeDns = (index) => {
 };
 const addDomesticDns = () => {
   if (!Array.isArray(formData.value.domestic_dns)) formData.value.domestic_dns = [];
+  formData.value.domestic_dns_explicit = true;
   formData.value.domestic_dns.push("");
 };
 const removeDomesticDns = (index) => {
+  formData.value.domestic_dns_explicit = true;
   formData.value.domestic_dns.splice(index, 1);
 };
 const fillDefaultDomesticDns = () => {
+  formData.value.domestic_dns_explicit = true;
   formData.value.domestic_dns = [...DEFAULT_DOMESTIC_DNS];
 };
 const addOverseasDns = () => {
   if (!Array.isArray(formData.value.overseas_dns)) formData.value.overseas_dns = [];
+  formData.value.overseas_dns_explicit = true;
   formData.value.overseas_dns.push("");
 };
 const removeOverseasDns = (index) => {
+  formData.value.overseas_dns_explicit = true;
   formData.value.overseas_dns.splice(index, 1);
 };
 const fillDefaultOverseasDns = () => {
+  formData.value.overseas_dns_explicit = true;
   formData.value.overseas_dns = [...DEFAULT_OVERSEAS_DNS];
 };
 const addLanProxyIface = () => {
@@ -859,7 +869,7 @@ const sectionChevronClass = (expanded) =>
 
                 <p class="mt-2 text-xs text-slate-400">
                   <template v-if="formData.route_policy === 'direct'">
-                    默认使用本地出口和系统 DNS，保留 VNT 虚拟网及已配置的远端子网路由。
+                    默认使用本地出口，保留 VNT 虚拟网、远端子网路由及本地 DNS 监听（默认走国内直连 DNS）。
                   </template>
                   <template v-else-if="formData.route_policy === 'smart'">
                     中国大陆流量 (<code class="rounded bg-slate-100 px-1 font-mono dark:bg-slate-800">geoip:cn</code>) 自动走本地直连，其余走远端；内置三段式分流 DNS（带 TTL 缓存，海外自动屏蔽 IPv6 AAAA）。
@@ -868,7 +878,7 @@ const sectionChevronClass = (expanded) =>
                     所有公网 IPv4 流量走远端隧道，DNS 全走海外上游并自动屏蔽 IPv6 (AAAA) 防止绕路。
                   </template>
                   <template v-else-if="formData.route_policy === 'lan'">
-                    仅保留虚拟网与内网子网路由，不接管默认出口和系统 DNS。
+                    仅保留虚拟网与内网子网路由，不接管默认出口和系统 DNS，同时保持本地 DNS 监听（走国内直连 DNS）。
                   </template>
                   <template v-else>
                     未指定策略模式，沿用下方 <code class="rounded bg-slate-100 px-1 font-mono dark:bg-slate-800">dns</code> 与 <code class="rounded bg-slate-100 px-1 font-mono dark:bg-slate-800">direct_route</code> 配置。
@@ -898,20 +908,20 @@ const sectionChevronClass = (expanded) =>
                   </p>
                 </div>
 
-                <!-- 国内 DNS & 海外 DNS 配置 -->
-                <div v-if="formData.route_policy === 'smart' || formData.route_policy === 'full'" class="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
+                <!-- 国内 DNS & 海外 DNS 配置（所有模式均展示并默认预填，支持修改保存） -->
+                <div class="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
                   <!-- 国内直连 DNS -->
-                  <div v-if="formData.route_policy === 'smart'" class="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-700 dark:bg-slate-800/40">
+                  <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-700 dark:bg-slate-800/40">
                     <div class="mb-2 flex items-center justify-between gap-2">
                       <label class="flex items-center text-xs font-semibold text-slate-700 dark:text-slate-200">
                         国内直连 DNS <ConfigHelp :help="configHelp.domestic_dns" />
                       </label>
                       <button type="button" class="text-xs text-indigo-600 hover:underline dark:text-indigo-400" @click="fillDefaultDomesticDns">
-                        填入默认
+                        恢复默认
                       </button>
                     </div>
                     <p class="mb-2 text-[11px] text-slate-400">
-                      留空默认：阿里 223.5.5.5 · 腾讯 119.29.29.29 · 114.114.114.114
+                      默认：阿里 223.5.5.5 · 腾讯 119.29.29.29 · 114.114.114.114
                     </p>
                     <div class="space-y-1.5">
                       <div v-for="(entry, index) in formData.domestic_dns" :key="index" class="flex items-center gap-1.5">
@@ -935,11 +945,11 @@ const sectionChevronClass = (expanded) =>
                         海外隧道 DNS <ConfigHelp :help="configHelp.overseas_dns" />
                       </label>
                       <button type="button" class="text-xs text-indigo-600 hover:underline dark:text-indigo-400" @click="fillDefaultOverseasDns">
-                        填入默认
+                        恢复默认
                       </button>
                     </div>
                     <p class="mb-2 text-[11px] text-slate-400">
-                      留空默认：Cloudflare 1.1.1.1 · Google 8.8.8.8 · OpenDNS 208.67.222.222
+                      默认：Cloudflare 1.1.1.1 · Google 8.8.8.8 · OpenDNS 208.67.222.222
                     </p>
                     <div class="space-y-1.5">
                       <div v-for="(entry, index) in formData.overseas_dns" :key="index" class="flex items-center gap-1.5">
@@ -957,14 +967,14 @@ const sectionChevronClass = (expanded) =>
                   </div>
                 </div>
 
-                <!-- 可选分流 DNS 监听地址 -->
-                <div v-if="formData.route_policy === 'smart' || formData.route_policy === 'full'" class="mt-3">
+                <!-- 可选本地 DNS 监听地址（所有模式均保持监听） -->
+                <div class="mt-3">
                   <label class="mb-1.5 flex items-center text-xs font-medium text-slate-600 dark:text-slate-300">
-                    本地分流 DNS 监听地址（可选） <ConfigHelp :help="configHelp.dns_listen" />
+                    本地 DNS 监听地址（可选） <ConfigHelp :help="configHelp.dns_listen" />
                   </label>
                   <input
                     v-model="formData.dns_listen"
-                    placeholder="留空自动绑定虚拟网卡 IP:53（OpenWrt 53 被占时可填 127.0.0.1:5353）"
+                    placeholder="留空自动绑定虚拟网卡 IP:53（冲突时回退 127.0.0.54:53，OpenWrt 可填 127.0.0.54:53 或 127.0.0.1:5353）"
                     class="input font-mono text-xs"
                   />
                 </div>

@@ -66,6 +66,7 @@ pub struct SubnetExternalRoute {
     route_table: Arc<Mutex<SubnetRouteTables>>,
     applied_routes: Arc<ArcSwap<Vec<NetInput>>>,
     fast_lookup: Arc<ArcSwap<cidr_set::FastIpv4RouteTable>>,
+    specific_fast_lookup: Arc<ArcSwap<cidr_set::FastIpv4RouteTable>>,
     changes: tokio::sync::watch::Sender<Vec<NetInput>>,
 }
 
@@ -84,6 +85,9 @@ impl Default for SubnetExternalRoute {
             route_table: Arc::new(Mutex::new(SubnetRouteTables::default())),
             applied_routes: Arc::new(ArcSwap::from_pointee(Vec::new())),
             fast_lookup: Arc::new(ArcSwap::from_pointee(
+                cidr_set::FastIpv4RouteTable::default(),
+            )),
+            specific_fast_lookup: Arc::new(ArcSwap::from_pointee(
                 cidr_set::FastIpv4RouteTable::default(),
             )),
             changes,
@@ -116,6 +120,11 @@ impl SubnetExternalRoute {
     }
     pub fn route(&self, ip: &Ipv4Addr) -> Option<Ipv4Addr> {
         self.fast_lookup.load().lookup(ip)
+    }
+    /// Looks up explicit non-default (`prefix_len > 0`) subnet routes only,
+    /// excluding `0.0.0.0/0`.
+    pub fn specific_route(&self, ip: &Ipv4Addr) -> Option<Ipv4Addr> {
+        self.specific_fast_lookup.load().lookup(ip)
     }
     pub fn all_route(&self) -> Vec<NetInput> {
         self.route_table.lock().effective_routes.clone()
@@ -164,8 +173,15 @@ impl SubnetExternalRoute {
             .iter()
             .map(|route| (route.net, route.target_ip))
             .collect();
+        let specific_pairs: Vec<(Ipv4Net, Ipv4Addr)> = pairs
+            .iter()
+            .copied()
+            .filter(|(net, _)| net.prefix_len() > 0)
+            .collect();
         self.fast_lookup
             .store(Arc::new(cidr_set::FastIpv4RouteTable::build(&pairs)));
+        self.specific_fast_lookup
+            .store(Arc::new(cidr_set::FastIpv4RouteTable::build(&specific_pairs)));
         self.applied_routes.store(Arc::new(routes));
     }
 

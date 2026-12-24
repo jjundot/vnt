@@ -1598,7 +1598,8 @@ mod tests {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum LanMode {
     Direct,
     Smart,
@@ -1606,7 +1607,7 @@ pub(crate) enum LanMode {
     Full,
     Tunnel,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct LanPolicy {
     pub src: Ipv4Net,
     pub mode: LanMode,

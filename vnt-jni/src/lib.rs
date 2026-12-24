@@ -262,6 +262,27 @@ fn parse_network_config(config_str: &str) -> anyhow::Result<(Config, Option<Subs
     Ok((config, subscription))
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_vnt_VntManager_nativeValidateLanPolicies(
+    mut env: JNIEnv,
+    _class: JClass,
+    rules: JString,
+    virtual_ip: JString,
+) -> jstring {
+    jni_guard!(env, std::ptr::null_mut(), {
+        let result: anyhow::Result<()> = (|| {
+            let rules: String = env.get_string(&rules)?.into();
+            let ip: String = env.get_string(&virtual_ip)?.into();
+            let ip = (!ip.trim().is_empty()).then(|| ip.parse::<VirtualIp>()).transpose()?;
+            let rules = rules.lines().map(str::trim).filter(|line| !line.is_empty())
+                .map(str::to_owned).collect::<Vec<_>>();
+            vnt_core::context::config::validate_lan_policies(&rules, ip)
+        })();
+        let answer = result.err().map(|error| format!("{error:#}")).unwrap_or_default();
+        env.new_string(answer).map(|value| value.into_raw()).unwrap_or_default()
+    })
+}
+
 /// 获取实例最近日志（每个实例保留最后 50 条）
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_vnt_VntNetwork_nativeGetLogs(
@@ -313,9 +334,10 @@ pub extern "system" fn Java_com_vnt_VntNetwork_nativeGetNetwork<'local>(
                 (manager, state.runtime.clone())
             };
 
-            let network = runtime.block_on(async {
+            let (network, routes) = runtime.block_on(async {
                 let guard = manager.lock().await;
-                guard.current_network().await
+                let network = guard.current_network().await?;
+                Ok::<_, anyhow::Error>((network, guard.current_routes()))
             })?;
 
             let response_json = serde_json::json!({
@@ -327,6 +349,7 @@ pub extern "system" fn Java_com_vnt_VntNetwork_nativeGetNetwork<'local>(
                 "virtual_ipv6_route": vnt_core::virtual_ipv6::ROUTE,
                 "gateway": network.gateway.map(|gateway| gateway.to_string()),
                 "broadcast": network.broadcast.to_string(),
+                "routes": routes,
             });
             Ok(response_json.to_string())
         })();
@@ -582,6 +605,49 @@ fn runtime_change_result(env: &mut JNIEnv, result: anyhow::Result<String>) -> js
             std::ptr::null_mut()
         }
     }
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_vnt_VntNetwork_nativeAndroidRoutePlan(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    request: JString,
+) -> jstring {
+    #[derive(serde::Deserialize)]
+    struct Request {
+        mode: Option<vnt_core::dns_router::RoutePolicyMode>,
+        hotspot: bool,
+        local: Vec<ipnet::Ipv4Net>,
+        pending: bool,
+        start_dns: bool,
+        kernel_nat: bool,
+    }
+    jni_guard!(env, std::ptr::null_mut(), {
+        let result: anyhow::Result<String> = (|| {
+            let json: String = env.get_string(&request)?.into();
+            let request: Request = serde_json::from_str(&json)?;
+            let (manager, runtime, pending) = {
+                let global = GLOBAL_STATE.lock();
+                let state = global.as_ref().context("VNT not initialized")?;
+                let manager = state.managers.get(&handle).context("Invalid handle")?.clone();
+                let pending = request.pending.then(|| state.pending_changes.get(&handle).cloned())
+                    .flatten();
+                anyhow::ensure!(!request.pending || pending.is_some(), "无待应用的运行期快照");
+                (manager, state.runtime.clone(), pending)
+            };
+            let plan = runtime.block_on(async {
+                manager.lock().await.android_route_plan(
+                    request.mode, request.hotspot, &request.local, pending.as_ref(), request.start_dns,
+                    request.kernel_nat,
+                ).await
+            })?;
+            Ok(serde_json::to_string(&plan)?)
+        })();
+        let json = result.unwrap_or_else(|error| serde_json::json!({ "error": format!("{error:#}") }).to_string());
+        env.new_string(json).map(|value| value.into_raw()).unwrap_or_default()
+    })
 }
 
 /// 应用 nextEvent 返回的最新快照（不携带 TUN fd）：纯策略/服务器类变更

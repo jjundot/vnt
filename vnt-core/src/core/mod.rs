@@ -43,6 +43,8 @@ mod ip_update;
 #[cfg(test)]
 mod ipv6_tests;
 pub mod route_controller;
+#[cfg(any(target_os = "android", test))]
+pub mod android_route;
 
 pub use route_controller::RouteControlStatus;
 
@@ -656,6 +658,10 @@ impl NetworkManager {
                 }
             }
         }
+    }
+
+    pub(crate) fn current_routes(&self) -> Vec<crate::nat::NetInput> {
+        self.app_state.subnet_route.all_route()
     }
 
     /// 获取当前网络（网段信息）。已配置时立即返回；

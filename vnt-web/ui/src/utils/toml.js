@@ -16,8 +16,10 @@ export const emptyFormData = () => ({
   dns: [],
   dns_explicit: false,
   route_policy: "",
-  domestic_dns: [],
-  overseas_dns: [],
+  domestic_dns: [...DEFAULT_DOMESTIC_DNS],
+  domestic_dns_explicit: true,
+  overseas_dns: [...DEFAULT_OVERSEAS_DNS],
+  overseas_dns_explicit: true,
   dns_listen: "",
   lan_policies: [],
   lan_proxy_ifaces: [],
@@ -57,7 +59,13 @@ export const emptyFormData = () => ({
   event_script: "",
 });
 
-const formOnlyFields = new Set(["dns_explicit", "device_mode_explicit", "fingerprint"]);
+const formOnlyFields = new Set([
+  "dns_explicit",
+  "domestic_dns_explicit",
+  "overseas_dns_explicit",
+  "device_mode_explicit",
+  "fingerprint",
+]);
 
 const parseSource = (source) => {
   const { body } = parseTOML(source).body[0];
@@ -93,6 +101,8 @@ const readForm = (fields) => {
     throw new Error('配置项 no_tun 已移除，请改用 device_mode = "no|tun|tap"');
   }
   data.dns_explicit = fields.has("dns");
+  data.domestic_dns_explicit = fields.has("domestic_dns");
+  data.overseas_dns_explicit = fields.has("overseas_dns");
   data.device_mode_explicit = fields.has("device_mode");
   if (!["no", "tun", "tap"].includes(data.device_mode)) {
     throw new Error('device_mode 必须是 "no"、"tun" 或 "tap"');
@@ -124,10 +134,17 @@ const formValue = (key, form) => {
   if (key === "cert_mode" && value === "finger") return `finger:${form.fingerprint}`;
   if (Array.isArray(value)) {
     const items = value.map((item) => item.trim()).filter(Boolean);
+    if (key === "domestic_dns" || key === "overseas_dns") {
+      if (items.length === 0) return undefined;
+      const defaults = key === "domestic_dns" ? DEFAULT_DOMESTIC_DNS : DEFAULT_OVERSEAS_DNS;
+      const explicit = key === "domestic_dns" ? form.domestic_dns_explicit : form.overseas_dns_explicit;
+      if (!explicit && items.length === defaults.length && items.every((item, i) => item === defaults[i])) {
+        return undefined;
+      }
+      return items;
+    }
     if (
-      (key === "domestic_dns" ||
-        key === "overseas_dns" ||
-        key === "lan_policies" ||
+      (key === "lan_policies" ||
         key === "lan_proxy_ifaces" ||
         key === "direct_domains" ||
         key === "overseas_domains") &&
@@ -255,12 +272,12 @@ server = ["tcp://1.2.3.4:29872"]
 # route_policy = "smart"
 
 # 国内直连 DNS（留空默认阿里/腾讯/114）
-# domestic_dns = ["223.5.5.5", "119.29.29.29", "114.114.114.114"]
+domestic_dns = ["223.5.5.5", "119.29.29.29", "114.114.114.114"]
 
 # 海外隧道 DNS（留空默认 Cloudflare/Google/OpenDNS；自动屏蔽海外 IPv6 AAAA）
-# overseas_dns = ["1.1.1.1", "8.8.8.8", "208.67.222.222"]
+overseas_dns = ["1.1.1.1", "8.8.8.8", "208.67.222.222"]
 
-# 可选本地分流 DNS 监听地址（留空自动虚拟网卡 IP:53，OpenWrt 可设 127.0.0.1:5353）
+# 可选本地 DNS 监听地址（所有模式均保持监听；留空自动绑定虚拟网卡 IP:53，冲突时回退 127.0.0.54:53）
 # dns_listen = "127.0.0.1:5353"
 
 # Linux/OpenWrt 源子网策略，最长前缀优先，未匹配时沿用原策略。

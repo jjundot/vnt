@@ -2,7 +2,7 @@ use crate::dns_router::{
     DnsQueryLogEntry, DnsRouterMode, GeoSiteManager, GeoSiteStatus, RoutePolicyMode, SplitDnsStats,
     effective_domestic_dns, effective_overseas_dns,
 };
-#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 use crate::dns_router::server::{RuntimeDnsConfig, SplitDnsRuntime};
 use crate::geoip::{GeoIpManager, GeoIpStatus};
 use crate::nat::{DirectRouteRule, NetInput, cidr_set};
@@ -100,7 +100,7 @@ struct RouteControllerInner {
     physical_interface: Option<LocalInterface>,
     task_group: TaskGroup,
     state: AsyncMutex<RouteSnapshot>,
-    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     dns_runtime: SyncMutex<Option<SplitDnsRuntime>>,
     cached_status: SyncMutex<RouteControlStatus>,
 }
@@ -134,7 +134,7 @@ impl RouteController {
                     enabled: true,
                     ..Default::default()
                 }),
-                #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+                #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
                 dns_runtime: SyncMutex::new(None),
                 cached_status: SyncMutex::new(initial),
             }),
@@ -176,7 +176,7 @@ impl RouteController {
 
     /// Returns recent DNS query diagnostic records (newest first, up to 100 entries).
     pub(crate) fn dns_query_logs(&self) -> Vec<DnsQueryLogEntry> {
-        #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+        #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
         {
             self.inner
                 .dns_runtime
@@ -185,7 +185,7 @@ impl RouteController {
                 .map(|runtime| runtime.recent_logs())
                 .unwrap_or_default()
         }
-        #[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             Vec::new()
         }
@@ -209,7 +209,7 @@ impl RouteController {
     pub(crate) fn status(&self) -> RouteControlStatus {
         let mut status = self.inner.cached_status.lock().clone();
         status.geoip = self.inner.geoip.status();
-        #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+        #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
         {
             status.split_dns = self
                 .inner
@@ -224,10 +224,53 @@ impl RouteController {
 
     /// Stops any running built-in split DNS listener (called during shutdown).
     pub(crate) fn stop_split_dns(&self) {
-        #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+        #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
         if let Some(runtime) = self.inner.dns_runtime.lock().take() {
             runtime.stop();
         }
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) async fn start_android_dns(
+        &self,
+        config: &crate::context::config::Config,
+        ip: Ipv4Addr,
+        mode: DnsRouterMode,
+        domestic_dns: Vec<Ipv4Addr>,
+        overseas_dns: Vec<Ipv4Addr>,
+        policies: Vec<crate::context::config::LanPolicy>,
+    ) -> anyhow::Result<u16> {
+        self.inner.geosite.initialize_sync();
+        self.inner.geosite.set_custom_domains(&config.direct_domains, &config.overseas_domains);
+        let cfg = RuntimeDnsConfig {
+            mode,
+            domestic_dns,
+            overseas_dns,
+            physical_interface: self.inner.physical_interface.clone(),
+            tunnel_local_ip: Some(ip),
+            lan_policies: policies.into(),
+        };
+        {
+            let guard = self.inner.dns_runtime.lock();
+            if let Some(runtime) = guard.as_ref()
+                && runtime.listen_addr().ip() == IpAddr::V4(ip)
+            {
+                runtime.reconfigure(cfg);
+                runtime.clear_cache();
+                return Ok(runtime.listen_addr().port());
+            }
+        }
+        self.stop_split_dns();
+        let runtime = SplitDnsRuntime::start(
+            Some(SocketAddr::from((ip, 0))),
+            Some(ip),
+            cfg,
+            self.inner.geoip.clone(),
+            self.inner.geosite.clone(),
+        ).await?;
+        let port = runtime.listen_addr().port();
+        *self.inner.dns_runtime.lock() = Some(runtime);
+        Ok(port)
     }
 
     fn effective_wants_geoip(
@@ -284,10 +327,9 @@ impl RouteController {
         policies: &[crate::context::config::LanPolicy],
     ) -> bool {
         mode == Some(RoutePolicyMode::Smart)
-            || (mode == Some(RoutePolicyMode::Full)
-                && policies
-                    .iter()
-                    .any(|p| p.mode == crate::context::config::LanMode::Smart))
+            || policies
+                .iter()
+                .any(|p| p.mode == crate::context::config::LanMode::Smart)
     }
 
     async fn sync_geosite_lifecycle(&self, want_geosite: bool) {
@@ -564,19 +606,12 @@ impl RouteController {
         let domestic_dns = effective_domestic_dns(&state.domestic_dns);
         let overseas_dns = effective_overseas_dns(&state.overseas_dns, &state.dns_servers);
 
-        let (plan_tunnel_dns, desired_dns_router_mode) = if !state.enabled {
-            (Vec::new(), None)
-        } else {
-            match state.policy_mode {
-                Some(RoutePolicyMode::Smart) => (overseas_dns.clone(), Some(DnsRouterMode::SmartSplit)),
-                Some(RoutePolicyMode::Full) => (overseas_dns.clone(), Some(DnsRouterMode::FullTunnel)),
-                Some(RoutePolicyMode::Direct | RoutePolicyMode::Lan) => {
-                    // A configured listener may be the sole upstream of dnsmasq.
-                    (Vec::new(), state.dns_listen.map(|_| DnsRouterMode::Direct))
-                }
-                None => (state.dns_servers.clone(), None),
-            }
-        };
+        let (plan_tunnel_dns, desired_dns_router_mode) = resolve_dns_plan(
+            state.enabled,
+            state.policy_mode,
+            &overseas_dns,
+            &state.dns_servers,
+        );
 
         #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
         let (summary, effective_os_dns) = if state.has_device {
@@ -631,25 +666,13 @@ impl RouteController {
                 )
                 .await;
 
-            let effective_dns: Vec<Ipv4Addr> = if !state.enabled || desired_dns_router_mode == Some(DnsRouterMode::Direct) {
-                Vec::new()
-            } else if let Some(addr) = listen_addr {
-                if addr.port() == 53 {
-                    match addr.ip() {
-                        IpAddr::V4(v4) if !v4.is_unspecified() => vec![v4],
-                        IpAddr::V4(_) => state
-                            .virtual_ip
-                            .map(|ip| vec![ip])
-                            .unwrap_or_else(|| vec![Ipv4Addr::LOCALHOST]),
-                        IpAddr::V6(_) => Vec::new(),
-                    }
-                } else {
-                    // Non-53 port (e.g. 127.0.0.1:5353 for OpenWrt dnsmasq): leave OS DNS untouched.
-                    Vec::new()
-                }
-            } else {
-                plan_tunnel_dns.clone()
-            };
+            let effective_dns = resolve_effective_os_dns(
+                state.enabled,
+                state.policy_mode,
+                listen_addr,
+                state.virtual_ip,
+                &plan_tunnel_dns,
+            );
 
             if let Err(error) = self.inner.device_io.set_dns(&effective_dns).await {
                 log::warn!("应用隧道 DNS 失败，保留待重试状态: {error:#}");
@@ -794,6 +817,59 @@ impl RouteController {
     }
 }
 
+fn resolve_dns_plan(
+    enabled: bool,
+    policy_mode: Option<RoutePolicyMode>,
+    overseas_dns: &[Ipv4Addr],
+    legacy_dns: &[Ipv4Addr],
+) -> (Vec<Ipv4Addr>, Option<DnsRouterMode>) {
+    // Keep the built-in DNS listener running across all policy modes so upstream
+    // forwarders such as OpenWrt dnsmasq never lose resolution on mode switches.
+    if !enabled {
+        return (Vec::new(), Some(DnsRouterMode::Direct));
+    }
+    match policy_mode {
+        Some(RoutePolicyMode::Smart) => (overseas_dns.to_vec(), Some(DnsRouterMode::SmartSplit)),
+        Some(RoutePolicyMode::Full) => (overseas_dns.to_vec(), Some(DnsRouterMode::FullTunnel)),
+        Some(RoutePolicyMode::Direct | RoutePolicyMode::Lan) => {
+            (Vec::new(), Some(DnsRouterMode::Direct))
+        }
+        None => (legacy_dns.to_vec(), Some(DnsRouterMode::Direct)),
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+fn resolve_effective_os_dns(
+    enabled: bool,
+    policy_mode: Option<RoutePolicyMode>,
+    listen_addr: Option<SocketAddr>,
+    virtual_ip: Option<Ipv4Addr>,
+    plan_tunnel_dns: &[Ipv4Addr],
+) -> Vec<Ipv4Addr> {
+    if !enabled || matches!(policy_mode, Some(RoutePolicyMode::Direct | RoutePolicyMode::Lan)) {
+        return Vec::new();
+    }
+    if policy_mode.is_none() {
+        return plan_tunnel_dns.to_vec();
+    }
+    if let Some(addr) = listen_addr {
+        if addr.port() == 53 {
+            match addr.ip() {
+                IpAddr::V4(v4) if !v4.is_unspecified() => vec![v4],
+                IpAddr::V4(_) => virtual_ip
+                    .map(|ip| vec![ip])
+                    .unwrap_or_else(|| vec![Ipv4Addr::LOCALHOST]),
+                IpAddr::V6(_) => Vec::new(),
+            }
+        } else {
+            // Non-53 port (e.g. 127.0.0.1:5353 for OpenWrt dnsmasq): leave OS DNS untouched.
+            Vec::new()
+        }
+    } else {
+        plan_tunnel_dns.to_vec()
+    }
+}
+
 fn effective_tunnel_routes(mode: Option<RoutePolicyMode>, routes: &[NetInput]) -> Vec<NetInput> {
     // Direct and LAN modes keep explicit subnet routes, including management
     // access via remote sites. They leave the system default route in place.
@@ -826,6 +902,63 @@ mod route_mode_tests {
         }
         for mode in [RoutePolicyMode::Smart, RoutePolicyMode::Full] {
             assert_eq!(effective_tunnel_routes(Some(mode), &routes), routes);
+        }
+    }
+
+    #[test]
+    fn dns_listener_stays_enabled_in_all_modes() {
+        let overseas = vec![Ipv4Addr::new(1, 1, 1, 1)];
+        let legacy = vec![Ipv4Addr::new(10, 26, 0, 3)];
+        let listen: SocketAddr = "127.0.0.54:53".parse().unwrap();
+        let vip = Some(Ipv4Addr::new(192, 168, 226, 60));
+
+        assert_eq!(
+            resolve_dns_plan(true, Some(RoutePolicyMode::Smart), &overseas, &legacy),
+            (overseas.clone(), Some(DnsRouterMode::SmartSplit))
+        );
+        assert_eq!(
+            resolve_dns_plan(true, Some(RoutePolicyMode::Full), &overseas, &legacy),
+            (overseas.clone(), Some(DnsRouterMode::FullTunnel))
+        );
+        assert_eq!(
+            resolve_dns_plan(true, Some(RoutePolicyMode::Direct), &overseas, &legacy),
+            (Vec::new(), Some(DnsRouterMode::Direct))
+        );
+        assert_eq!(
+            resolve_dns_plan(true, Some(RoutePolicyMode::Lan), &overseas, &legacy),
+            (Vec::new(), Some(DnsRouterMode::Direct))
+        );
+        assert_eq!(
+            resolve_dns_plan(true, None, &overseas, &legacy),
+            (legacy.clone(), Some(DnsRouterMode::Direct))
+        );
+        assert_eq!(
+            resolve_dns_plan(false, Some(RoutePolicyMode::Smart), &overseas, &legacy),
+            (Vec::new(), Some(DnsRouterMode::Direct))
+        );
+
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+        {
+            assert_eq!(
+                resolve_effective_os_dns(true, Some(RoutePolicyMode::Smart), Some(listen), vip, &overseas),
+                vec![Ipv4Addr::new(127, 0, 0, 54)]
+            );
+            assert_eq!(
+                resolve_effective_os_dns(true, Some(RoutePolicyMode::Direct), Some(listen), vip, &[]),
+                Vec::<Ipv4Addr>::new()
+            );
+            assert_eq!(
+                resolve_effective_os_dns(true, Some(RoutePolicyMode::Lan), Some(listen), vip, &[]),
+                Vec::<Ipv4Addr>::new()
+            );
+            assert_eq!(
+                resolve_effective_os_dns(true, None, Some(listen), vip, &legacy),
+                legacy
+            );
+            assert_eq!(
+                resolve_effective_os_dns(false, Some(RoutePolicyMode::Smart), Some(listen), vip, &[]),
+                Vec::<Ipv4Addr>::new()
+            );
         }
     }
 }

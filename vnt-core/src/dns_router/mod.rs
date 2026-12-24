@@ -1,7 +1,7 @@
 pub mod cache;
 pub mod geosite;
 pub mod rules;
-#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 pub(crate) mod server;
 pub mod wire;
 

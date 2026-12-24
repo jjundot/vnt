@@ -377,6 +377,28 @@ impl RuntimeChangeManager {
         }
     }
 
+    /// Latest complete inbound route set, including automatically synchronized routes.
+    pub fn current_routes(&self) -> Vec<NetInput> {
+        self.instance
+            .as_ref()
+            .map(|instance| instance.manager.current_routes())
+            .unwrap_or_default()
+    }
+
+    #[cfg(target_os = "android")]
+    pub async fn android_route_plan(
+        &self,
+        mode: Option<crate::dns_router::RoutePolicyMode>,
+        hotspot: bool,
+        local: &[ipnet::Ipv4Net],
+        pending: Option<&RuntimeChange>,
+        start_dns: bool,
+        kernel_nat: bool,
+    ) -> anyhow::Result<crate::core::android_route::AndroidRoutePlan> {
+        let instance = self.instance.as_ref().context("组网实例未启动")?;
+        instance.manager.android_route_plan(mode, hotspot, local, pending, start_dns, kernel_nat).await
+    }
+
     /// 当前虚拟网卡模式。
     pub fn device_mode(&self) -> DeviceMode {
         self.instance

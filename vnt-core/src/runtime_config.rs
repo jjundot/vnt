@@ -81,6 +81,8 @@ impl RuntimePolicy {
 #[derive(Clone)]
 pub(crate) struct RuntimePolicyStore {
     policy: Arc<ArcSwap<RuntimePolicy>>,
+    #[cfg(target_os = "android")]
+    android_gateways: Arc<parking_lot::RwLock<Vec<std::net::Ipv4Addr>>>,
     peer_revision: Arc<tokio::sync::watch::Sender<u64>>,
     stun_revision: Arc<tokio::sync::watch::Sender<u64>>,
     punch_revision: Arc<tokio::sync::watch::Sender<u64>>,
@@ -95,11 +97,30 @@ impl RuntimePolicyStore {
         let (reverse_proxy, _) = tokio::sync::watch::channel(policy.allow_reverse_proxy);
         Self {
             policy: Arc::new(ArcSwap::from_pointee(policy)),
+            #[cfg(target_os = "android")]
+            android_gateways: Default::default(),
             peer_revision: Arc::new(peer_revision),
             stun_revision: Arc::new(stun_revision),
             punch_revision: Arc::new(punch_revision),
             reverse_proxy: Arc::new(reverse_proxy),
         }
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn android_gateway_tag(&self, gateway: std::net::Ipv4Addr) -> anyhow::Result<u8> {
+        let mut gateways = self.android_gateways.write();
+        if let Some(index) = gateways.iter().position(|ip| *ip == gateway) {
+            return Ok(index as u8 + 1);
+        }
+        anyhow::ensure!(gateways.len() < 63, "Android NAT 会话最多支持 63 个出口网关");
+        gateways.push(gateway);
+        Ok(gateways.len() as u8)
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn android_gateway(&self, tag: u8) -> Option<std::net::Ipv4Addr> {
+        let index = tag.checked_sub(1)? as usize;
+        self.android_gateways.read().get(index).copied()
     }
 
     #[inline]

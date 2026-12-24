@@ -311,6 +311,13 @@ impl GeoIpManager {
         self.inner.cidrs.load_full()
     }
 
+    #[cfg(target_os = "android")]
+    pub(crate) fn initialize_builtin_if_empty(&self) {
+        if self.cidrs().is_empty() {
+            self.load_builtin_fallback(None);
+        }
+    }
+
     /// Lock-free O(log N) lookup checking whether `ip` falls inside the active
     /// `geoip:cn` CIDR set. Returns `false` if the database has not been loaded yet.
     pub fn contains(&self, ip: Ipv4Addr) -> bool {
