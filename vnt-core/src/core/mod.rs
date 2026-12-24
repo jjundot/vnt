@@ -337,12 +337,14 @@ impl NetworkManager {
             config.geoip_update_interval_hours,
             default_interface.clone(),
         );
+        let dns_gateway_overrides = crate::dns_router::DnsGatewayOverrides::default();
         let route_controller = route_controller::RouteController::new(
             device_io_manager.clone(),
             geoip_manager,
             default_interface.clone(),
             task_group.clone(),
             config.device_mode.has_device(),
+            dns_gateway_overrides.clone(),
         );
         *app_state.route_controller.lock() = Some(route_controller.clone());
         route_controller.spawn_geoip_watcher();
@@ -438,7 +440,8 @@ impl NetworkManager {
             subnet_external_route.clone(),
             subnet_packet_mapper.clone(),
             runtime_policy.clone(),
-        );
+        )
+        .with_dns_gateway_overrides(dns_gateway_overrides);
         #[cfg(feature = "quic")]
         let port_mapping_manager = PortMappingManager::new(
             config.device_mode == DeviceMode::No,

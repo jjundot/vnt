@@ -49,10 +49,217 @@ pub fn cleanup_stale_dns() -> anyhow::Result<bool> {
     {
         cleanup_stale_dns_linux()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        cleanup_stale_dns_windows()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         Ok(false)
     }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn format_nrpt_dns_servers(servers: &[Ipv4Addr]) -> String {
+    servers
+        .iter()
+        .map(Ipv4Addr::to_string)
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn encode_utf16_sz(value: &str) -> Vec<u8> {
+    value
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn encode_utf16_multi_sz(values: &[&str]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for value in values {
+        for unit in value.encode_utf16().chain(std::iter::once(0)) {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[cfg(windows)]
+const NRPT_PARENT_PATH: &str =
+    "SYSTEM\\CurrentControlSet\\Services\\Dnscache\\Parameters\\DnsPolicyConfig";
+#[cfg(windows)]
+const NRPT_RULE_NAME: &str = "VNT-SplitDNS";
+#[cfg(windows)]
+const NRPT_VERSION: u32 = 2;
+#[cfg(windows)]
+const NRPT_CONFIG_GENERIC_DNS: u32 = 0x0000_0008;
+
+#[cfg(windows)]
+struct RegKeyGuard(winapi::shared::minwindef::HKEY);
+
+#[cfg(windows)]
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                winapi::um::winreg::RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn to_wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Installs or updates a volatile catch-all (`.`) Windows NRPT rule pointing to
+/// VNT's DNS servers so Windows Smart Multi-Homed Name Resolution (SMHNR) does
+/// not leak overseas queries to faster physical-interface DNS servers.
+///
+/// Using `REG_OPTION_VOLATILE` ensures Windows automatically drops the rule on
+/// reboot/BSOD even if VNT exits uncleanly.
+#[cfg(windows)]
+fn apply_nrpt_rule_windows(servers: &[Ipv4Addr]) -> anyhow::Result<()> {
+    use std::ptr::{null, null_mut};
+    use winapi::shared::minwindef::HKEY;
+    use winapi::shared::winerror::ERROR_SUCCESS;
+    use winapi::um::winnt::{
+        KEY_SET_VALUE, KEY_WRITE, REG_DWORD, REG_MULTI_SZ, REG_OPTION_NON_VOLATILE,
+        REG_OPTION_VOLATILE, REG_SZ,
+    };
+    use winapi::um::winreg::{HKEY_LOCAL_MACHINE, RegCreateKeyExW, RegSetValueExW};
+
+    let parent_wide = to_wide_nul(NRPT_PARENT_PATH);
+    let mut parent_key: HKEY = null_mut();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            parent_wide.as_ptr(),
+            0,
+            null_mut(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            null_mut(),
+            &mut parent_key,
+            null_mut(),
+        )
+    };
+    anyhow::ensure!(
+        status == ERROR_SUCCESS as i32,
+        "打开/创建 NRPT 父注册表项失败: win32={status}"
+    );
+    let _parent = RegKeyGuard(parent_key);
+
+    let rule_wide = to_wide_nul(NRPT_RULE_NAME);
+    let mut rule_key: HKEY = null_mut();
+    let status = unsafe {
+        RegCreateKeyExW(
+            parent_key,
+            rule_wide.as_ptr(),
+            0,
+            null_mut(),
+            REG_OPTION_VOLATILE,
+            KEY_SET_VALUE,
+            null_mut(),
+            &mut rule_key,
+            null_mut(),
+        )
+    };
+    anyhow::ensure!(
+        status == ERROR_SUCCESS as i32,
+        "创建 NRPT 规则键 {NRPT_RULE_NAME} 失败: win32={status}"
+    );
+    let _rule = RegKeyGuard(rule_key);
+
+    let set_value = |name: &str, value_type: u32, data: &[u8]| -> anyhow::Result<()> {
+        let name_wide = to_wide_nul(name);
+        let rc = unsafe {
+            RegSetValueExW(
+                rule_key,
+                name_wide.as_ptr(),
+                0,
+                value_type,
+                if data.is_empty() { null() } else { data.as_ptr() },
+                u32::try_from(data.len()).unwrap_or(u32::MAX),
+            )
+        };
+        anyhow::ensure!(
+            rc == ERROR_SUCCESS as i32,
+            "写入 NRPT 值 {name} 失败: win32={rc}"
+        );
+        Ok(())
+    };
+
+    // Write metadata and DNS servers before `Name` so Dnscache never observes an
+    // active `.` rule with missing ConfigOptions / GenericDNSServers (Event 1023).
+    set_value("Version", REG_DWORD, &NRPT_VERSION.to_le_bytes())?;
+    set_value("ConfigOptions", REG_DWORD, &NRPT_CONFIG_GENERIC_DNS.to_le_bytes())?;
+    let dns_list = format_nrpt_dns_servers(servers);
+    set_value("GenericDNSServers", REG_SZ, &encode_utf16_sz(&dns_list))?;
+    set_value("Name", REG_MULTI_SZ, &encode_utf16_multi_sz(&["."]))?;
+    log::info!("已应用 Windows NRPT 规则 ({NRPT_RULE_NAME}): . -> {dns_list}");
+    Ok(())
+}
+
+#[cfg(windows)]
+fn remove_nrpt_rule_windows() -> anyhow::Result<bool> {
+    use std::ptr::null_mut;
+    use winapi::shared::minwindef::HKEY;
+    use winapi::shared::winerror::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use winapi::um::winnt::KEY_WRITE;
+    use winapi::um::winreg::{HKEY_LOCAL_MACHINE, RegDeleteKeyW, RegOpenKeyExW};
+
+    let parent_wide = to_wide_nul(NRPT_PARENT_PATH);
+    let mut parent_key: HKEY = null_mut();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            parent_wide.as_ptr(),
+            0,
+            KEY_WRITE,
+            &mut parent_key,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND as i32 {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        status == ERROR_SUCCESS as i32,
+        "打开 NRPT 父注册表项失败: win32={status}"
+    );
+    let _parent = RegKeyGuard(parent_key);
+
+    let rule_wide = to_wide_nul(NRPT_RULE_NAME);
+    let rc = unsafe { RegDeleteKeyW(parent_key, rule_wide.as_ptr()) };
+    if rc == ERROR_FILE_NOT_FOUND as i32 {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        rc == ERROR_SUCCESS as i32,
+        "删除 NRPT 规则键 {NRPT_RULE_NAME} 失败: win32={rc}"
+    );
+    log::info!("已清理 Windows NRPT 规则 ({NRPT_RULE_NAME})");
+    Ok(true)
+}
+
+#[cfg(windows)]
+fn cleanup_stale_dns_windows() -> anyhow::Result<bool> {
+    let removed = remove_nrpt_rule_windows()?;
+    if removed {
+        let _ = std::process::Command::new("ipconfig")
+            .arg("/flushdns")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    Ok(removed)
 }
 
 #[cfg(windows)]
@@ -90,6 +297,9 @@ fn apply_interface_dns_windows(alias: &str, servers: &[Ipv4Addr]) -> anyhow::Res
     };
 
     if servers.is_empty() {
+        if let Err(error) = remove_nrpt_rule_windows() {
+            log::warn!("清理 Windows NRPT 规则失败: {error:#}");
+        }
         run(&["interface", "ip", "set", "dns", alias, "dhcp"])?;
         flush();
         return Ok(());
@@ -116,6 +326,9 @@ fn apply_interface_dns_windows(alias: &str, servers: &[Ipv4Addr]) -> anyhow::Res
             &format!("index={}", index + 1),
             "validate=no",
         ])?;
+    }
+    if let Err(error) = apply_nrpt_rule_windows(servers) {
+        log::warn!("应用 Windows NRPT 防泄漏规则失败（回退为仅网卡 DNS）: {error:#}");
     }
     flush();
     Ok(())
@@ -403,6 +616,19 @@ fn cleanup_stale_resolvconf_entries() -> bool {
         }
     }
     cleaned
+}
+
+#[cfg(test)]
+mod nrpt_encoding_tests {
+    use super::*;
+
+    #[test]
+    fn formats_windows_nrpt_servers_and_utf16_registry_values() {
+        let servers = vec![Ipv4Addr::new(192, 168, 226, 60), Ipv4Addr::new(1, 1, 1, 1)];
+        assert_eq!(format_nrpt_dns_servers(&servers), "192.168.226.60;1.1.1.1");
+        assert_eq!(encode_utf16_sz("."), vec![b'.', 0, 0, 0]);
+        assert_eq!(encode_utf16_multi_sz(&["."]), vec![b'.', 0, 0, 0, 0, 0]);
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

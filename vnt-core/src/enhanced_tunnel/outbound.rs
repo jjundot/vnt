@@ -265,6 +265,8 @@ impl EnhancedOutboundInner {
         let tagged_gateway = self.hybrid_outbound.android_tagged_gateway(net, &ipv4).is_some();
         #[cfg(not(target_os = "android"))]
         let tagged_gateway = false;
+        #[cfg(feature = "quic")]
+        let has_source_gateway = self.hybrid_outbound.has_source_gateway(net, &ipv4);
         if dest == src || dest.is_unspecified() {
             return Ok(());
         }
@@ -300,8 +302,7 @@ impl EnhancedOutboundInner {
         };
         for data in packets {
             #[cfg(feature = "quic")]
-            if (net.network().contains(&dest)
-                || (!tagged_gateway && !self.hybrid_outbound.has_source_gateway(src, dest)))
+            if (net.network().contains(&dest) || (!tagged_gateway && !has_source_gateway))
                 && self
                     .enhanced_quic_outbound
                     .outbound(&net, data.as_ref())

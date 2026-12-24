@@ -2,7 +2,7 @@ use crate::dns_router::cache::{CacheScope, DnsCache, DomainVerdict};
 use crate::dns_router::geosite::GeoSiteManager;
 use crate::dns_router::rules::{DomainRuleClass, is_bogus_or_non_public_ipv4};
 use crate::dns_router::wire::{self, ParsedQuery, QTYPE_A, QTYPE_AAAA, RCODE_NOERROR, RCODE_SERVFAIL};
-use crate::dns_router::{DnsQueryLogEntry, DnsRouterMode, SplitDnsStats};
+use crate::dns_router::{DnsGatewayOverrides, DnsQueryLogEntry, DnsRouterMode, SplitDnsStats};
 use crate::geoip::GeoIpManager;
 use crate::utils::atomic64::AtomicU64;
 use arc_swap::ArcSwap;
@@ -10,14 +10,12 @@ use parking_lot::Mutex;
 use rustp2p_core::socket::LocalInterface;
 use std::collections::VecDeque;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
-#[cfg(target_os = "android")]
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -26,6 +24,8 @@ const UPSTREAM_TIMEOUT: Duration = Duration::from_millis(2500);
 const MAX_CONCURRENT_QUERIES: usize = 256;
 const MAX_DNS_UDP_SIZE: usize = 4096;
 const MAX_QUERY_LOG_ENTRIES: usize = 100;
+const IPPROTO_TCP: u8 = 6;
+const IPPROTO_UDP: u8 = 17;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum UpstreamPath {
@@ -41,6 +41,8 @@ pub(crate) struct RuntimeDnsConfig {
     pub physical_interface: Option<LocalInterface>,
     pub tunnel_local_ip: Option<Ipv4Addr>,
     pub lan_policies: crate::context::lan_trie::LanTrie,
+    pub default_overseas_gateway: Option<Ipv4Addr>,
+    pub gateway_overrides: DnsGatewayOverrides,
 }
 
 #[derive(Default)]
@@ -89,9 +91,17 @@ impl SplitDnsRuntime {
         geoip: GeoIpManager,
         geosite: GeoSiteManager,
     ) -> io::Result<Self> {
-        let (socket, listen_addr) = bind_listener(preferred_bind, virtual_ip)?;
+        let (socket, listen_addr) = bind_listener(preferred_bind, virtual_ip).await?;
         #[cfg(target_os = "android")]
-        let tcp_listener = TcpListener::bind(listen_addr).await?;
+        let tcp_listener = Some(TcpListener::bind(listen_addr).await?);
+        #[cfg(not(target_os = "android"))]
+        let tcp_listener = match TcpListener::bind(listen_addr).await {
+            Ok(listener) => Some(listener),
+            Err(error) => {
+                log::debug!("split DNS TCP bind on {listen_addr} skipped: {error}");
+                None
+            }
+        };
         let socket = Arc::new(socket);
         let config = Arc::new(ArcSwap::from_pointee(initial_config));
         let cache = Arc::new(DnsCache::new());
@@ -99,114 +109,61 @@ impl SplitDnsRuntime {
         let query_logs = Arc::new(QueryLogRing::default());
         let cancel = CancellationToken::new();
 
-        let task_socket = socket.clone();
-        let task_config = config.clone();
-        let task_geosite = geosite.clone();
-        let task_geoip = geoip.clone();
-        let task_cache = cache.clone();
-        let task_metrics = metrics.clone();
-        let task_logs = query_logs.clone();
-        let task_cancel = cancel.clone();
-
-        #[cfg(target_os = "android")]
-        {
-            let config = config.clone();
-            let geosite = geosite.clone();
-            let cache = cache.clone();
-            let metrics = metrics.clone();
-            let logs = query_logs.clone();
-            let cancel = cancel.clone();
-            tokio::spawn(async move {
-                let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_QUERIES));
-                loop {
-                    let accepted = tokio::select! {
-                        _ = cancel.cancelled() => break,
-                        accepted = tcp_listener.accept() => accepted,
-                    };
-                    let Ok((mut stream, peer)) = accepted else { break };
-                    let Ok(permit) = semaphore.clone().try_acquire_owned() else { continue };
-                    let (config, geosite, geoip) = (config.clone(), geosite.clone(), geoip.clone());
-                    let (cache, metrics, logs, cancel) =
-                        (cache.clone(), metrics.clone(), logs.clone(), cancel.clone());
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        loop {
-                            let exchange = async {
-                                let len = usize::from(stream.read_u16().await?);
-                                let mut req = vec![0; len];
-                                stream.read_exact(&mut req).await?;
-                                let response = handle_dns_packet(
-                                    peer.ip(), &req, &config.load(), &geosite.rules(),
-                                    &geoip, &cache, &metrics, Some(&logs),
-                                ).await.ok_or(io::ErrorKind::InvalidData)?;
-                                let len = u16::try_from(response.len())
-                                    .map_err(|_| io::ErrorKind::InvalidData)?;
-                                stream.write_u16(len).await?;
-                                stream.write_all(&response).await
-                            };
-                            let result = tokio::select! {
-                                _ = cancel.cancelled() => break,
-                                result = tokio::time::timeout(Duration::from_secs(10), exchange) => result,
-                            };
-                            if !matches!(result, Ok(Ok(()))) {
-                                break;
-                            }
-                        }
-                    });
-                }
-            });
+        if let Some(listener) = tcp_listener {
+            spawn_tcp_server(
+                listener,
+                config.clone(),
+                geosite.clone(),
+                geoip.clone(),
+                cache.clone(),
+                metrics.clone(),
+                query_logs.clone(),
+                cancel.clone(),
+            );
         }
 
-        tokio::spawn(async move {
-            let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_QUERIES));
-            let mut buf = vec![0u8; MAX_DNS_UDP_SIZE];
-            loop {
-                let recv = tokio::select! {
-                    _ = task_cancel.cancelled() => break,
-                    res = task_socket.recv_from(&mut buf) => res,
-                };
-                let (len, peer) = match recv {
-                    Ok(v) => v,
-                    Err(error) => {
-                        if task_cancel.is_cancelled() {
-                            break;
-                        }
-                        log::debug!("split DNS recv error: {error}");
-                        continue;
-                    }
-                };
-                let Ok(permit) = semaphore.clone().try_acquire_owned() else {
-                    continue;
-                };
-                let req = buf[..len].to_vec();
-                let sock = task_socket.clone();
-                let cfg = task_config.clone();
-                let geosite = task_geosite.clone();
-                let geoip = task_geoip.clone();
-                let cache = task_cache.clone();
-                let metrics = task_metrics.clone();
-                let logs = task_logs.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let rules = geosite.rules();
-                    if let Some(resp) = handle_dns_packet(
-                        peer.ip(),
-                        &req,
-                        &cfg.load(),
-                        &rules,
-                        &geoip,
-                        &cache,
-                        &metrics,
-                        Some(&logs),
-                    )
-                    .await
-                    {
-                        let _ = sock.send_to(&resp, peer).await;
-                    }
-                });
+        spawn_udp_server(
+            socket,
+            listen_addr,
+            config.clone(),
+            geosite.clone(),
+            geoip.clone(),
+            cache.clone(),
+            metrics.clone(),
+            query_logs.clone(),
+            cancel.clone(),
+        );
+
+        // When taking over IPv4 0.0.0.0:53 directly (e.g. OpenWrt with dnsmasq port=0),
+        // also answer local IPv6 loopback [::1]:53 best-effort so resolv.conf ::1 works.
+        if listen_addr == SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 53)) {
+            let v6_lo = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 53, 0, 0));
+            if let Ok(v6_udp) = bind_v6_only_udp(v6_lo) {
+                spawn_udp_server(
+                    Arc::new(v6_udp),
+                    v6_lo,
+                    config.clone(),
+                    geosite.clone(),
+                    geoip.clone(),
+                    cache.clone(),
+                    metrics.clone(),
+                    query_logs.clone(),
+                    cancel.clone(),
+                );
             }
-            log::debug!("split DNS listener on {listen_addr} stopped");
-        });
+            if let Ok(v6_tcp) = bind_v6_only_tcp(v6_lo) {
+                spawn_tcp_server(
+                    v6_tcp,
+                    config.clone(),
+                    geosite.clone(),
+                    geoip.clone(),
+                    cache.clone(),
+                    metrics.clone(),
+                    query_logs.clone(),
+                    cancel.clone(),
+                );
+            }
+        }
 
         Ok(Self {
             listen_addr,
@@ -229,6 +186,7 @@ impl SplitDnsRuntime {
             || prev.domestic_dns != next.domestic_dns
             || prev.overseas_dns != next.overseas_dns
             || prev.tunnel_local_ip != next.tunnel_local_ip
+            || prev.default_overseas_gateway != next.default_overseas_gateway
             || prev.lan_policies != next.lan_policies;
         self.config.store(Arc::new(next));
         if changed {
@@ -276,15 +234,194 @@ impl Drop for SplitDnsRuntime {
     }
 }
 
-fn bind_listener(
+fn spawn_udp_server(
+    task_socket: Arc<UdpSocket>,
+    listen_addr: SocketAddr,
+    task_config: Arc<ArcSwap<RuntimeDnsConfig>>,
+    task_geosite: GeoSiteManager,
+    task_geoip: GeoIpManager,
+    task_cache: Arc<DnsCache>,
+    task_metrics: Arc<Metrics>,
+    task_logs: Arc<QueryLogRing>,
+    task_cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_QUERIES));
+        let mut buf = vec![0u8; MAX_DNS_UDP_SIZE];
+        loop {
+            let recv = tokio::select! {
+                _ = task_cancel.cancelled() => break,
+                res = task_socket.recv_from(&mut buf) => res,
+            };
+            let (len, peer) = match recv {
+                Ok(v) => v,
+                Err(error) => {
+                    if task_cancel.is_cancelled() {
+                        break;
+                    }
+                    log::debug!("split DNS recv error: {error}");
+                    continue;
+                }
+            };
+            let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+                continue;
+            };
+            let req = buf[..len].to_vec();
+            let sock = task_socket.clone();
+            let cfg = task_config.clone();
+            let geosite = task_geosite.clone();
+            let geoip = task_geoip.clone();
+            let cache = task_cache.clone();
+            let metrics = task_metrics.clone();
+            let logs = task_logs.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let rules = geosite.rules();
+                if let Some(resp) = handle_dns_packet(
+                    peer.ip(),
+                    &req,
+                    &cfg.load(),
+                    &rules,
+                    &geoip,
+                    &cache,
+                    &metrics,
+                    Some(&logs),
+                )
+                .await
+                {
+                    let _ = sock.send_to(&resp, peer).await;
+                }
+            });
+        }
+        log::debug!("split DNS listener on {listen_addr} stopped");
+    });
+}
+
+fn spawn_tcp_server(
+    tcp_listener: TcpListener,
+    config: Arc<ArcSwap<RuntimeDnsConfig>>,
+    geosite: GeoSiteManager,
+    geoip: GeoIpManager,
+    cache: Arc<DnsCache>,
+    metrics: Arc<Metrics>,
+    logs: Arc<QueryLogRing>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_QUERIES));
+        loop {
+            let accepted = tokio::select! {
+                _ = cancel.cancelled() => break,
+                accepted = tcp_listener.accept() => accepted,
+            };
+            let Ok((mut stream, peer)) = accepted else { break };
+            let Ok(permit) = semaphore.clone().try_acquire_owned() else { continue };
+            let (config, geosite, geoip) = (config.clone(), geosite.clone(), geoip.clone());
+            let (cache, metrics, logs, cancel) =
+                (cache.clone(), metrics.clone(), logs.clone(), cancel.clone());
+            tokio::spawn(async move {
+                let _permit = permit;
+                loop {
+                    let exchange = async {
+                        let len = usize::from(stream.read_u16().await?);
+                        if len == 0 || len > 16 * 1024 {
+                            return Err(io::Error::from(io::ErrorKind::InvalidData));
+                        }
+                        let mut req = vec![0; len];
+                        stream.read_exact(&mut req).await?;
+                        let response = handle_dns_packet(
+                            peer.ip(),
+                            &req,
+                            &config.load(),
+                            &geosite.rules(),
+                            &geoip,
+                            &cache,
+                            &metrics,
+                            Some(&logs),
+                        )
+                        .await
+                        .ok_or(io::ErrorKind::InvalidData)?;
+                        let len = u16::try_from(response.len())
+                            .map_err(|_| io::ErrorKind::InvalidData)?;
+                        stream.write_u16(len).await?;
+                        stream.write_all(&response).await
+                    };
+                    let result = tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        result = tokio::time::timeout(Duration::from_secs(10), exchange) => result,
+                    };
+                    if !matches!(result, Ok(Ok(()))) {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn bind_v6_only_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
+    let sock = socket2::Socket::new(
+        socket2::Domain::IPV6,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    sock.set_only_v6(true)?;
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    UdpSocket::from_std(sock.into())
+}
+
+fn bind_v6_only_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
+    let sock = socket2::Socket::new(
+        socket2::Domain::IPV6,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    sock.set_only_v6(true)?;
+    sock.set_reuse_address(true)?;
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    sock.listen(128)?;
+    TcpListener::from_std(sock.into())
+}
+
+async fn bind_listener(
     preferred_bind: Option<SocketAddr>,
     virtual_ip: Option<Ipv4Addr>,
 ) -> io::Result<(UdpSocket, SocketAddr)> {
     if let Some(addr) = preferred_bind {
-        let std_sock = std::net::UdpSocket::bind(addr)?;
-        std_sock.set_nonblocking(true)?;
-        let bound = std_sock.local_addr()?;
-        return Ok((UdpSocket::from_std(std_sock)?, bound));
+        match std::net::UdpSocket::bind(addr) {
+            Ok(std_sock) => {
+                std_sock.set_nonblocking(true)?;
+                let bound = std_sock.local_addr()?;
+                return Ok((UdpSocket::from_std(std_sock)?, bound));
+            }
+            #[cfg(target_os = "linux")]
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse && addr.port() == 53 => {
+                log::warn!(
+                    "本地 DNS 端口 {addr} 被占用，尝试自动释放系统 DNS 监听（兼容 OpenWrt dnsmasq / Ubuntu dnsmasq & systemd-resolved）"
+                );
+                let _ = tokio::task::spawn_blocking(move || resolve_linux_port53_conflict(addr))
+                    .await;
+                let mut last_err = error;
+                for _ in 0..15 {
+                    match std::net::UdpSocket::bind(addr) {
+                        Ok(std_sock) => {
+                            std_sock.set_nonblocking(true)?;
+                            let bound = std_sock.local_addr()?;
+                            log::info!("已自动解决端口冲突并成功绑定本地 DNS 监听: {bound}");
+                            return Ok((UdpSocket::from_std(std_sock)?, bound));
+                        }
+                        Err(err) => {
+                            last_err = err;
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                    }
+                }
+                return Err(last_err);
+            }
+            Err(error) => return Err(error),
+        }
     }
 
     let mut candidates = Vec::new();
@@ -313,22 +450,168 @@ fn bind_listener(
     Err(last_err.unwrap_or_else(|| io::Error::other("no bind address for split DNS")))
 }
 
-// Select both the resolver and its cache partition from the same decision.
-// Explicit source rules take precedence over global mode.
+#[cfg(target_os = "linux")]
+fn run_cmd_status(program: &str, args: &[&str]) -> bool {
+    std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "linux")]
+fn run_cmd_stdout(program: &str, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Automatically releases UDP/TCP port 53 on Linux when an explicit `:53`
+/// `dns_listen` hits `EADDRINUSE`:
+/// - OpenWrt / ImmortalWrt / LiBwrt: sets `dnsmasq` `port='0'` (keeps DHCP
+///   alive and ensures DHCP Option 6 advertises the LAN IP), commits `dhcp`,
+///   and restarts `/etc/init.d/dnsmasq`.
+/// - Ubuntu / Debian / systemd Linux: disables `dnsmasq` DNS via `port=0`
+///   drop-in (or stops `dnsmasq`), disables `systemd-resolved` stub listener
+///   (`DNSStubListener=no`), and updates stub `/etc/resolv.conf` to `127.0.0.1`.
+#[cfg(target_os = "linux")]
+fn resolve_linux_port53_conflict(addr: SocketAddr) {
+    use std::path::Path;
+
+    let mut acted = false;
+
+    // 1. OpenWrt / LEDE / ImmortalWrt (`uci` + `/etc/init.d/dnsmasq`)
+    if Path::new("/etc/init.d/dnsmasq").exists() && run_cmd_status("uci", &["-q", "get", "dhcp.@dnsmasq[0]"]) {
+        log::info!("检测到 OpenWrt dnsmasq，正在关闭其 DNS 端口 (port=0) 并保留 DHCP 服务");
+        let _ = run_cmd_status("uci", &["set", "dhcp.@dnsmasq[0].port=0"]);
+        let _ = run_cmd_status("uci", &["-q", "delete", "dhcp.@dnsmasq[0].noresolv"]);
+        let _ = run_cmd_status("uci", &["-q", "delete", "dhcp.@dnsmasq[0].server"]);
+
+        // With `port=0`, dnsmasq stops sending DHCP Option 6 (DNS server) by default.
+        // Ensure LAN DHCP explicitly advertises the router's LAN IP as DNS server.
+        if let Some(lan_ip) = run_cmd_stdout("uci", &["-q", "get", "network.lan.ipaddr"])
+            && let Some(first_ip) = lan_ip
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.split('/').next())
+            && first_ip.parse::<Ipv4Addr>().is_ok()
+        {
+            let existing = run_cmd_stdout("uci", &["-q", "get", "dhcp.lan.dhcp_option"])
+                .unwrap_or_default();
+            let has_opt6 = existing
+                .split_whitespace()
+                .any(|item| item.starts_with("6,"));
+            if !has_opt6 {
+                let opt = format!("6,{first_ip}");
+                let _ = run_cmd_status("uci", &["add_list", &format!("dhcp.lan.dhcp_option={opt}")]);
+                log::info!("已为 OpenWrt LAN DHCP 补充 DNS 下发选项: {opt}");
+            }
+        }
+
+        let _ = run_cmd_status("uci", &["commit", "dhcp"]);
+        if run_cmd_status("/etc/init.d/dnsmasq", &["restart"]) {
+            acted = true;
+        }
+        // Keep router itself resolving via local VNT DNS on 127.0.0.1.
+        if addr.ip().is_unspecified() || addr.ip().is_loopback() {
+            let _ = std::fs::write("/tmp/resolv.conf", "nameserver 127.0.0.1\n");
+        }
+    }
+
+    // 2. Ubuntu / Debian / systemd Linux
+    if !acted && run_cmd_status("systemctl", &["--version"]) {
+        // 2a. systemd-managed dnsmasq
+        if run_cmd_status("systemctl", &["is-active", "--quiet", "dnsmasq"]) {
+            log::info!("检测到 systemd dnsmasq 正在运行，尝试释放 53 端口");
+            let dropin_dir = Path::new("/etc/dnsmasq.d");
+            let mut released_via_port0 = false;
+            if dropin_dir.is_dir() {
+                let dropin = dropin_dir.join("99-vnt-disable-dns.conf");
+                if std::fs::write(&dropin, "# Managed by VNT to free port 53 while keeping DHCP\nport=0\n").is_ok()
+                    && run_cmd_status("systemctl", &["restart", "dnsmasq"])
+                {
+                    released_via_port0 = true;
+                    acted = true;
+                }
+            }
+            // If port 53 is still occupied by dnsmasq (e.g. conf-dir not included), stop it directly.
+            if !released_via_port0 || std::net::UdpSocket::bind(addr).is_err() {
+                if run_cmd_status("systemctl", &["stop", "dnsmasq"]) {
+                    log::info!("已停止 systemd dnsmasq 以释放 53 端口");
+                    acted = true;
+                }
+            }
+        }
+
+        // 2b. Ubuntu systemd-resolved stub listener (127.0.0.53:53 / 127.0.0.54:53)
+        if std::net::UdpSocket::bind(addr).is_err()
+            && run_cmd_status("systemctl", &["is-active", "--quiet", "systemd-resolved"])
+        {
+            log::info!("检测到 systemd-resolved 占用 53 端口，正在关闭 DNSStubListener");
+            let resolved_dir = Path::new("/etc/systemd/resolved.conf.d");
+            if std::fs::create_dir_all(resolved_dir).is_ok()
+                && std::fs::write(
+                    resolved_dir.join("99-vnt-no-stub.conf"),
+                    "[Resolve]\nDNSStubListener=no\n",
+                )
+                .is_ok()
+                && run_cmd_status("systemctl", &["restart", "systemd-resolved"])
+            {
+                acted = true;
+                // If /etc/resolv.conf points to stub-resolv.conf (127.0.0.53), point it to 127.0.0.1.
+                if let Ok(target) = std::fs::read_link("/etc/resolv.conf")
+                    && target.to_string_lossy().contains("stub-resolv.conf")
+                {
+                    let backup = Path::new("/etc/resolv.conf.vnt-bak");
+                    if !backup.exists() {
+                        let _ = std::fs::copy("/etc/resolv.conf", backup);
+                    }
+                    let _ = std::fs::remove_file("/etc/resolv.conf");
+                    let _ = std::fs::write("/etc/resolv.conf", "nameserver 127.0.0.1\n");
+                }
+            }
+        }
+    }
+
+    // 3. Generic SysV fallback (non-OpenWrt, non-systemd)
+    if !acted && Path::new("/etc/init.d/dnsmasq").exists() {
+        log::info!("尝试通过 /etc/init.d/dnsmasq stop 释放 53 端口");
+        let _ = run_cmd_status("/etc/init.d/dnsmasq", &["stop"]);
+    }
+}
+
+// Select both the resolver, its cache partition, and its remote VNT gateway
+// from the same decision. Explicit source rules take precedence over global mode.
 fn client_scope(peer_ip: IpAddr, cfg: &RuntimeDnsConfig) -> CacheScope {
     if let IpAddr::V4(ip) = peer_ip {
         if let Some(p) = cfg.lan_policies.lookup(ip) {
             return match p.mode {
-                crate::context::config::LanMode::Smart => CacheScope::Split,
-                crate::context::config::LanMode::Full => CacheScope::FullTunnel,
+                crate::context::config::LanMode::Smart => CacheScope::Split(p.gateway),
+                crate::context::config::LanMode::Full => CacheScope::FullTunnel(p.gateway),
                 _ => CacheScope::DirectOnly,
             };
         }
     }
     match cfg.mode {
         DnsRouterMode::Direct => CacheScope::DirectOnly,
-        DnsRouterMode::SmartSplit => CacheScope::Split,
-        DnsRouterMode::FullTunnel => CacheScope::FullTunnel,
+        DnsRouterMode::SmartSplit => CacheScope::Split(None),
+        DnsRouterMode::FullTunnel => CacheScope::FullTunnel(None),
+    }
+}
+
+fn scope_gateway(scope: CacheScope, cfg: &RuntimeDnsConfig) -> Option<Ipv4Addr> {
+    match scope {
+        CacheScope::Split(gw) | CacheScope::FullTunnel(gw) => gw.or(cfg.default_overseas_gateway),
+        CacheScope::DirectOnly => None,
     }
 }
 
@@ -435,6 +718,7 @@ async fn handle_dns_packet(
             cfg,
             UpstreamPath::Domestic,
             CacheScope::DirectOnly,
+            None,
             cache,
         )
         .await;
@@ -442,13 +726,14 @@ async fn handle_dns_packet(
         return Some(resp);
     }
 
+    let overseas_gateway = scope_gateway(cache_scope, cfg);
     let (action, resp) = match cache_scope {
-        CacheScope::FullTunnel => {
+        CacheScope::FullTunnel(_) => {
             if parsed.qtype == QTYPE_AAAA {
                 metrics.ipv6_blocked.fetch_add(1, Ordering::Relaxed);
                 let empty = wire::build_empty_response(req, &parsed, RCODE_NOERROR);
                 cache.insert_response(
-                    CacheScope::FullTunnel,
+                    cache_scope,
                     &parsed.qname,
                     parsed.qtype,
                     parsed.qclass,
@@ -465,7 +750,8 @@ async fn handle_dns_packet(
                         &parsed,
                         cfg,
                         UpstreamPath::Overseas,
-                        CacheScope::FullTunnel,
+                        cache_scope,
+                        overseas_gateway,
                         cache,
                     )
                     .await,
@@ -473,18 +759,32 @@ async fn handle_dns_packet(
             }
         }
         CacheScope::DirectOnly => unreachable!("direct client handled above"),
-        CacheScope::Split => {
-            handle_smart_split(req, &parsed, cfg, rules, geoip, cache, metrics).await
+        CacheScope::Split(_) => {
+            handle_smart_split(
+                req,
+                &parsed,
+                cfg,
+                cache_scope,
+                overseas_gateway,
+                rules,
+                geoip,
+                cache,
+                metrics,
+            )
+            .await
         }
     };
     record_query_log(logs, started, peer_ip, &parsed, action, &resp, geoip);
     Some(resp)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_smart_split(
     req: &[u8],
     parsed: &ParsedQuery,
     cfg: &RuntimeDnsConfig,
+    scope: CacheScope,
+    overseas_gateway: Option<Ipv4Addr>,
     rules: &crate::dns_router::rules::DomainRules,
     geoip: &GeoIpManager,
     cache: &DnsCache,
@@ -501,7 +801,8 @@ async fn handle_smart_split(
                     parsed,
                     cfg,
                     UpstreamPath::Domestic,
-                    CacheScope::Split,
+                    scope,
+                    None,
                     cache,
                 )
                 .await,
@@ -513,7 +814,7 @@ async fn handle_smart_split(
                 metrics.ipv6_blocked.fetch_add(1, Ordering::Relaxed);
                 let empty = wire::build_empty_response(req, parsed, RCODE_NOERROR);
                 cache.insert_response(
-                    CacheScope::Split,
+                    scope,
                     &parsed.qname,
                     parsed.qtype,
                     parsed.qclass,
@@ -530,7 +831,8 @@ async fn handle_smart_split(
                     parsed,
                     cfg,
                     UpstreamPath::Overseas,
-                    CacheScope::Split,
+                    scope,
+                    overseas_gateway,
                     cache,
                 )
                 .await,
@@ -538,29 +840,33 @@ async fn handle_smart_split(
         }
         // Stage 3: Unknown / hybrid domains -> Probe domestic DNS + verify geoip:cn.
         DomainRuleClass::Unknown => {
-            handle_stage3_unknown(req, parsed, cfg, geoip, cache, metrics).await
+            handle_stage3_unknown(req, parsed, cfg, scope, overseas_gateway, geoip, cache, metrics)
+                .await
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_stage3_unknown(
     req: &[u8],
     parsed: &ParsedQuery,
     cfg: &RuntimeDnsConfig,
+    scope: CacheScope,
+    overseas_gateway: Option<Ipv4Addr>,
     geoip: &GeoIpManager,
     cache: &DnsCache,
     metrics: &Metrics,
 ) -> (&'static str, Vec<u8>) {
     if parsed.qtype == QTYPE_A {
         // First query domestic DNS and verify returned A records against geoip:cn.
-        let domestic_res = query_upstream_group(req, cfg, UpstreamPath::Domestic).await;
+        let domestic_res = query_upstream_group(req, cfg, UpstreamPath::Domestic, None).await;
         if let Some((resp_bytes, resp_info)) = &domestic_res
             && is_trusted_cn_response(resp_info, geoip)
         {
             metrics.direct_queries.fetch_add(1, Ordering::Relaxed);
             cache.insert_verdict(&parsed.qname, DomainVerdict::Direct, resp_info.min_ttl);
             cache.insert_response(
-                CacheScope::Split,
+                scope,
                 &parsed.qname,
                 parsed.qtype,
                 parsed.qclass,
@@ -576,7 +882,7 @@ async fn handle_stage3_unknown(
 
         metrics.overseas_queries.fetch_add(1, Ordering::Relaxed);
         if let Some((resp_bytes, resp_info)) =
-            query_upstream_group(req, cfg, UpstreamPath::Overseas).await
+            query_upstream_group(req, cfg, UpstreamPath::Overseas, overseas_gateway).await
         {
             if domestic_answered {
                 cache.insert_verdict(&parsed.qname, DomainVerdict::Overseas, resp_info.min_ttl);
@@ -588,7 +894,7 @@ async fn handle_stage3_unknown(
                     Some(30)
                 };
                 cache.insert_response(
-                    CacheScope::Split,
+                    scope,
                     &parsed.qname,
                     parsed.qtype,
                     parsed.qclass,
@@ -607,14 +913,14 @@ async fn handle_stage3_unknown(
     // For AAAA and other record types on unknown domains, consult or establish verdict first.
     let verdict = match cache.get_verdict(&parsed.qname) {
         Some(v) => v,
-        None => probe_unknown_domain_verdict(&parsed.qname, cfg, geoip, cache).await,
+        None => probe_unknown_domain_verdict(&parsed.qname, cfg, scope, geoip, cache).await,
     };
 
     if parsed.qtype == QTYPE_AAAA && verdict == DomainVerdict::Overseas {
         metrics.ipv6_blocked.fetch_add(1, Ordering::Relaxed);
         let empty = wire::build_empty_response(req, parsed, RCODE_NOERROR);
         cache.insert_response(
-            CacheScope::Split,
+            scope,
             &parsed.qname,
             parsed.qtype,
             parsed.qclass,
@@ -634,7 +940,8 @@ async fn handle_stage3_unknown(
                     parsed,
                     cfg,
                     UpstreamPath::Domestic,
-                    CacheScope::Split,
+                    scope,
+                    None,
                     cache,
                 )
                 .await,
@@ -649,7 +956,8 @@ async fn handle_stage3_unknown(
                     parsed,
                     cfg,
                     UpstreamPath::Overseas,
-                    CacheScope::Split,
+                    scope,
+                    overseas_gateway,
                     cache,
                 )
                 .await,
@@ -661,19 +969,20 @@ async fn handle_stage3_unknown(
 async fn probe_unknown_domain_verdict(
     qname: &str,
     cfg: &RuntimeDnsConfig,
+    scope: CacheScope,
     geoip: &GeoIpManager,
     cache: &DnsCache,
 ) -> DomainVerdict {
     let Some(probe_req) = wire::build_simple_query(rand::random(), qname, QTYPE_A) else {
         return DomainVerdict::Overseas;
     };
-    let domestic_res = query_upstream_group(&probe_req, cfg, UpstreamPath::Domestic).await;
+    let domestic_res = query_upstream_group(&probe_req, cfg, UpstreamPath::Domestic, None).await;
     if let Some((resp_bytes, resp_info)) = &domestic_res
         && is_trusted_cn_response(resp_info, geoip)
     {
         cache.insert_verdict(qname, DomainVerdict::Direct, resp_info.min_ttl);
         cache.insert_response(
-            CacheScope::Split,
+            scope,
             qname,
             QTYPE_A,
             wire::QCLASS_IN,
@@ -712,9 +1021,12 @@ async fn forward_and_cache(
     cfg: &RuntimeDnsConfig,
     path: UpstreamPath,
     scope: CacheScope,
+    overseas_gateway: Option<Ipv4Addr>,
     cache: &DnsCache,
 ) -> Vec<u8> {
-    if let Some((resp_bytes, resp_info)) = query_upstream_group(req, cfg, path).await {
+    if let Some((resp_bytes, resp_info)) =
+        query_upstream_group(req, cfg, path, overseas_gateway).await
+    {
         if resp_info.rcode == RCODE_NOERROR {
             cache.insert_response(
                 scope,
@@ -734,6 +1046,7 @@ async fn query_upstream_group(
     req: &[u8],
     cfg: &RuntimeDnsConfig,
     path: UpstreamPath,
+    overseas_gateway: Option<Ipv4Addr>,
 ) -> Option<(Vec<u8>, wire::ParsedResponse)> {
     let servers = match path {
         UpstreamPath::Domestic => &cfg.domestic_dns,
@@ -745,13 +1058,14 @@ async fn query_upstream_group(
 
     // Wave 1: Race the first 2 servers concurrently for low latency and resilience.
     let wave1_count = servers.len().min(2);
-    if let Some(res) = race_servers(req, &servers[..wave1_count], cfg, path).await {
+    if let Some(res) = race_servers(req, &servers[..wave1_count], cfg, path, overseas_gateway).await
+    {
         return Some(res);
     }
 
     // Wave 2: Fallback to remaining servers (e.g. 3rd server).
     if servers.len() > wave1_count {
-        return race_servers(req, &servers[wave1_count..], cfg, path).await;
+        return race_servers(req, &servers[wave1_count..], cfg, path, overseas_gateway).await;
     }
     None
 }
@@ -761,12 +1075,15 @@ async fn race_servers(
     servers: &[Ipv4Addr],
     cfg: &RuntimeDnsConfig,
     path: UpstreamPath,
+    overseas_gateway: Option<Ipv4Addr>,
 ) -> Option<(Vec<u8>, wire::ParsedResponse)> {
     let mut set = JoinSet::new();
     for &server in servers {
         let req_bytes = req.to_vec();
         let cfg_clone = cfg.clone();
-        set.spawn(async move { query_single_upstream(&req_bytes, server, &cfg_clone, path).await });
+        set.spawn(async move {
+            query_single_upstream(&req_bytes, server, &cfg_clone, path, overseas_gateway).await
+        });
     }
 
     let mut fallback_error_resp: Option<(Vec<u8>, wire::ParsedResponse)> = None;
@@ -791,9 +1108,19 @@ async fn query_single_upstream(
     server_ip: Ipv4Addr,
     cfg: &RuntimeDnsConfig,
     path: UpstreamPath,
+    overseas_gateway: Option<Ipv4Addr>,
 ) -> Option<(Vec<u8>, wire::ParsedResponse)> {
     let target = SocketAddr::V4(SocketAddrV4::new(server_ip, 53));
     let udp = bind_upstream_udp(target, cfg, path).ok()?;
+    let _gw_guard = if path == UpstreamPath::Overseas {
+        overseas_gateway.and_then(|gw| {
+            udp.local_addr()
+                .ok()
+                .map(|addr| cfg.gateway_overrides.register(IPPROTO_UDP, addr.port(), gw))
+        })
+    } else {
+        None
+    };
     let mut resp_buf = vec![0u8; MAX_DNS_UDP_SIZE];
 
     let recv_len = tokio::time::timeout(UPSTREAM_TIMEOUT, async {
@@ -804,11 +1131,13 @@ async fn query_single_upstream(
     .await
     .ok()?
     .ok()?;
+    drop(_gw_guard);
 
     resp_buf.truncate(recv_len);
     let parsed = wire::parse_response(&resp_buf)?;
     if parsed.truncated
-        && let Some((tcp_bytes, tcp_parsed)) = query_tcp_fallback(req, target, cfg, path).await
+        && let Some((tcp_bytes, tcp_parsed)) =
+            query_tcp_fallback(req, target, cfg, path, overseas_gateway).await
     {
         return Some((tcp_bytes, tcp_parsed));
     }
@@ -833,7 +1162,7 @@ fn bind_upstream_udp(
                 let ip = cfg.tunnel_local_ip.ok_or(io::ErrorKind::AddrNotAvailable)?;
                 crate::utils::socket::bind_udp(SocketAddr::from((ip, 0)), None)
             };
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             if let Some(tun_ip) = cfg.tunnel_local_ip {
                 let tun_local = SocketAddr::V4(SocketAddrV4::new(tun_ip, 0));
                 if let Ok(sock) = crate::utils::socket::bind_udp(tun_local, None) {
@@ -851,6 +1180,7 @@ async fn query_tcp_fallback(
     target: SocketAddr,
     cfg: &RuntimeDnsConfig,
     path: UpstreamPath,
+    overseas_gateway: Option<Ipv4Addr>,
 ) -> Option<(Vec<u8>, wire::ParsedResponse)> {
     let len_u16 = u16::try_from(req.len()).ok()?;
     let socket = socket2::Socket::new(
@@ -870,12 +1200,24 @@ async fn query_tcp_fallback(
         UpstreamPath::Overseas => {
             #[cfg(target_os = "android")]
             socket.bind(&SocketAddr::from((cfg.tunnel_local_ip?, 0)).into()).ok()?;
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             if let Some(tun_ip) = cfg.tunnel_local_ip {
                 let _ = socket.bind(&SocketAddr::V4(SocketAddrV4::new(tun_ip, 0)).into());
             }
         }
     }
+
+    let _gw_guard = if path == UpstreamPath::Overseas {
+        overseas_gateway.and_then(|gw| {
+            socket
+                .local_addr()
+                .ok()
+                .and_then(|a| a.as_socket())
+                .map(|addr| cfg.gateway_overrides.register(IPPROTO_TCP, addr.port(), gw))
+        })
+    } else {
+        None
+    };
 
     let tokio_sock = tokio::net::TcpSocket::from_std_stream(socket.into());
     let mut stream: TcpStream = tokio::time::timeout(UPSTREAM_TIMEOUT, tokio_sock.connect(target))
@@ -959,6 +1301,8 @@ mod tests {
                 physical_interface: None,
                 tunnel_local_ip: None,
                 lan_policies: Default::default(),
+                default_overseas_gateway: None,
+                gateway_overrides: Default::default(),
             };
             let rules = crate::dns_router::rules::DomainRules::builtin();
             let cache = DnsCache::new();
@@ -1022,6 +1366,8 @@ mod tests {
                 physical_interface: None,
                 tunnel_local_ip: None,
                 lan_policies: Default::default(),
+                default_overseas_gateway: None,
+                gateway_overrides: Default::default(),
             };
             let rules = crate::dns_router::rules::DomainRules::builtin();
             let cache = DnsCache::new();
@@ -1051,13 +1397,15 @@ mod tests {
             lan_policies: crate::context::config::parse_lan_policies(
                 &["192.168.60.10,192.168.60.200 direct".into()], None,
             ).unwrap().into(),
+            default_overseas_gateway: None,
+            gateway_overrides: Default::default(),
         };
         let scope = |addr: &str| client_scope(addr.parse().unwrap(), &cfg);
         assert_eq!(scope("192.168.60.10"), CacheScope::DirectOnly);
-        assert_eq!(scope("192.168.60.20"), CacheScope::Split);
+        assert_eq!(scope("192.168.60.20"), CacheScope::Split(None));
         assert_eq!(scope("192.168.60.200"), CacheScope::DirectOnly);
-        assert_eq!(scope("127.0.0.1"), CacheScope::Split);
-        assert_eq!(scope("10.26.0.2"), CacheScope::Split);
+        assert_eq!(scope("127.0.0.1"), CacheScope::Split(None));
+        assert_eq!(scope("10.26.0.2"), CacheScope::Split(None));
 
         let mut mixed = cfg;
         mixed.mode = DnsRouterMode::FullTunnel;
@@ -1065,16 +1413,18 @@ mod tests {
             &[
                 "192.168.60.10,192.168.60.200 smart 10.26.0.3".into(),
                 "192.168.60.11 lan 10.26.0.3".into(),
+                "192.168.60.209 smart 10.26.0.9".into(),
             ],
             None,
         )
         .unwrap()
         .into();
         let scope = |addr: &str| client_scope(addr.parse().unwrap(), &mixed);
-        assert_eq!(scope("192.168.60.10"), CacheScope::Split);
-        assert_eq!(scope("192.168.60.200"), CacheScope::Split);
+        assert_eq!(scope("192.168.60.10"), CacheScope::Split(Some(Ipv4Addr::new(10, 26, 0, 3))));
+        assert_eq!(scope("192.168.60.200"), CacheScope::Split(Some(Ipv4Addr::new(10, 26, 0, 3))));
+        assert_eq!(scope("192.168.60.209"), CacheScope::Split(Some(Ipv4Addr::new(10, 26, 0, 9))));
         assert_eq!(scope("192.168.60.11"), CacheScope::DirectOnly);
-        assert_eq!(scope("192.168.60.20"), CacheScope::FullTunnel);
+        assert_eq!(scope("192.168.60.20"), CacheScope::FullTunnel(None));
     }
 
     #[tokio::test]
@@ -1093,6 +1443,8 @@ mod tests {
             )
             .unwrap()
             .into(),
+            default_overseas_gateway: None,
+            gateway_overrides: Default::default(),
         };
         let req = wire::build_simple_query(42, "example.com", QTYPE_A).unwrap();
         let rules = crate::dns_router::rules::DomainRules::builtin();

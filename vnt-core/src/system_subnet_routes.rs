@@ -37,6 +37,7 @@ pub(crate) struct SystemRoutePlan {
     pub tunnel_routes: Vec<NetInput>,
     pub direct_cidrs: Vec<Ipv4Net>,
     pub tunnel_dns: Vec<Ipv4Addr>,
+    pub virtual_ip: Option<Ipv4Addr>,
     pub virtual_network: Option<Ipv4Net>,
     pub protected_server_ips: Vec<Ipv4Addr>,
     /// Linux LAN client policy: whitelist of incoming interfaces (`iif`, e.g. macvlan).
@@ -189,22 +190,23 @@ impl SystemRouteReconciler {
             .map(|input| input.target_ip);
         non_default.retain(|input| input.net.prefix_len() != 0);
 
+        let tunnel_dns_gateway = default_gateway.or(plan.preset_gateway);
         let forced_dns_cidrs = select_default_exit_dns_cidrs(
             &plan.tunnel_dns,
             plan.virtual_network,
             &non_default,
-            default_gateway,
+            tunnel_dns_gateway,
         );
 
         // Record which configured DNS servers have a tunnel path (virtual overlay,
-        // user-specified explicit tunnel route, or default tunnel exit).
+        // user-specified explicit tunnel route, or default/preset tunnel exit).
         let mut dns_routed_via_tunnel = Vec::new();
         for &dns_ip in &plan.tunnel_dns {
             if plan
                 .virtual_network
                 .is_some_and(|virtual_net| virtual_net.contains(&dns_ip))
                 || non_default.iter().any(|route| route.net.contains(&dns_ip))
-                || default_gateway.is_some()
+                || tunnel_dns_gateway.is_some()
             {
                 dns_routed_via_tunnel.push(dns_ip);
             } else {
@@ -248,7 +250,7 @@ impl SystemRouteReconciler {
         #[cfg(target_os = "linux")]
         let default_gateway = default_gateway.filter(|_| self.default_route.is_some());
         #[cfg(target_os = "linux")]
-        if default_gateway.is_none() {
+        if self.default_route.is_none() || tunnel_dns_gateway.is_none() {
             dns_routed_via_tunnel.retain(|ip| !forced_dns_cidrs.iter().any(|net| net.contains(ip)));
         }
 
@@ -323,6 +325,7 @@ impl SystemRouteReconciler {
             lan: plan.policy_subnets.clone(),
             lan_proxy_ifaces: plan.lan_proxy_ifaces.clone(),
             local_forced_tunnel_dns: forced_dns_cidrs.to_vec(),
+            tunnel_local_ip: plan.virtual_ip,
         };
 
         if let Some(route) = &mut self.default_route {

@@ -969,12 +969,21 @@ const sectionChevronClass = (expanded) =>
 
                 <!-- 可选本地 DNS 监听地址（所有模式均保持监听） -->
                 <div class="mt-3">
-                  <label class="mb-1.5 flex items-center text-xs font-medium text-slate-600 dark:text-slate-300">
-                    本地 DNS 监听地址（可选） <ConfigHelp :help="configHelp.dns_listen" />
-                  </label>
+                  <div class="mb-1.5 flex items-center justify-between gap-2">
+                    <label class="flex items-center text-xs font-medium text-slate-600 dark:text-slate-300">
+                      本地 DNS 监听地址（可选） <ConfigHelp :help="configHelp.dns_listen" />
+                    </label>
+                    <button
+                      type="button"
+                      class="text-xs text-indigo-600 hover:underline dark:text-indigo-400"
+                      @click="formData.dns_listen = '0.0.0.0:53'"
+                    >
+                      接管 0.0.0.0:53
+                    </button>
+                  </div>
                   <input
                     v-model="formData.dns_listen"
-                    placeholder="留空自动绑定虚拟网卡 IP:53（冲突时回退 127.0.0.54:53，OpenWrt 可填 127.0.0.54:53 或 127.0.0.1:5353）"
+                    placeholder="留空自动绑定虚拟网卡 IP:53（填 0.0.0.0:53 可直接接管 53 端口，Linux/OpenWrt 自动处理 dnsmasq/systemd-resolved 冲突）"
                     class="input font-mono text-xs"
                   />
                 </div>

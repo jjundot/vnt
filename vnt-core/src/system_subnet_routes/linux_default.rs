@@ -35,6 +35,7 @@ pub(super) struct ClientPolicySpec {
     pub lan: Vec<Ipv4Net>,
     pub lan_proxy_ifaces: Vec<String>,
     pub local_forced_tunnel_dns: Vec<Ipv4Net>,
+    pub tunnel_local_ip: Option<Ipv4Addr>,
 }
 
 fn rule(
@@ -117,6 +118,20 @@ fn policy(spec: &ClientPolicySpec) -> Vec<RuleMessage> {
         }
     }
     if spec.source_only {
+        // Route local VNT split-DNS overseas sockets (bound to tunnel_local_ip)
+        // into TABLE so per-device smart/full policies work even in direct mode
+        // without affecting direct LAN clients or router WAN traffic.
+        if let Some(vip) = spec.tunnel_local_ip
+            && !spec.local_forced_tunnel_dns.is_empty()
+        {
+            rules.push(rule(
+                TUNNEL,
+                TABLE,
+                Some(Ipv4Net::new_assert(vip, 32)),
+                None,
+                None,
+            ));
+        }
         return rules;
     }
     // Source prefixes are already unique after parsing. Only deduplicate
@@ -227,6 +242,10 @@ fn desired_routes(
             }
             desired.insert((TABLE, Ipv4Net::default()), Some(gateway));
         }
+        for net in forced {
+            desired.insert((TABLE, net.trunc()), Some(gateway));
+        }
+    } else if spec.tunnel_local_ip.is_some() {
         for net in forced {
             desired.insert((TABLE, net.trunc()), Some(gateway));
         }
@@ -756,6 +775,7 @@ mod tests {
             lan: vec![],
             lan_proxy_ifaces: vec!["lan".into()],
             local_forced_tunnel_dns: vec!["1.1.1.1/32".parse().unwrap()],
+            tunnel_local_ip: None,
         };
         let rules = policy(&spec);
         assert_eq!(rules.len(), 4);
@@ -777,6 +797,32 @@ mod tests {
         old.header.flags = RuleFlags::Invert;
         old.attributes.push(R::FwMark(TRANSPORT_MARK));
         assert!(owned_rule(&old).unwrap());
+
+        let source_dns_spec = ClientPolicySpec {
+            shared_smart: false,
+            source_only: true,
+            policies: crate::context::config::parse_lan_policies(
+                &["192.168.60.209 smart 192.168.226.22".into()],
+                None,
+            )
+            .unwrap(),
+            smart: vec![],
+            full_direct: vec![],
+            lan: vec![],
+            lan_proxy_ifaces: vec![],
+            local_forced_tunnel_dns: vec!["1.1.1.1/32".parse().unwrap()],
+            tunnel_local_ip: Some(Ipv4Addr::new(192, 168, 226, 60)),
+        };
+        let source_rules = policy(&source_dns_spec);
+        assert!(source_rules.iter().any(|r| {
+            r.attributes.contains(&R::Table(TABLE))
+                && r.attributes.contains(&R::Source(Ipv4Addr::new(192, 168, 226, 60).into()))
+                && r.header.src_len == 32
+        }));
+        let gw = Ipv4Addr::new(192, 168, 226, 22);
+        let forced = vec!["1.1.1.1/32".parse().unwrap()];
+        let routes = desired_routes(gw, &[], &forced, &source_dns_spec);
+        assert_eq!(routes.get(&(TABLE, forced[0])), Some(&Some(gw)));
     }
     #[test]
     #[ignore = "run with CAP_NET_ADMIN in a fresh network namespace"]
@@ -818,6 +864,7 @@ mod tests {
             lan: vec![],
             lan_proxy_ifaces: vec!["lan".into()],
             local_forced_tunnel_dns: dns.to_vec(),
+            tunnel_local_ip: None,
         };
         let mut state = DefaultRoute::install(gw, index, &direct, &dns, &spec).unwrap();
         assert!(cleanup_stale_policy_routes().is_err());

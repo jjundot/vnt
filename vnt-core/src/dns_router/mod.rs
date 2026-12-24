@@ -7,10 +7,46 @@ pub mod wire;
 
 pub use geosite::{GeoSiteManager, GeoSiteSource, GeoSiteStatus};
 
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt::{self, Display, Formatter};
 use std::net::Ipv4Addr;
 use std::str::FromStr;
+use std::sync::Arc;
+
+/// Maps an in-flight local overseas DNS socket `(ip_proto, local_port)` to the
+/// exact remote VNT gateway IP that should carry its tunnelled DNS query.
+#[derive(Clone, Default, Debug)]
+pub(crate) struct DnsGatewayOverrides {
+    entries: Arc<Mutex<HashMap<(u8, u16), Ipv4Addr>>>,
+}
+
+pub(crate) struct DnsGatewayGuard {
+    entries: Arc<Mutex<HashMap<(u8, u16), Ipv4Addr>>>,
+    key: (u8, u16),
+}
+
+impl Drop for DnsGatewayGuard {
+    fn drop(&mut self) {
+        self.entries.lock().remove(&self.key);
+    }
+}
+
+impl DnsGatewayOverrides {
+    pub(crate) fn register(&self, proto: u8, local_port: u16, gateway: Ipv4Addr) -> DnsGatewayGuard {
+        let key = (proto, local_port);
+        self.entries.lock().insert(key, gateway);
+        DnsGatewayGuard {
+            entries: self.entries.clone(),
+            key,
+        }
+    }
+
+    pub(crate) fn lookup(&self, proto: u8, local_port: u16) -> Option<Ipv4Addr> {
+        self.entries.lock().get(&(proto, local_port)).copied()
+    }
+}
 
 /// Default domestic DNS servers (Alibaba, Tencent DNSPod, 114 fallback).
 pub const DEFAULT_DOMESTIC_DNS: [Ipv4Addr; 3] = [

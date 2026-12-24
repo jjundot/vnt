@@ -99,9 +99,9 @@ export const configHelp = {
   dns_listen: {
     param: "dns_listen / --dns-listen",
     summary: "可选的本地 DNS 监听地址（IP:端口），所有模式均保持监听。",
-    usage: "留空时自动绑定虚拟网卡 IP:53（端口冲突时回退 127.0.0.54:53）；OpenWrt 对接 dnsmasq 时可指定 127.0.0.54:53 或 127.0.0.1:5353，切换默认策略时不会中断上游解析。",
+    usage: "留空时自动绑定虚拟网卡 IP:53（端口冲突时回退 127.0.0.54:53）；设为 0.0.0.0:53 可直接接管本机及局域网 DNS，若 53 端口冲突会自动释放 OpenWrt dnsmasq（置 port=0 保留 DHCP 并下发 Option 6）或 Ubuntu dnsmasq / systemd-resolved。",
     format: "IPv4:端口",
-    example: "127.0.0.1:5353",
+    example: "0.0.0.0:53",
   },
   lan_proxy_ifaces: {
     param: "lan_proxy_ifaces / --lan-proxy-ifaces",

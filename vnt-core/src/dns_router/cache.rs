@@ -1,6 +1,7 @@
 use crate::dns_router::wire;
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 const MAX_RESPONSE_ENTRIES: usize = 2048;
@@ -18,8 +19,8 @@ pub enum DomainVerdict {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum CacheScope {
-    FullTunnel,
-    Split,
+    FullTunnel(Option<Ipv4Addr>),
+    Split(Option<Ipv4Addr>),
     DirectOnly,
 }
 
@@ -206,7 +207,7 @@ mod tests {
         let resp = wire::build_empty_response(&query, &parsed, wire::RCODE_NOERROR);
 
         cache.insert_response(
-            CacheScope::Split,
+            CacheScope::Split(None),
             "example.com",
             wire::QTYPE_A,
             wire::QCLASS_IN,
@@ -215,7 +216,7 @@ mod tests {
         );
         let hit = cache
             .get_response(
-                CacheScope::Split,
+                CacheScope::Split(None),
                 "example.com",
                 wire::QTYPE_A,
                 wire::QCLASS_IN,
@@ -223,6 +224,17 @@ mod tests {
             )
             .unwrap();
         assert_eq!(u16::from_be_bytes([hit[0], hit[1]]), 0x9988);
+        assert!(
+            cache
+                .get_response(
+                    CacheScope::Split(Some(Ipv4Addr::new(192, 168, 226, 22))),
+                    "example.com",
+                    wire::QTYPE_A,
+                    wire::QCLASS_IN,
+                    0x9988,
+                )
+                .is_none()
+        );
         assert!(
             cache
                 .get_response(

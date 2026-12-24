@@ -80,7 +80,7 @@ netlink-sys = "0.8"
 route_manager.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-winapi = { version = "0.3.9", features = ["winreg"] }
+winapi = { version = "0.3.9", features = ["winreg", "winnt", "winerror", "minwindef"] }
 widestring = "1.2"
 windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Foundation", "Win32_System_Threading"] }
 

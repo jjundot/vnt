@@ -1,6 +1,6 @@
 use crate::dns_router::{
-    DnsQueryLogEntry, DnsRouterMode, GeoSiteManager, GeoSiteStatus, RoutePolicyMode, SplitDnsStats,
-    effective_domestic_dns, effective_overseas_dns,
+    DnsGatewayOverrides, DnsQueryLogEntry, DnsRouterMode, GeoSiteManager, GeoSiteStatus,
+    RoutePolicyMode, SplitDnsStats, effective_domestic_dns, effective_overseas_dns,
 };
 #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 use crate::dns_router::server::{RuntimeDnsConfig, SplitDnsRuntime};
@@ -102,6 +102,7 @@ struct RouteControllerInner {
     state: AsyncMutex<RouteSnapshot>,
     #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     dns_runtime: SyncMutex<Option<SplitDnsRuntime>>,
+    gateway_overrides: DnsGatewayOverrides,
     cached_status: SyncMutex<RouteControlStatus>,
 }
 
@@ -112,6 +113,7 @@ impl RouteController {
         physical_interface: Option<LocalInterface>,
         task_group: TaskGroup,
         has_device: bool,
+        gateway_overrides: DnsGatewayOverrides,
     ) -> Self {
         let geosite = GeoSiteManager::new(physical_interface.clone());
         let initial_geoip = geoip.status();
@@ -136,6 +138,7 @@ impl RouteController {
                 }),
                 #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
                 dns_runtime: SyncMutex::new(None),
+                gateway_overrides,
                 cached_status: SyncMutex::new(initial),
             }),
         }
@@ -249,6 +252,8 @@ impl RouteController {
             physical_interface: self.inner.physical_interface.clone(),
             tunnel_local_ip: Some(ip),
             lan_policies: policies.into(),
+            default_overseas_gateway: None,
+            gateway_overrides: self.inner.gateway_overrides.clone(),
         };
         {
             let guard = self.inner.dns_runtime.lock();
@@ -548,6 +553,8 @@ impl RouteController {
             physical_interface: self.inner.physical_interface.clone(),
             tunnel_local_ip: state.virtual_ip,
             lan_policies: state.lan_policies.clone().into(),
+            default_overseas_gateway: state.preset_gateway,
+            gateway_overrides: self.inner.gateway_overrides.clone(),
         };
 
         // Reuse existing listener if already bound on a compatible address.
@@ -606,9 +613,16 @@ impl RouteController {
         let domestic_dns = effective_domestic_dns(&state.domestic_dns);
         let overseas_dns = effective_overseas_dns(&state.overseas_dns, &state.dns_servers);
 
+        let has_overseas_lan_policy = state.lan_policies.iter().any(|p| {
+            matches!(
+                p.mode,
+                crate::context::config::LanMode::Smart | crate::context::config::LanMode::Full
+            )
+        });
         let (plan_tunnel_dns, desired_dns_router_mode) = resolve_dns_plan(
             state.enabled,
             state.policy_mode,
+            has_overseas_lan_policy,
             &overseas_dns,
             &state.dns_servers,
         );
@@ -646,6 +660,7 @@ impl RouteController {
                 tunnel_routes: effective_tunnel_routes.clone(),
                 direct_cidrs: direct_cidrs.clone(),
                 tunnel_dns: plan_tunnel_dns.clone(),
+                virtual_ip: state.virtual_ip,
                 virtual_network: state.virtual_network,
                 protected_server_ips: state.protected_server_ips.clone(),
                 lan_policies: state.lan_policies.clone(),
@@ -820,11 +835,12 @@ impl RouteController {
 fn resolve_dns_plan(
     enabled: bool,
     policy_mode: Option<RoutePolicyMode>,
+    has_overseas_lan_policy: bool,
     overseas_dns: &[Ipv4Addr],
     legacy_dns: &[Ipv4Addr],
 ) -> (Vec<Ipv4Addr>, Option<DnsRouterMode>) {
     // Keep the built-in DNS listener running across all policy modes so upstream
-    // forwarders such as OpenWrt dnsmasq never lose resolution on mode switches.
+    // forwarders or direct port-53 clients never lose resolution on mode switches.
     if !enabled {
         return (Vec::new(), Some(DnsRouterMode::Direct));
     }
@@ -832,7 +848,12 @@ fn resolve_dns_plan(
         Some(RoutePolicyMode::Smart) => (overseas_dns.to_vec(), Some(DnsRouterMode::SmartSplit)),
         Some(RoutePolicyMode::Full) => (overseas_dns.to_vec(), Some(DnsRouterMode::FullTunnel)),
         Some(RoutePolicyMode::Direct | RoutePolicyMode::Lan) => {
-            (Vec::new(), Some(DnsRouterMode::Direct))
+            let tunnel_dns = if has_overseas_lan_policy {
+                overseas_dns.to_vec()
+            } else {
+                Vec::new()
+            };
+            (tunnel_dns, Some(DnsRouterMode::Direct))
         }
         None => (legacy_dns.to_vec(), Some(DnsRouterMode::Direct)),
     }
@@ -913,27 +934,31 @@ mod route_mode_tests {
         let vip = Some(Ipv4Addr::new(192, 168, 226, 60));
 
         assert_eq!(
-            resolve_dns_plan(true, Some(RoutePolicyMode::Smart), &overseas, &legacy),
+            resolve_dns_plan(true, Some(RoutePolicyMode::Smart), false, &overseas, &legacy),
             (overseas.clone(), Some(DnsRouterMode::SmartSplit))
         );
         assert_eq!(
-            resolve_dns_plan(true, Some(RoutePolicyMode::Full), &overseas, &legacy),
+            resolve_dns_plan(true, Some(RoutePolicyMode::Full), false, &overseas, &legacy),
             (overseas.clone(), Some(DnsRouterMode::FullTunnel))
         );
         assert_eq!(
-            resolve_dns_plan(true, Some(RoutePolicyMode::Direct), &overseas, &legacy),
+            resolve_dns_plan(true, Some(RoutePolicyMode::Direct), false, &overseas, &legacy),
             (Vec::new(), Some(DnsRouterMode::Direct))
         );
         assert_eq!(
-            resolve_dns_plan(true, Some(RoutePolicyMode::Lan), &overseas, &legacy),
+            resolve_dns_plan(true, Some(RoutePolicyMode::Direct), true, &overseas, &legacy),
+            (overseas.clone(), Some(DnsRouterMode::Direct))
+        );
+        assert_eq!(
+            resolve_dns_plan(true, Some(RoutePolicyMode::Lan), false, &overseas, &legacy),
             (Vec::new(), Some(DnsRouterMode::Direct))
         );
         assert_eq!(
-            resolve_dns_plan(true, None, &overseas, &legacy),
+            resolve_dns_plan(true, None, false, &overseas, &legacy),
             (legacy.clone(), Some(DnsRouterMode::Direct))
         );
         assert_eq!(
-            resolve_dns_plan(false, Some(RoutePolicyMode::Smart), &overseas, &legacy),
+            resolve_dns_plan(false, Some(RoutePolicyMode::Smart), true, &overseas, &legacy),
             (Vec::new(), Some(DnsRouterMode::Direct))
         );
 

@@ -999,6 +999,7 @@ pub(crate) struct HybridOutbound {
     external_route: SubnetExternalRoute,
     subnet_packet_mapper: SubnetPacketMapper,
     policy: RuntimePolicyStore,
+    dns_gateway_overrides: crate::dns_router::DnsGatewayOverrides,
 }
 impl HybridOutbound {
     #[allow(clippy::too_many_arguments)]
@@ -1019,7 +1020,15 @@ impl HybridOutbound {
             external_route,
             subnet_packet_mapper,
             policy,
+            dns_gateway_overrides: crate::dns_router::DnsGatewayOverrides::default(),
         }
+    }
+    pub(crate) fn with_dns_gateway_overrides(
+        mut self,
+        overrides: crate::dns_router::DnsGatewayOverrides,
+    ) -> Self {
+        self.dns_gateway_overrides = overrides;
+        self
     }
     pub fn is_relay_client(&self, ip: &Ipv4Addr) -> bool {
         self.relay_msg_type(ip).is_some()
@@ -1135,14 +1144,31 @@ impl HybridOutbound {
         self.ipv4_outbound(net, data).await
     }
     #[cfg(feature = "quic")]
-    pub(crate) fn has_source_gateway(&self, src: Ipv4Addr, dst: Ipv4Addr) -> bool {
+    pub(crate) fn has_source_gateway(&self, net: NetworkAddr, ipv4: &Ipv4Packet<'_>) -> bool {
+        let src = ipv4.get_source();
+        let dst = ipv4.get_destination();
         if self.external_route.specific_route(&dst).is_some() {
             return false;
+        }
+        if self.dns_gateway_override(net, ipv4).is_some() {
+            return true;
         }
         let policy = self.policy.load();
         (cfg!(target_os = "linux") || cfg!(target_os = "android") && policy.no_nat)
             && policy.lan_policies.lookup(src)
                 .is_some_and(|p| p.mode != crate::context::config::LanMode::Direct)
+    }
+    fn dns_gateway_override(&self, net: NetworkAddr, ipv4: &Ipv4Packet<'_>) -> Option<Ipv4Addr> {
+        if ipv4.get_source() != net.ip || net.network().contains(&ipv4.get_destination()) {
+            return None;
+        }
+        let (proto, sport) = extract_transport_sport(ipv4)?;
+        self.dns_gateway_overrides.lookup(proto, sport).filter(|g| {
+            net.network().contains(g)
+                && *g != net.ip
+                && *g != net.broadcast
+                && *g != net.network().network()
+        })
     }
     fn source_route(&self, net: NetworkAddr, src: Ipv4Addr, dst: Ipv4Addr) -> Option<Ipv4Addr> {
         let policy = self.policy.load();
@@ -1182,8 +1208,16 @@ impl HybridOutbound {
         } else {
             data
         };
+        let dns_override = if !dest_is_overlay && self.external_route.specific_route(&dest).is_none() {
+            self.dns_gateway_override(net, &ipv4)
+        } else {
+            None
+        };
         if !dest_is_overlay {
-            if let Some(v) = tagged_gateway.or_else(|| self.source_route(net, source, dest)) {
+            if let Some(v) = tagged_gateway
+                .or(dns_override)
+                .or_else(|| self.source_route(net, source, dest))
+            {
                 dest = v;
             } else {
                 return Ok(());
@@ -1439,6 +1473,19 @@ impl HybridOutbound {
     pub fn no_nat(&self) -> bool {
         self.policy.load().no_nat
     }
+}
+
+fn extract_transport_sport(ipv4: &Ipv4Packet<'_>) -> Option<(u8, u16)> {
+    use pnet_packet::Packet;
+    let proto = ipv4.get_next_level_protocol().0;
+    if proto != 6 && proto != 17 {
+        return None;
+    }
+    let payload = ipv4.payload();
+    if payload.len() < 2 {
+        return None;
+    }
+    Some((proto, u16::from_be_bytes([payload[0], payload[1]])))
 }
 
 fn resolve_source_route(
