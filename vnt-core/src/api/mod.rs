@@ -160,7 +160,7 @@ impl VntApi {
             .context("route controller is unavailable")?;
         Ok(controller.set_enabled(enabled).await)
     }
-    /// 运行期一键切换路由策略模式：`smart`（智能分流）、`full`（全隧道）、`lan`（仅内网组网）
+    /// 运行期一键切换路由策略模式：`direct`（默认直连）、`smart`（智能分流）、`full`（全隧道）、`lan`（仅内网组网）
     pub async fn set_route_policy_mode(
         &self,
         mode: crate::dns_router::RoutePolicyMode,

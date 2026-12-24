@@ -1,5 +1,6 @@
 <script setup>
 import { computed, onMounted, reactive, ref } from "vue";
+import WebTokenSettings from "../components/WebTokenSettings.vue";
 import { useUiStore } from "../stores/ui";
 
 const bridge = globalThis.__VNT_SETTINGS__;
@@ -34,7 +35,6 @@ const load = async () => {
   loading.value = true;
   error.value = "";
   try {
-    if (!bridge) throw new Error("内核设置仅在桌面客户端中提供");
     sync(await bridge.status());
   } catch (err) {
     error.value = err.message || String(err);
@@ -133,13 +133,13 @@ const openBrowser = async () => {
   await bridge.openUrl(status.value.url);
 };
 
-onMounted(load);
+if (bridge) onMounted(load);
 </script>
 
 <template>
   <div class="page-stack">
-    <div v-if="loading" class="card text-sm text-slate-400">正在读取内核设置…</div>
-    <div v-else-if="!bridge" class="card border-red-200 text-sm text-red-600 dark:border-red-900 dark:text-red-300">{{ error }}</div>
+    <WebTokenSettings v-if="!bridge" />
+    <div v-else-if="loading" class="card text-sm text-slate-400">正在读取内核设置…</div>
     <template v-else>
       <section class="card space-y-6">
         <div class="flex flex-wrap items-start justify-between gap-4">

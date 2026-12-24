@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 #[cfg(test)]
 use std::future::Future;
+use std::io::{ErrorKind, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -345,7 +346,12 @@ impl HttpAppState {
             .and_then(|handler| handler.api.clone())
     }
 
-    fn publish_runtime_api(&self, file_name: &str, generation: u64, manager: &RuntimeChangeManager) {
+    fn publish_runtime_api(
+        &self,
+        file_name: &str,
+        generation: u64,
+        manager: &RuntimeChangeManager,
+    ) {
         let api = manager.api();
         let identity = manager.managed_identity();
         let config_text = api
@@ -568,7 +574,7 @@ pub struct StartConfig {
     /// 隧道 DNS 服务器地址列表（严格 IPv4，主备顺序）
     #[serde(default)]
     pub dns: Vec<String>,
-    /// 一键路由策略模式：`smart` / `full` / `lan`
+    /// 一键路由策略模式：`direct` / `smart` / `full` / `lan`
     #[serde(default)]
     pub route_policy: Option<vnt_core::dns_router::RoutePolicyMode>,
     /// 国内直连 DNS 服务器列表（严格 IPv4）
@@ -580,15 +586,9 @@ pub struct StartConfig {
     /// 可选本地分流 DNS 监听地址
     #[serde(default)]
     pub dns_listen: Option<SocketAddr>,
-    /// 局域网直连排除源 IP/CIDR（黑名单）
-    #[serde(default)]
-    pub lan_direct_src: Vec<String>,
     /// Linux/OpenWrt 源地址规则，支持 IPv4、CIDR、起止范围及逗号列表，后接策略和远端节点 IP。
     #[serde(default)]
     pub lan_policies: Vec<String>,
-    /// 局域网仅代理白名单源 IP/CIDR
-    #[serde(default)]
-    pub lan_proxy_src: Vec<String>,
     /// Linux/OpenWrt 可选入接口白名单（如 macvlan 接口）
     #[serde(default)]
     pub lan_proxy_ifaces: Vec<String>,
@@ -625,9 +625,7 @@ impl StartConfig {
         parse_dns_servers(&self.dns)?;
         parse_dns_servers(&self.domestic_dns)?;
         parse_dns_servers(&self.overseas_dns)?;
-        parse_lan_source_cidrs(&self.lan_direct_src)?;
         vnt_core::context::config::validate_lan_policies(&self.lan_policies, self.ip)?;
-        parse_lan_source_cidrs(&self.lan_proxy_src)?;
         parse_lan_proxy_ifaces(&self.lan_proxy_ifaces)?;
         if let Some(url) = self
             .geoip_url
@@ -713,7 +711,9 @@ fn subscription_identity(state: &HttpAppState, file_name: &str) -> (String, Stri
     if !inner.runtime_managers.contains_key(file_name) {
         return Default::default();
     }
-    inner.instances.get(file_name)
+    inner
+        .instances
+        .get(file_name)
         .and_then(|instance| instance.managed_identity.clone())
         .unwrap_or_default()
 }
@@ -1226,9 +1226,20 @@ impl VntService {
         token: String,
         cancellation: CancellationToken,
     ) -> anyhow::Result<tokio::task::JoinHandle<anyhow::Result<()>>> {
+        self.start_http_with_token_file(addr, token, None, cancellation)
+            .await
+    }
+
+    pub async fn start_http_with_token_file(
+        &self,
+        addr: SocketAddr,
+        token: String,
+        token_file: Option<PathBuf>,
+        cancellation: CancellationToken,
+    ) -> anyhow::Result<tokio::task::JoinHandle<anyhow::Result<()>>> {
         let listener = TcpListener::bind(addr).await?;
         let actual_addr = listener.local_addr()?;
-        let app = http_router(self.router.clone(), token);
+        let app = http_router(self.router.clone(), token, token_file);
         log::info!("HTTP API Listening on http://{}", actual_addr);
         Ok(tokio::spawn(async move {
             axum::serve(listener, app)
@@ -1269,6 +1280,7 @@ fn api_router(state: HttpAppState, runtime: ServiceRuntime) -> Router {
         .route("/api/stop", post(stop_vnt_handler))
         .route("/api/restart", post(restart_vnt_handler))
         .route("/api/config/list", get(list_configs))
+        .route("/api/config/lan-options", get(lan_options))
         .route(
             "/api/config",
             get(get_config).post(save_config).delete(delete_config),
@@ -1284,7 +1296,7 @@ fn api_router(state: HttpAppState, runtime: ServiceRuntime) -> Router {
 }
 
 async fn token_auth_middleware(
-    State(token): State<String>,
+    State(token): State<Arc<str>>,
     req: Request,
     next: axum::middleware::Next,
 ) -> Response {
@@ -1293,7 +1305,7 @@ async fn token_auth_middleware(
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .is_some_and(|provided| provided == token);
+        .is_some_and(|provided| provided == token.as_ref());
     if !authorized {
         return (
             StatusCode::UNAUTHORIZED,
@@ -1304,13 +1316,113 @@ async fn token_auth_middleware(
     next.run(req).await
 }
 
-fn http_router(api: Router, token: String) -> Router {
+pub async fn load_pinned_access_token(path: &Path) -> anyhow::Result<Option<String>> {
+    match fs::read_to_string(path).await {
+        Ok(token) if token.len() == 48 && token.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
+            Ok(Some(token))
+        }
+        Ok(_) => bail!("固定的 Web 管理令牌文件格式无效：{}", path.display()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            Err(error).with_context(|| format!("读取 Web 管理令牌失败：{}", path.display()))
+        }
+    }
+}
+
+#[derive(Clone)]
+struct WebTokenSettings {
+    token: Arc<str>,
+    file: Option<PathBuf>,
+}
+
+#[derive(Serialize)]
+struct WebTokenStatus {
+    configurable: bool,
+    pinned: bool,
+}
+
+async fn get_web_token_status(
+    State(settings): State<WebTokenSettings>,
+) -> Json<ApiResponse<WebTokenStatus>> {
+    let Some(path) = &settings.file else {
+        return Json(ApiResponse::success(WebTokenStatus {
+            configurable: false,
+            pinned: true,
+        }));
+    };
+
+    let result = match load_pinned_access_token(path).await {
+        Ok(saved) => ApiResponse::success(WebTokenStatus {
+            configurable: true,
+            pinned: saved.as_deref() == Some(settings.token.as_ref()),
+        }),
+        Err(error) => ApiResponse::error(error.to_string()),
+    };
+    Json(result)
+}
+
+#[derive(Deserialize)]
+struct SetWebTokenPin {
+    pinned: bool,
+}
+
+async fn set_web_token_pin(
+    State(settings): State<WebTokenSettings>,
+    Json(request): Json<SetWebTokenPin>,
+) -> Json<ApiResponse<WebTokenStatus>> {
+    let Some(path) = settings.file else {
+        return Json(ApiResponse::error("当前令牌由服务启动配置指定"));
+    };
+
+    let saved = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        if request.pinned {
+            let dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let mut file = tempfile::NamedTempFile::new_in(dir)?;
+            file.write_all(settings.token.as_bytes())?;
+            file.as_file().sync_all()?;
+            file.persist(path)?;
+        } else if let Err(error) = std::fs::remove_file(path)
+            && error.kind() != ErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
+        Ok(())
+    })
+    .await;
+
+    Json(match saved {
+        Ok(Ok(())) => ApiResponse::success(WebTokenStatus {
+            configurable: true,
+            pinned: request.pinned,
+        }),
+        Ok(Err(error)) => ApiResponse::error(format!("更新 Web 管理令牌设置失败：{error}")),
+        Err(error) => ApiResponse::error(format!("更新 Web 管理令牌设置失败：{error}")),
+    })
+}
+
+fn http_router(api: Router, token: String, token_file: Option<PathBuf>) -> Router {
+    let token: Arc<str> = token.into();
+    let settings = Router::new()
+        .route(
+            "/api/settings/web-token",
+            get(get_web_token_status).post(set_web_token_pin),
+        )
+        .with_state(WebTokenSettings {
+            token: token.clone(),
+            file: token_file,
+        });
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
         .allow_headers(Any);
     Router::new()
-        .merge(api.layer(middleware::from_fn_with_state(token, token_auth_middleware)))
+        .merge(
+            api.merge(settings)
+                .layer(middleware::from_fn_with_state(token, token_auth_middleware)),
+        )
         .fallback(static_handler)
         .layer(cors)
         .layer(middleware::from_fn(logging_middleware))
@@ -2080,7 +2192,11 @@ async fn get_info(
         };
 
     let runtime = inst.vnt.as_ref().and_then(|handler| {
-        Some((handler.api.clone()?, handler.config_name.clone(), handler.config_file_name.clone()))
+        Some((
+            handler.api.clone()?,
+            handler.config_name.clone(),
+            handler.config_file_name.clone(),
+        ))
     });
     drop(lock);
     let info = if let Some((api, config_name, config_file_name)) = runtime {
@@ -2100,9 +2216,9 @@ async fn get_info(
             let preferred = local_access_subnet
                 .map(|network| network.addr())
                 .unwrap_or_else(|| nat.local_ipv4.into());
-            nat.local_ipv4_addrs()
-                .into_iter()
-                .find(|candidate| candidate.port() == listener.addr.port() && candidate.ip() == preferred)
+            nat.local_ipv4_addrs().into_iter().find(|candidate| {
+                candidate.port() == listener.addr.port() && candidate.ip() == preferred
+            })
         });
         let network = api.network();
 
@@ -2183,6 +2299,84 @@ async fn get_info(
     };
 
     Json(ApiResponse::success(info))
+}
+
+#[derive(Serialize, Default)]
+struct LanOptions {
+    interfaces: Vec<String>,
+    devices: Vec<LanDevice>,
+}
+
+#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
+struct LanDevice {
+    ip: Ipv4Addr,
+    iface: String,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_lan_options(dev: &str, arp: &str) -> LanOptions {
+    use vnt_core::dns_router::validate_lan_iface_name;
+    let mut interfaces: Vec<_> = dev
+        .lines()
+        .skip(2)
+        .filter_map(|line| validate_lan_iface_name(line.rsplit_once(':')?.0.trim()).ok())
+        .filter(|name| name != "lo")
+        .collect();
+    interfaces.sort();
+    interfaces.dedup();
+    let mut devices: Vec<_> = arp
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let ip = fields.next()?.parse::<Ipv4Addr>().ok()?;
+            let flags = u32::from_str_radix(fields.nth(1)?.trim_start_matches("0x"), 16).ok()?;
+            // ATF_COM marks a completed neighbour entry.
+            if flags & 2 == 0
+                || ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+            {
+                return None;
+            }
+            let iface = validate_lan_iface_name(fields.nth(2)?).ok()?;
+            Some(LanDevice { ip, iface })
+        })
+        .collect();
+    devices.sort();
+    devices.dedup();
+    LanOptions {
+        interfaces,
+        devices,
+    }
+}
+
+async fn lan_options() -> Json<ApiResponse<LanOptions>> {
+    #[cfg(target_os = "linux")]
+    let options = parse_lan_options(
+        &fs::read_to_string("/proc/net/dev")
+            .await
+            .unwrap_or_default(),
+        &fs::read_to_string("/proc/net/arp")
+            .await
+            .unwrap_or_default(),
+    );
+    #[cfg(not(target_os = "linux"))]
+    let options = LanOptions::default();
+    Json(ApiResponse::success(options))
+}
+
+#[test]
+fn lan_options_ignore_incomplete_and_duplicate_neighbors() {
+    let options = parse_lan_options(
+        "header\nheader\n lo: 0\n br-lan: 1\n",
+        "header\n192.168.1.2 0x1 0x2 mac * br-lan\n192.168.1.2 0x1 0x2 mac * br-lan\n192.168.1.3 0x1 0x0 mac * br-lan\nbad",
+    );
+    assert_eq!(options.interfaces, ["br-lan"]);
+    assert_eq!(options.devices.len(), 1);
+    assert_eq!(options.devices[0].ip.to_string(), "192.168.1.2");
+    assert_eq!(options.devices[0].iface, "br-lan");
 }
 
 async fn list_configs() -> Json<ApiResponse<Vec<ConfigSummary>>> {
@@ -2417,7 +2611,7 @@ async fn clear_subscription_overrides(
                 .context("该配置没有订阅链接")?
                 .to_string()
         };
-        let local = toml::to_string_pretty(&value)?;
+        let local = strip_retired_lan_fields(toml::to_string_pretty(&value)?)?;
         write_config_atomic(&path, &local)?;
 
         // Clearing a local override is deliberately local-only. It does not
@@ -2497,7 +2691,8 @@ async fn detach_subscription(Json(request): Json<FileReq>) -> Json<ApiResponse<(
             .as_table_mut()
             .context("配置 TOML 根节点必须是表")?
             .remove("subscription");
-        write_config_atomic(&path, &toml::to_string_pretty(&value)?)?;
+        let local = strip_retired_lan_fields(toml::to_string_pretty(&value)?)?;
+        write_config_atomic(&path, &local)?;
         let state_path = subscription_state_path(&request.file_name);
         let _ = std::fs::remove_file(state_path);
         Ok::<_, anyhow::Error>(())
@@ -2507,6 +2702,26 @@ async fn detach_subscription(Json(request): Json<FileReq>) -> Json<ApiResponse<(
         Ok(()) => ApiResponse::success(()),
         Err(error) => ApiResponse::error(error.to_string()),
     })
+}
+
+// Preserve comments, unrelated keys and nested tables when cleaning raw TOML.
+fn strip_retired_lan_fields(mut content: String) -> anyhow::Result<String> {
+    let doc = toml_edit::Document::parse(content.as_str())?;
+    let mut ranges = Vec::new();
+    for name in ["lan_direct_src", "lan_proxy_src"] {
+        if let Some((key, item)) = doc.as_table().get_key_value(name) {
+            if item.is_value() {
+                let start = key.span().context("missing key span")?.start;
+                let end = item.span().context("missing value span")?.end;
+                ranges.push(start..end);
+            }
+        }
+    }
+    ranges.sort_by_key(|r| std::cmp::Reverse(r.start));
+    for range in ranges {
+        content.replace_range(range, "");
+    }
+    Ok(content)
 }
 
 async fn save_config(
@@ -2622,7 +2837,11 @@ async fn save_config(
         Err(_) => None,
     };
 
-    match fs::write(&target_path, &req.config).await {
+    let content = match strip_retired_lan_fields(req.config) {
+        Ok(content) => content,
+        Err(e) => return Json(ApiResponse::error(format!("Invalid TOML format: {e}"))),
+    };
+    match fs::write(&target_path, content).await {
         Ok(_) => {
             state.set_local_reverse_proxy(&file_name, allow_reverse_proxy);
             if previous_subscription != subscription {
@@ -2693,17 +2912,6 @@ fn parse_dns_servers(values: &[String]) -> anyhow::Result<Vec<Ipv4Addr>> {
             value
                 .parse::<Ipv4Addr>()
                 .map_err(|error| anyhow!("invalid DNS address '{}': {}", value, error))
-        })
-        .collect()
-}
-
-fn parse_lan_source_cidrs(values: &[String]) -> anyhow::Result<Vec<Ipv4Net>> {
-    values
-        .iter()
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-        .map(|value| {
-            vnt_core::dns_router::parse_lan_source_cidr(value).map_err(anyhow::Error::msg)
         })
         .collect()
 }
@@ -2806,8 +3014,6 @@ fn convert_config(cfg: StartConfig) -> anyhow::Result<CoreConfig> {
     let dns = parse_dns_servers(&cfg.dns)?;
     let domestic_dns = parse_dns_servers(&cfg.domestic_dns)?;
     let overseas_dns = parse_dns_servers(&cfg.overseas_dns)?;
-    let lan_direct_src = parse_lan_source_cidrs(&cfg.lan_direct_src)?;
-    let lan_proxy_src = parse_lan_source_cidrs(&cfg.lan_proxy_src)?;
     let lan_proxy_ifaces = parse_lan_proxy_ifaces(&cfg.lan_proxy_ifaces)?;
     Ok(CoreConfig {
         server_addr: server_addrs,
@@ -2844,9 +3050,7 @@ fn convert_config(cfg: StartConfig) -> anyhow::Result<CoreConfig> {
         domestic_dns,
         overseas_dns,
         dns_listen: cfg.dns_listen,
-        lan_direct_src,
         lan_policies: cfg.lan_policies.clone(),
-        lan_proxy_src,
         lan_proxy_ifaces,
         direct_domains: cfg.direct_domains,
         overseas_domains: cfg.overseas_domains,
@@ -3129,7 +3333,9 @@ async fn set_route_mode_handler(
     };
     match api.set_route_policy_mode(req.mode).await {
         Ok(status) => Json(ApiResponse::success(status)),
-        Err(error) => Json(ApiResponse::error(format!("切换路由策略模式失败: {error:#}"))),
+        Err(error) => Json(ApiResponse::error(format!(
+            "切换路由策略模式失败: {error:#}"
+        ))),
     }
 }
 
@@ -3160,7 +3366,9 @@ async fn clean_routes_handler(
     }
     match vnt_core::cleanup_stale_system_routes() {
         Ok(report) => Json(ApiResponse::success(report)),
-        Err(error) => Json(ApiResponse::error(format!("清理残留系统路由失败: {error:#}"))),
+        Err(error) => Json(ApiResponse::error(format!(
+            "清理残留系统路由失败: {error:#}"
+        ))),
     }
 }
 
@@ -3381,6 +3589,7 @@ config_name = "local-label"
         let app = http_router(
             api_router(new_test_state(), ServiceRuntime::StandaloneWeb),
             token.clone(),
+            None,
         );
         let unauthorized = app
             .clone()
@@ -3405,6 +3614,50 @@ config_name = "local-label"
             .await
             .unwrap();
         assert_eq!(authorized.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_only_authenticated_web_clients_can_pin_the_current_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".vnt_web_token");
+        let token = generate_access_token();
+        let app = http_router(Router::new(), token.clone(), Some(path.clone()));
+        let set_pin = |pinned: bool, bearer: Option<&str>| {
+            let mut req = axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/api/settings/web-token")
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(bearer) = bearer {
+                req = req.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+            }
+            app.clone().oneshot(
+                req.body(Body::from(
+                    serde_json::json!({ "pinned": pinned }).to_string(),
+                ))
+                .unwrap(),
+            )
+        };
+        let denied = set_pin(true, None).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        assert!(!path.exists());
+
+        let pinned = set_pin(true, Some(&token)).await.unwrap();
+        let body = to_bytes(pinned.into_body(), 1024).await.unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            result["data"],
+            serde_json::json!({"configurable": true, "pinned": true})
+        );
+        assert_eq!(
+            load_pinned_access_token(&path).await.unwrap().as_ref(),
+            Some(&token)
+        );
+
+        let unpinned = set_pin(false, Some(&token)).await.unwrap();
+        let body = to_bytes(unpinned.into_body(), 1024).await.unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(result["data"]["pinned"], false);
+        assert_eq!(load_pinned_access_token(&path).await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -3536,9 +3789,7 @@ config_name = "local-label"
             domestic_dns: Vec::new(),
             overseas_dns: Vec::new(),
             dns_listen: None,
-            lan_direct_src: Vec::new(),
             lan_policies: Vec::new(),
-            lan_proxy_src: Vec::new(),
             lan_proxy_ifaces: Vec::new(),
             direct_domains: Vec::new(),
             overseas_domains: Vec::new(),
@@ -3595,6 +3846,39 @@ network_code = "test"
     }
 
     #[test]
+    fn legacy_lan_fields_are_ignored_and_removed_only_on_save() {
+        let old = r#"# keep
+network_code = "example"
+ip = "10.26.0.2/24"
+route_policy = "direct"
+lan_proxy_src = [
+    "invalid",
+]
+"lan_direct_src" = ["also invalid"] # keep tail
+lan_proxy_ifaces = ["br-lan"]
+lan_policies = ["192.168.60.2 smart 10.26.0.3"]
+[custom]
+lan_proxy_src = ["keep"]
+"#;
+        let cfg: StartConfig = toml::from_str(old).unwrap();
+        cfg.validate().unwrap();
+        let cleaned = strip_retired_lan_fields(old.into()).unwrap();
+        let value: toml::Value = toml::from_str(&cleaned).unwrap();
+        assert!(value.get("lan_direct_src").is_none());
+        assert!(value.get("lan_proxy_src").is_none());
+        assert_eq!(value["custom"]["lan_proxy_src"][0].as_str(), Some("keep"));
+        assert!(cleaned.contains("# keep tail"));
+        assert_eq!(strip_retired_lan_fields(cleaned.clone()).unwrap(), cleaned);
+        let cfg = convert_config(toml::from_str(&cleaned).unwrap()).unwrap();
+        assert_eq!(
+            cfg.route_policy,
+            Some(vnt_core::dns_router::RoutePolicyMode::Direct)
+        );
+        assert_eq!(cfg.lan_proxy_ifaces, ["br-lan"]);
+        assert_eq!(cfg.lan_policies, ["192.168.60.2 smart 10.26.0.3"]);
+    }
+
+    #[test]
     fn route_policy_and_split_dns_validation() {
         let mut cfg = new_test_config();
         cfg.route_policy = Some(vnt_core::dns_router::RoutePolicyMode::Smart);
@@ -3615,8 +3899,6 @@ network_code = "test"
         assert!(cfg.validate().is_err());
 
         let mut lan_cfg = new_test_config();
-        lan_cfg.lan_direct_src = vec!["192.168.60.10".into(), "192.168.60.128/25".into()];
-        lan_cfg.lan_proxy_src = vec!["192.168.60.100/30".into()];
         lan_cfg.lan_policies = vec![
             "192.168.60.2-192.168.60.10 smart 10.26.0.3".into(),
             "192.168.60.2,192.168.60.6 direct".into(),
@@ -3624,8 +3906,6 @@ network_code = "test"
         lan_cfg.lan_proxy_ifaces = vec!["vnt_lan".into()];
         lan_cfg.validate().unwrap();
         let lan_core = convert_config(lan_cfg.clone()).unwrap();
-        assert_eq!(lan_core.lan_direct_src.len(), 2);
-        assert_eq!(lan_core.lan_proxy_src.len(), 1);
         assert_eq!(lan_core.lan_policies, lan_cfg.lan_policies);
         assert_eq!(lan_core.lan_proxy_ifaces, vec!["vnt_lan"]);
 
@@ -4044,10 +4324,19 @@ ip = "10.26.0.2"
             ..CoreConfig::default()
         };
         let manager = RuntimeChangeManager::new(config, None, state.logs.instance(file))
-            .await.unwrap();
-        state.install_runtime_manager(file, generation, manager).unwrap();
+            .await
+            .unwrap();
+        state
+            .install_runtime_manager(file, generation, manager)
+            .unwrap();
         let identity = ("network".to_owned(), "device".to_owned());
-        state.inner.lock().instances.get_mut(file).unwrap().managed_identity = Some(identity.clone());
+        state
+            .inner
+            .lock()
+            .instances
+            .get_mut(file)
+            .unwrap()
+            .managed_identity = Some(identity.clone());
         let manager = state.runtime_manager(file).unwrap();
         let mut busy = manager.lock().await;
         assert_eq!(subscription_identity(&state, file), identity);

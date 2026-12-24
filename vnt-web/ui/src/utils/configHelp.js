@@ -78,8 +78,8 @@ export const configHelp = {
   route_policy: {
     param: "route_policy / --route-policy",
     summary: "一键选择公网出口与 DNS 分流策略模式。",
-    usage: "smart（智能分流）：geoip:cn 中国大陆流量走本地直连，其余走远端隧道，并启用内置三段式分流 DNS（防污染、不绕路、海外屏蔽 IPv6 AAAA、带内存 TTL 缓存）；full（全隧道）：所有公网 IPv4 走远端，海外 DNS 屏蔽 IPv6；lan（仅内网组网）：不接管默认路由与系统 DNS，仅保留虚拟网及内网子网路由。",
-    format: "smart、full、lan，或留空按自定义规则生效。",
+    usage: "direct（默认直连）：保留虚拟网，通过源地址规则指定需使用远端网关的设备；smart（智能分流）：geoip:cn 中国大陆流量走本地直连，其余走远端隧道，并启用内置三段式分流 DNS（防污染、不绕路、海外屏蔽 IPv6 AAAA、带内存 TTL 缓存）；full（全隧道）：所有公网 IPv4 走远端，海外 DNS 屏蔽 IPv6；lan（仅内网组网）：不接管默认路由与系统 DNS，仅保留虚拟网及内网子网路由。",
+    format: "direct、smart、full、lan，或留空按自定义规则生效。",
     example: "smart",
   },
   domestic_dns: {
@@ -102,20 +102,6 @@ export const configHelp = {
     usage: "留空时自动绑定虚拟网卡 IP:53 并接管系统 DNS；若在 OpenWrt 等环境 53 端口被 dnsmasq 占用，可设为 127.0.0.1:5353，由 dnsmasq 转发上游而不改写系统 resolv.conf。",
     format: "IPv4:端口",
     example: "127.0.0.1:5353",
-  },
-  lan_direct_src: {
-    param: "lan_direct_src / --lan-direct-src",
-    summary: "局域网直连排除源 IP / 网段（黑名单，Linux/OpenWrt 路由器生效）。",
-    usage: "命中的局域网设备（如 NAS、下载机、电视/IoT）通过高优先级 ip rule 强制走物理宽带直连，且内置分流 DNS 自动将其查询全部走国内 DNS，避免与直连路由错配。",
-    format: "IPv4 或 IPv4/前缀 数组（不允许 0.0.0.0/0）。",
-    example: '["192.168.60.10", "192.168.60.128/25"]',
-  },
-  lan_proxy_src: {
-    param: "lan_proxy_src / --lan-proxy-src",
-    summary: "局域网仅代理白名单源 IP / 网段（Linux/OpenWrt 路由器生效）。",
-    usage: "留空表示默认全部 LAN 设备参与分流；填写后仅命中列表的局域网设备才进入 VNT 分流表，其余设备全部默认走物理直连且内置分流 DNS 走国内解析。",
-    format: "IPv4 或 IPv4/前缀 数组（不允许 0.0.0.0/0）。",
-    example: '["192.168.60.100/30"]',
   },
   lan_proxy_ifaces: {
     param: "lan_proxy_ifaces / --lan-proxy-ifaces",

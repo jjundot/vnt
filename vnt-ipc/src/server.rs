@@ -147,6 +147,15 @@ async fn handle_connection(
                         Some("已关闭分流路由与隧道 DNS".to_string()),
                     ))
                 }
+                "direct" | "mode:direct" => {
+                    let status = vnt_api
+                        .set_route_policy_mode(vnt_core::dns_router::RoutePolicyMode::Direct)
+                        .await?;
+                    ResponsePayload::RouteStatus(to_ipc_route_status(
+                        status,
+                        Some("已切换为默认直连模式".to_string()),
+                    ))
+                }
                 "smart" | "mode:smart" => {
                     let status = vnt_api
                         .set_route_policy_mode(vnt_core::dns_router::RoutePolicyMode::Smart)
@@ -238,16 +247,6 @@ fn to_ipc_route_status(
             .tunnel_dns_routed
             .into_iter()
             .map(|ip| ip.to_string())
-            .collect(),
-        lan_direct_src: status
-            .lan_direct_src
-            .into_iter()
-            .map(|net| net.to_string())
-            .collect(),
-        lan_proxy_src: status
-            .lan_proxy_src
-            .into_iter()
-            .map(|net| net.to_string())
             .collect(),
         lan_proxy_ifaces: status.lan_proxy_ifaces,
         geoip: Some(GeoIpStatusInfo {

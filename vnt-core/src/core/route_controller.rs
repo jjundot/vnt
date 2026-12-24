@@ -25,7 +25,7 @@ use crate::system_subnet_routes::{CleanupReport, SystemRoutePlan, SystemRouteSum
 pub struct RouteControlStatus {
     pub enabled: bool,
     pub mode: String,
-    /// Active one-click policy mode: `"smart"`, `"full"`, or `"lan"`.
+    /// Active one-click policy mode: `"direct"`, `"smart"`, `"full"`, or `"lan"`.
     pub policy_mode: String,
     pub geoip_enabled: bool,
     pub tunnel_route_count: usize,
@@ -34,8 +34,6 @@ pub struct RouteControlStatus {
     pub installed_system_route_count: usize,
     pub dns_servers: Vec<Ipv4Addr>,
     pub tunnel_dns_routed: Vec<Ipv4Addr>,
-    pub lan_direct_src: Vec<Ipv4Net>,
-    pub lan_proxy_src: Vec<Ipv4Net>,
     pub lan_proxy_ifaces: Vec<String>,
     pub geoip: GeoIpStatus,
     pub split_dns: SplitDnsStats,
@@ -50,9 +48,7 @@ pub(crate) struct RouteApplyConfig {
     pub domestic_dns: Vec<Ipv4Addr>,
     pub overseas_dns: Vec<Ipv4Addr>,
     pub dns_listen: Option<SocketAddr>,
-    pub lan_direct_src: Vec<Ipv4Net>,
     pub lan_policies: Vec<String>,
-    pub lan_proxy_src: Vec<Ipv4Net>,
     pub lan_proxy_ifaces: Vec<String>,
     pub direct_domains: Vec<String>,
     pub overseas_domains: Vec<String>,
@@ -73,10 +69,8 @@ struct RouteSnapshot {
     domestic_dns: Vec<Ipv4Addr>,
     overseas_dns: Vec<Ipv4Addr>,
     dns_listen: Option<SocketAddr>,
-    lan_direct_src: Vec<Ipv4Net>,
     lan_policies: Vec<crate::context::config::LanPolicy>,
     preset_gateway: Option<Ipv4Addr>,
-    lan_proxy_src: Vec<Ipv4Net>,
     lan_proxy_ifaces: Vec<String>,
     direct_domains: Vec<String>,
     overseas_domains: Vec<String>,
@@ -242,7 +236,7 @@ impl RouteController {
     ) -> bool {
         match policy_mode {
             Some(RoutePolicyMode::Smart) => true,
-            Some(RoutePolicyMode::Full | RoutePolicyMode::Lan) => false,
+            Some(RoutePolicyMode::Direct | RoutePolicyMode::Full | RoutePolicyMode::Lan) => false,
             None => direct_rules.iter().any(DirectRouteRule::is_geoip_cn),
         }
     }
@@ -376,8 +370,6 @@ impl RouteController {
         state.dns_listen = cfg.dns_listen;
         state.preset_gateway = preset_gateway;
         state.lan_policies = policies;
-        state.lan_direct_src = cfg.lan_direct_src;
-        state.lan_proxy_src = cfg.lan_proxy_src;
         state.lan_proxy_ifaces = cfg.lan_proxy_ifaces;
         state.direct_domains = cfg.direct_domains;
         state.overseas_domains = cfg.overseas_domains;
@@ -387,7 +379,7 @@ impl RouteController {
         self.apply_locked(&state).await;
     }
 
-    /// Instant runtime one-click switch between `smart`, `full`, and `lan` modes
+    /// Instant runtime one-click switch between `direct`, `smart`, `full`, and `lan` modes
     /// without disconnecting the VNT session.
     pub(crate) async fn set_policy_mode(&self, mode: RoutePolicyMode) -> RouteControlStatus {
         let (direct_rules, preset, geosite) = {
@@ -514,8 +506,6 @@ impl RouteController {
             physical_interface: self.inner.physical_interface.clone(),
             tunnel_local_ip: state.virtual_ip,
             lan_policies: state.lan_policies.clone().into(),
-            lan_direct_src: state.lan_direct_src.clone(),
-            lan_proxy_src: state.lan_proxy_src.clone(),
         };
 
         // Reuse existing listener if already bound on a compatible address.
@@ -570,6 +560,7 @@ impl RouteController {
             || Self::effective_wants_geoip(state.policy_mode, &state.direct_rules);
 
         let effective_tunnel_routes: Vec<NetInput> = match state.policy_mode {
+            Some(RoutePolicyMode::Direct) => Vec::new(),
             Some(RoutePolicyMode::Lan) => state
                 .tunnel_routes
                 .iter()
@@ -588,7 +579,7 @@ impl RouteController {
             match state.policy_mode {
                 Some(RoutePolicyMode::Smart) => (overseas_dns.clone(), Some(DnsRouterMode::SmartSplit)),
                 Some(RoutePolicyMode::Full) => (overseas_dns.clone(), Some(DnsRouterMode::FullTunnel)),
-                Some(RoutePolicyMode::Lan) => (Vec::new(), None),
+                Some(RoutePolicyMode::Direct | RoutePolicyMode::Lan) => (Vec::new(), None),
                 None => (state.dns_servers.clone(), None),
             }
         };
@@ -610,17 +601,20 @@ impl RouteController {
             };
             let plan = SystemRoutePlan {
                 enabled: state.enabled,
+                // With a direct default, keep subnet destinations out of MAIN.
+                // Only matching source policies may use them via the LAN table.
+                policy_subnets: state.tunnel_routes.iter()
+                    .filter(|route| route.net.prefix_len() != 0)
+                    .map(|route| route.net).collect(),
                 tunnel_routes: effective_tunnel_routes.clone(),
                 direct_cidrs: direct_cidrs.clone(),
                 tunnel_dns: plan_tunnel_dns.clone(),
                 virtual_network: state.virtual_network,
                 protected_server_ips: state.protected_server_ips.clone(),
-                lan_direct_src: state.lan_direct_src.clone(),
                 lan_policies: state.lan_policies.clone(),
                 preset_gateway: state.preset_gateway,
                 shared_smart,
                 smart_cidrs,
-                lan_proxy_src: state.lan_proxy_src.clone(),
                 lan_proxy_ifaces: state.lan_proxy_ifaces.clone(),
             };
             let summary = self.inner.device_io.apply_system_route_plan(plan).await;
@@ -730,8 +724,6 @@ impl RouteController {
             cached.installed_system_route_count = summary.installed_system_route_count;
             cached.dns_servers = effective_os_dns;
             cached.tunnel_dns_routed = summary.tunnel_dns_routed;
-            cached.lan_direct_src = state.lan_direct_src.clone();
-            cached.lan_proxy_src = state.lan_proxy_src.clone();
             cached.lan_proxy_ifaces = state.lan_proxy_ifaces.clone();
             cached.geoip = self.inner.geoip.status();
             cached.split_dns = split_dns_stats;
@@ -748,8 +740,6 @@ impl RouteController {
             cached.installed_system_route_count = summary.4;
             cached.dns_servers = effective_os_dns;
             cached.tunnel_dns_routed = summary.5;
-            cached.lan_direct_src = state.lan_direct_src.clone();
-            cached.lan_proxy_src = state.lan_proxy_src.clone();
             cached.lan_proxy_ifaces = state.lan_proxy_ifaces.clone();
             cached.geoip = self.inner.geoip.status();
             cached.split_dns = split_dns_stats;
@@ -765,7 +755,7 @@ impl RouteController {
                 }
                 rules
             }
-            Some(RoutePolicyMode::Full | RoutePolicyMode::Lan) => Vec::new(),
+            Some(RoutePolicyMode::Direct | RoutePolicyMode::Full | RoutePolicyMode::Lan) => Vec::new(),
             None => state.direct_rules.clone(),
         }
     }

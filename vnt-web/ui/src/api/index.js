@@ -26,6 +26,15 @@ const request = async (url, options = {}) => {
 
 const jsonHeaders = { "Content-Type": "application/json" };
 
+export const getWebTokenStatus = () => request("/api/settings/web-token");
+
+export const setWebTokenPinned = (pinned) =>
+  request("/api/settings/web-token", {
+    method: "POST",
+    headers: jsonHeaders,
+    body: JSON.stringify({ pinned }),
+  });
+
 // GET /api/info?file_name=
 export const getInstanceInfo = (fileName) =>
   request(`/api/info?file_name=${encodeURIComponent(fileName)}`);
@@ -117,6 +126,7 @@ export const restartVntApi = (fileName) => postAction("/api/restart", fileName);
 
 // GET /api/config/list
 export const getConfigList = () => request("/api/config/list");
+export const getLanOptions = () => request("/api/config/lan-options");
 
 // GET /api/config?file_name= -> TOML 原文字符串
 export const getConfig = (fileName) =>

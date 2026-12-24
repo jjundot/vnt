@@ -17,7 +17,8 @@ const TABLE: u32 = 40226;
 const VNT_PROTOCOL: RouteProtocol = RouteProtocol::Other(226);
 const MAIN: u32 = 254;
 const TRANSPORT: u32 = 30222;
-const DIRECT: u32 = 30223;
+// Recognize obsolete direct rules during stale cleanup only.
+const LEGACY_DIRECT: u32 = 30223;
 const SUPPRESS: u32 = 30224;
 const TUNNEL: u32 = 30225;
 const SHARED: u32 = 30226;
@@ -29,8 +30,6 @@ pub(super) struct ClientPolicySpec {
     pub policies: Vec<LanPolicy>,
     pub smart: Vec<Ipv4Net>,
     pub lan: Vec<Ipv4Net>,
-    pub lan_direct_src: Vec<Ipv4Net>,
-    pub lan_proxy_src: Vec<Ipv4Net>,
     pub lan_proxy_ifaces: Vec<String>,
     pub local_forced_tunnel_dns: Vec<Ipv4Net>,
 }
@@ -74,41 +73,46 @@ fn rule(
 fn policy(spec: &ClientPolicySpec) -> Vec<RuleMessage> {
     // FIB_RULE_INVERT negates *all* selectors. Keep marked transport out of
     // the tunnel before testing positive source, iif and local DNS selectors.
-    let restricted = !spec.lan_proxy_src.is_empty() || !spec.lan_proxy_ifaces.is_empty();
+    let restricted = !spec.lan_proxy_ifaces.is_empty();
     let mut rules = Vec::new();
     if !spec.policies.is_empty() {
         let mut bypass = rule(FIRST, MAIN, None, None, None);
         bypass.attributes.push(R::FwMark(TRANSPORT_MARK));
         rules.push(bypass);
-        for p in &spec.policies {
-            let base = FIRST + 1 + 3 * u32::from(32 - p.src.prefix_len());
-            let src = Some(p.src);
-            if p.mode != LanMode::Direct {
-                let mut local = rule(base, MAIN, src, None, None);
-                local.attributes.push(R::SuppressPrefixLen(0));
-                rules.push(local);
-                rules.push(rule(
-                    base + 1,
-                    if p.mode == LanMode::Smart { SMART } else { LAN },
-                    src,
-                    None,
-                    None,
-                ));
+        // Scope both the lookup and the MAIN fallback to the same ingress.
+        for iface in spec
+            .lan_proxy_ifaces
+            .iter()
+            .map(|name| Some(name.as_str()))
+            .chain((!restricted).then_some(None))
+        {
+            for p in &spec.policies {
+                let base = FIRST + 1 + 3 * u32::from(32 - p.src.prefix_len());
+                let src = Some(p.src);
+                if p.mode != LanMode::Direct {
+                    let mut local = rule(base, MAIN, src, None, iface);
+                    local.attributes.push(R::SuppressPrefixLen(0));
+                    rules.push(local);
+                    rules.push(rule(
+                        base + 1,
+                        if p.mode == LanMode::Smart { SMART } else { LAN },
+                        src,
+                        None,
+                        iface,
+                    ));
+                }
+                rules.push(rule(base + 2, MAIN, src, None, iface));
             }
-            rules.push(rule(base + 2, MAIN, src, None, None));
         }
     }
     if spec.source_only {
         return rules;
     }
     // Source prefixes are already unique after parsing. Only deduplicate
-    // legacy selectors, which may repeat after interface expansion.
+    // global selectors, which may repeat after interface expansion.
     let mut global = Vec::new();
     if restricted {
         global.push(rule(TRANSPORT, MAIN, None, None, None));
-    }
-    for &src in &spec.lan_direct_src {
-        global.push(rule(DIRECT, MAIN, Some(src), None, None));
     }
     global.push(rule(SUPPRESS, MAIN, None, None, None));
     let mut add_lookup = |priority, table| {
@@ -118,21 +122,10 @@ fn policy(spec: &ClientPolicySpec) -> Vec<RuleMessage> {
             tunnel.attributes.push(R::FwMark(TRANSPORT_MARK));
             global.push(tunnel);
         }
-        let sources = &spec.lan_proxy_src;
-        let interfaces = &spec.lan_proxy_ifaces;
         if restricted {
-            for i in 0..interfaces.len().max(1) {
-                for j in 0..sources.len().max(1) {
-                    global.push(rule(
-                        priority,
-                        table,
-                        sources.get(j).copied(),
-                        None,
-                        interfaces.get(i).map(String::as_str),
-                    ));
-                }
+            for iface in &spec.lan_proxy_ifaces {
+                global.push(rule(priority, table, None, None, Some(iface)));
             }
-
             for &dst in &spec.local_forced_tunnel_dns {
                 global.push(rule(priority, table, None, Some(dst), Some("lo")));
             }
@@ -368,7 +361,7 @@ fn owned_rule(r: &RuleMessage) -> io::Result<bool> {
         return Ok(!extra
             && matches!(table, MAIN | SMART | LAN)
             && r.header.action == RuleAction::ToTable
-            && iface.is_none()
+            && (priority != FIRST || iface.is_none())
             && r.header.dst_len == 0
             && (mark.is_none() || mark == Some(TRANSPORT_MARK)));
     }
@@ -384,7 +377,7 @@ fn owned_rule(r: &RuleMessage) -> io::Result<bool> {
     let all = r.header.src_len == 0 && r.header.dst_len == 0 && iface.is_none();
     let valid = match priority {
         TRANSPORT => table == MAIN && flags.is_empty() && mark == Some(TRANSPORT_MARK) && all,
-        DIRECT => table == MAIN && plain && r.header.dst_len == 0 && iface.is_none(),
+        LEGACY_DIRECT => table == MAIN && plain && r.header.dst_len == 0 && iface.is_none(),
         SUPPRESS => table == MAIN && plain && all,
         TUNNEL | SHARED => {
             ((priority == TUNNEL && table == TABLE)
@@ -672,20 +665,18 @@ mod tests {
             policies: vec![],
             smart: vec![],
             lan: vec![],
-            lan_direct_src: vec!["192.168.1.3/32".parse().unwrap()],
-            lan_proxy_src: vec!["192.168.1.5/24".parse().unwrap()],
             lan_proxy_ifaces: vec!["lan".into()],
             local_forced_tunnel_dns: vec!["1.1.1.1/32".parse().unwrap()],
         };
         let rules = policy(&spec);
-        assert_eq!(rules.len(), 5);
+        assert_eq!(rules.len(), 4);
         for r in &rules {
             assert!(owned_rule(r).unwrap());
         }
-        assert_eq!(rules[3].header.src_len, 24);
-        assert!(rules[3].attributes.contains(&R::Iifname("lan".into())));
-        assert!(rules[3].header.flags.is_empty());
-        assert_eq!(rules[4].header.dst_len, 32);
+        assert_eq!(rules[2].header.src_len, 0);
+        assert!(rules[2].attributes.contains(&R::Iifname("lan".into())));
+        assert!(rules[2].header.flags.is_empty());
+        assert_eq!(rules[3].header.dst_len, 32);
         let mut other = rule(100, 200, None, None, None);
         assert!(!owned_rule(&other).unwrap());
         other
@@ -735,9 +726,7 @@ mod tests {
             policies: vec![],
             smart: vec![],
             lan: vec![],
-            lan_proxy_src: vec!["10.10.0.0/25".parse().unwrap()],
             lan_proxy_ifaces: vec!["lan".into()],
-            lan_direct_src: vec!["10.10.0.3/32".parse().unwrap()],
             local_forced_tunnel_dns: dns.to_vec(),
         };
         let mut state = DefaultRoute::install(gw, index, &direct, &dns, &spec).unwrap();
@@ -755,6 +744,7 @@ mod tests {
         )
         .unwrap();
         mixed.smart = direct.to_vec();
+        assert!(policy(&mixed).iter().all(|r| owned_rule(r).unwrap()));
         mixed.lan = vec!["172.16.0.0/16".parse().unwrap()];
         state.update(gw, &direct, &dns, &mixed).unwrap();
         assert!(forwarded("10.10.0.129", "8.8.8.8").contains("dev tun"));
@@ -772,14 +762,23 @@ mod tests {
         assert!(forwarded("10.10.0.2", "1.2.3.4").contains("dev wan"));
         assert!(forwarded("10.10.0.2", "8.8.8.8").contains("dev tun"));
         mixed.source_only = true;
-        state.update(gw, &direct, &[], &mixed).unwrap();
+        mixed.shared_smart = false;
+        mixed.smart = direct.to_vec();
+        state.update(gw, &[], &[], &mixed).unwrap();
+        assert!(forwarded("10.10.0.2", "172.16.1.1").contains("dev wan"));
+        assert!(forwarded("10.10.0.131", "172.16.1.1").contains("dev tun"));
+        assert!(forwarded("10.10.0.129", "1.2.3.4").contains("dev wan"));
         assert!(forwarded("10.10.0.2", "8.8.8.8").contains("dev wan"));
         assert!(forwarded("10.10.0.129", "8.8.8.8").contains("dev tun"));
-        state.update(gw, &direct, &dns, &spec).unwrap();
+        let mut other_iface = mixed.clone();
+        other_iface.lan_proxy_ifaces = vec!["wan".into()];
+        state.update(gw, &[], &[], &other_iface).unwrap();
         assert!(forwarded("10.10.0.129", "8.8.8.8").contains("dev wan"));
+        state.update(gw, &direct, &dns, &spec).unwrap();
+        assert!(forwarded("10.10.0.129", "8.8.8.8").contains("dev tun"));
         assert!(forwarded("10.10.0.2", "8.8.8.8").contains("dev tun"));
-        assert!(forwarded("10.10.0.3", "8.8.8.8").contains("dev wan"));
-        assert!(forwarded("10.10.0.200", "8.8.8.8").contains("dev wan"));
+        assert!(forwarded("10.10.0.3", "8.8.8.8").contains("dev tun"));
+        assert!(forwarded("10.10.0.200", "8.8.8.8").contains("dev tun"));
         assert!(forwarded("10.10.0.2", "1.2.3.4").contains("dev wan"));
         let peer = "1.1.1.1".parse().unwrap();
         assert_eq!(selected_route(peer, None)["dev"], "tun");
@@ -810,7 +809,7 @@ mod tests {
         state.rules.clear();
         state.routes.clear();
         drop(state);
-        assert_eq!(cleanup_stale_policy_routes().unwrap(), 6);
+        assert_eq!(cleanup_stale_policy_routes().unwrap(), 5);
         assert_eq!(cleanup_stale_policy_routes().unwrap(), 0);
         ip(&[
             "rule",

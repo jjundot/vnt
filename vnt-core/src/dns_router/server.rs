@@ -6,7 +6,6 @@ use crate::dns_router::{DnsQueryLogEntry, DnsRouterMode, SplitDnsStats};
 use crate::geoip::GeoIpManager;
 use crate::utils::atomic64::AtomicU64;
 use arc_swap::ArcSwap;
-use ipnet::Ipv4Net;
 use parking_lot::Mutex;
 use rustp2p_core::socket::LocalInterface;
 use std::collections::VecDeque;
@@ -39,9 +38,7 @@ pub(crate) struct RuntimeDnsConfig {
     pub overseas_dns: Vec<Ipv4Addr>,
     pub physical_interface: Option<LocalInterface>,
     pub tunnel_local_ip: Option<Ipv4Addr>,
-    pub lan_direct_src: Vec<Ipv4Net>,
     pub lan_policies: crate::context::lan_trie::LanTrie,
-    pub lan_proxy_src: Vec<Ipv4Net>,
 }
 
 #[derive(Default)]
@@ -179,9 +176,7 @@ impl SplitDnsRuntime {
             || prev.domestic_dns != next.domestic_dns
             || prev.overseas_dns != next.overseas_dns
             || prev.tunnel_local_ip != next.tunnel_local_ip
-            || prev.lan_direct_src != next.lan_direct_src
-            || prev.lan_policies != next.lan_policies
-            || prev.lan_proxy_src != next.lan_proxy_src;
+            || prev.lan_policies != next.lan_policies;
         self.config.store(Arc::new(next));
         if changed {
             self.cache.clear();
@@ -266,7 +261,7 @@ fn bind_listener(
 }
 
 // Select both the resolver and its cache partition from the same decision.
-// Explicit source rules take precedence over legacy lists and global mode.
+// Explicit source rules take precedence over global mode.
 fn client_scope(peer_ip: IpAddr, cfg: &RuntimeDnsConfig) -> CacheScope {
     if let IpAddr::V4(ip) = peer_ip {
         if let Some(p) = cfg.lan_policies.lookup(ip) {
@@ -274,14 +269,6 @@ fn client_scope(peer_ip: IpAddr, cfg: &RuntimeDnsConfig) -> CacheScope {
                 crate::context::config::LanMode::Smart => CacheScope::Split,
                 _ => CacheScope::DirectOnly,
             };
-        }
-        if cfg.lan_direct_src.iter().any(|net| net.contains(&ip))
-            || (!cfg.lan_proxy_src.is_empty()
-                && !ip.is_loopback()
-                && cfg.tunnel_local_ip != Some(ip)
-                && !cfg.lan_proxy_src.iter().any(|net| net.contains(&ip)))
-        {
-            return CacheScope::DirectOnly;
         }
     }
     match cfg.mode {
@@ -896,9 +883,7 @@ mod tests {
                 overseas_dns: vec![],
                 physical_interface: None,
                 tunnel_local_ip: None,
-                lan_direct_src: vec![],
                 lan_policies: Default::default(),
-                lan_proxy_src: vec![],
             };
             let rules = crate::dns_router::rules::DomainRules::builtin();
             let cache = DnsCache::new();
@@ -961,9 +946,7 @@ mod tests {
                 overseas_dns: vec![],
                 physical_interface: None,
                 tunnel_local_ip: None,
-                lan_direct_src: vec![],
                 lan_policies: Default::default(),
-                lan_proxy_src: vec![],
             };
             let rules = crate::dns_router::rules::DomainRules::builtin();
             let cache = DnsCache::new();
@@ -990,9 +973,9 @@ mod tests {
             overseas_dns: vec![],
             physical_interface: None,
             tunnel_local_ip: Some(Ipv4Addr::new(10, 26, 0, 2)),
-            lan_direct_src: vec!["192.168.60.10/32".parse().unwrap()],
-            lan_policies: Default::default(),
-            lan_proxy_src: vec!["192.168.60.0/25".parse().unwrap()],
+            lan_policies: crate::context::config::parse_lan_policies(
+                &["192.168.60.10,192.168.60.200 direct".into()], None,
+            ).unwrap().into(),
         };
         let scope = |addr: &str| client_scope(addr.parse().unwrap(), &cfg);
         assert_eq!(scope("192.168.60.10"), CacheScope::DirectOnly);

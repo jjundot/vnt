@@ -58,7 +58,7 @@ pub struct FileConfig {
     pub mtu: Option<u16>,
     /// 隧道 DNS 服务器地址列表（严格 IPv4，主备顺序）
     pub dns: Option<Vec<String>>,
-    /// 一键路由策略模式：`smart` / `full` / `lan`
+    /// 一键路由策略模式：`direct` / `smart` / `full` / `lan`
     pub route_policy: Option<RoutePolicyMode>,
     /// 国内直连 DNS 列表（IPv4）
     pub domestic_dns: Option<Vec<String>>,
@@ -66,12 +66,8 @@ pub struct FileConfig {
     pub overseas_dns: Option<Vec<String>>,
     /// 可选本地分流 DNS 监听地址
     pub dns_listen: Option<SocketAddr>,
-    /// 局域网客户端直连排除源 IP/CIDR（黑名单）
-    pub lan_direct_src: Option<Vec<String>>,
     /// Linux/OpenWrt 源地址规则，支持 IPv4、CIDR、起止范围及逗号列表，后接策略和远端节点 IP。
     pub lan_policies: Option<Vec<String>>,
-    /// 局域网客户端仅代理白名单源 IP/CIDR
-    pub lan_proxy_src: Option<Vec<String>>,
     /// Linux/OpenWrt 可选入接口白名单（如 macvlan 接口）
     pub lan_proxy_ifaces: Option<Vec<String>>,
     /// 自定义强制直连域名列表（优先级最高，走国内 DNS）
@@ -164,9 +160,7 @@ impl FileConfig {
             domestic_dns,
             overseas_dns,
             dns_listen,
-            lan_direct_src,
             lan_policies,
-            lan_proxy_src,
             lan_proxy_ifaces,
             direct_domains,
             overseas_domains,
@@ -308,7 +302,7 @@ pub struct Args {
     /// 直连分流规则，可重复指定（支持 geoip:cn 或 IPv4 CIDR，命中后自动走系统默认网关直连）
     #[clap(long)]
     pub direct_route: Vec<DirectRouteRule>,
-    /// 一键路由策略模式：smart（智能分流：CN直连+分流DNS）、full（全隧道）、lan（仅内网组网）
+    /// 一键路由策略模式：direct（默认直连）、smart（智能分流：CN直连+分流DNS）、full（全隧道）、lan（仅内网组网）
     #[clap(long)]
     pub route_policy: Option<RoutePolicyMode>,
     /// 国内直连 DNS 服务器列表（IPv4，可重复指定，默认阿里/腾讯/114）
@@ -320,12 +314,14 @@ pub struct Args {
     /// 本地分流 DNS 监听地址（默认自动虚拟网卡 IP:53，如 127.0.0.1:5353 对接 dnsmasq）
     #[clap(long)]
     pub dns_listen: Option<SocketAddr>,
-    /// 局域网直连排除源 IP/CIDR（可重复指定，命中设备强制直连且 DNS 走国内）
-    #[clap(long)]
-    pub lan_direct_src: Vec<String>,
-    /// 局域网仅代理白名单源 IP/CIDR（可重复指定，非空时仅命中设备走 VNT 分流）
-    #[clap(long)]
-    pub lan_proxy_src: Vec<String>,
+    // Accept obsolete flags so existing service launch commands still work.
+    #[clap(long = "lan-direct-src", hide = true)]
+    pub ignored_direct_sources: Vec<String>,
+    #[clap(long = "lan-proxy-src", hide = true)]
+    pub ignored_proxy_sources: Vec<String>,
+    /// 源地址策略，格式为「源地址 策略 [远端网关]」，可重复指定
+    #[clap(long = "lan-policy")]
+    pub lan_policies: Vec<String>,
     /// Linux/OpenWrt 入接口白名单（可重复指定，如 macvlan 接口名，仅该接口流量走 VNT 分流）
     #[clap(long)]
     pub lan_proxy_ifaces: Vec<String>,
@@ -596,21 +592,11 @@ fn build_from_args_and_file(args: Args, file: FileConfig) -> anyhow::Result<(Con
             },
         )?,
         dns_listen: args.dns_listen.or(file.dns_listen),
-        lan_direct_src: parse_lan_sources(
-            if args.lan_direct_src.is_empty() {
-                file.lan_direct_src.clone().unwrap_or_default()
-            } else {
-                args.lan_direct_src.clone()
-            },
-        )?,
-        lan_policies: file.lan_policies.clone().unwrap_or_default(),
-        lan_proxy_src: parse_lan_sources(
-            if args.lan_proxy_src.is_empty() {
-                file.lan_proxy_src.clone().unwrap_or_default()
-            } else {
-                args.lan_proxy_src.clone()
-            },
-        )?,
+        lan_policies: if args.lan_policies.is_empty() {
+            file.lan_policies.clone().unwrap_or_default()
+        } else {
+            args.lan_policies.clone()
+        },
         lan_proxy_ifaces: parse_lan_ifaces(
             if args.lan_proxy_ifaces.is_empty() {
                 file.lan_proxy_ifaces.clone().unwrap_or_default()
@@ -692,9 +678,7 @@ fn build_from_args_only(args: Args) -> anyhow::Result<(Config, CtrlConfig)> {
         domestic_dns: parse_dns_servers(args.domestic_dns.clone())?,
         overseas_dns: parse_dns_servers(args.overseas_dns.clone())?,
         dns_listen: args.dns_listen,
-        lan_direct_src: parse_lan_sources(args.lan_direct_src.clone())?,
-        lan_policies: Vec::new(),
-        lan_proxy_src: parse_lan_sources(args.lan_proxy_src.clone())?,
+        lan_policies: args.lan_policies.clone(),
         lan_proxy_ifaces: parse_lan_ifaces(args.lan_proxy_ifaces.clone())?,
         direct_domains: args.direct_domain.clone(),
         overseas_domains: args.overseas_domain.clone(),
@@ -774,9 +758,7 @@ fn build_from_file_only(file: FileConfig) -> anyhow::Result<(Config, CtrlConfig)
         domestic_dns: parse_dns_servers(file.domestic_dns.clone().unwrap_or_default())?,
         overseas_dns: parse_dns_servers(file.overseas_dns.clone().unwrap_or_default())?,
         dns_listen: file.dns_listen,
-        lan_direct_src: parse_lan_sources(file.lan_direct_src.clone().unwrap_or_default())?,
         lan_policies: file.lan_policies.clone().unwrap_or_default(),
-        lan_proxy_src: parse_lan_sources(file.lan_proxy_src.clone().unwrap_or_default())?,
         lan_proxy_ifaces: parse_lan_ifaces(file.lan_proxy_ifaces.clone().unwrap_or_default())?,
         direct_domains: file.direct_domains.clone().unwrap_or_default(),
         overseas_domains: file.overseas_domains.clone().unwrap_or_default(),
@@ -820,20 +802,6 @@ fn parse_dns_servers(values: Vec<String>) -> anyhow::Result<Vec<std::net::Ipv4Ad
         servers.push(ip);
     }
     Ok(servers)
-}
-
-fn parse_lan_sources(values: Vec<String>) -> anyhow::Result<Vec<Ipv4Net>> {
-    let mut nets = Vec::with_capacity(values.len());
-    for raw in values {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let net = vnt_core::dns_router::parse_lan_source_cidr(trimmed)
-            .map_err(anyhow::Error::msg)?;
-        nets.push(net);
-    }
-    Ok(nets)
 }
 
 fn parse_lan_ifaces(values: Vec<String>) -> anyhow::Result<Vec<String>> {
@@ -951,7 +919,7 @@ server = ["{example_protocol}://1.2.3.4:29872"]
 # 支持 "geoip:cn"（中国大陆 IPv4）与自定义 IPv4 CIDR/IP
 # direct_route = ["geoip:cn", "192.168.0.0/16"]
 
-# 一键路由策略模式：smart（智能分流：CN直连+分流DNS）、full（全隧道）、lan（仅内网组网）
+# 一键路由策略模式：direct（默认直连）、smart（智能分流：CN直连+分流DNS）、full（全隧道）、lan（仅内网组网）
 # route_policy = "smart"
 
 # 国内直连 DNS（智能分流模式使用，留空默认阿里/腾讯/114）
@@ -962,12 +930,6 @@ server = ["{example_protocol}://1.2.3.4:29872"]
 
 # 可选本地分流 DNS 监听地址（默认自动绑定虚拟网卡 IP:53，如 127.0.0.1:5353 对接 dnsmasq）
 # dns_listen = "127.0.0.1:5353"
-
-# 局域网客户端直连排除源 IP/CIDR（黑名单：NAS/下载机等强制直连物理口且 DNS 走国内）
-# lan_direct_src = ["192.168.60.10", "192.168.60.128/25"]
-
-# 局域网客户端仅代理白名单源 IP/CIDR（非空时仅命中设备走 VNT 分流，其余 LAN 设备默认直连）
-# lan_proxy_src = ["192.168.60.100/30"]
 
 # Linux/OpenWrt 源子网策略，最长前缀优先，未匹配时沿用原策略。
 # direct 使用系统主表，smart 仅将需代理的流量交给指定节点，lan 仅转发已有非默认子网路由。
@@ -1443,6 +1405,34 @@ mod tests {
             assert_eq!(config.udp_stun, [udp]);
             assert_eq!(config.tcp_stun, [tcp]);
         }
+    }
+
+    #[test]
+    fn retired_lan_lists_do_not_block_start_or_survive_serialization() {
+        let file: FileConfig = toml::from_str(r#"
+            network_code = "test-net"
+            server = ["quic://127.0.0.1:29872"]
+            lan_direct_src = ["bad"]
+            lan_proxy_src = ["0.0.0.0/0"]
+            lan_proxy_ifaces = ["br-lan"]
+        "#).unwrap();
+        let (legacy, _) = build_config_from_args_and_file(None, Some(file.clone())).unwrap();
+        assert!(legacy.lan_policies.is_empty());
+        assert_eq!(legacy.lan_proxy_ifaces, ["br-lan"]);
+        let args = Args::try_parse_from([
+            "vnt",
+            "--lan-proxy-src", "invalid",
+            "--lan-direct-src", "invalid",
+            "--route-policy", "direct",
+            "--lan-policy", "192.168.60.2,192.168.60.6 smart 10.26.0.3",
+        ]).unwrap();
+        let (config, _) = build_config_from_args_and_file(Some(args), Some(file)).unwrap();
+        let saved: toml::Value = toml::from_str(&config.to_toml_string()).unwrap();
+        assert!(saved.get("lan_direct_src").is_none());
+        assert!(saved.get("lan_proxy_src").is_none());
+        assert_eq!(saved["route_policy"].as_str(), Some("direct"));
+        assert_eq!(saved["lan_proxy_ifaces"][0].as_str(), Some("br-lan"));
+        assert_eq!(saved["lan_policies"][0].as_str(), Some("192.168.60.2,192.168.60.6 smart 10.26.0.3"));
     }
 
     #[test]

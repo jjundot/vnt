@@ -90,8 +90,7 @@ message RouteStatus {
   bool geoip_enabled = 11;
   string policy_mode = 12;
   SplitDnsStatusInfo split_dns = 13;
-  repeated string lan_direct_src = 14;
-  repeated string lan_proxy_src = 15;
+  reserved 14, 15;
   repeated string lan_proxy_ifaces = 16;
 }
 

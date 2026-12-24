@@ -7,7 +7,6 @@ pub mod wire;
 
 pub use geosite::{GeoSiteManager, GeoSiteSource, GeoSiteStatus};
 
-use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
 use std::fmt::{self, Display, Formatter};
 use std::net::Ipv4Addr;
@@ -31,6 +30,8 @@ pub const DEFAULT_OVERSEAS_DNS: [Ipv4Addr; 3] = [
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RoutePolicyMode {
+    /// Only explicit source policies may send external traffic through VNT.
+    Direct,
     /// Smart split: `geoip:cn` direct via physical WAN + overseas via tunnel + 3-stage split DNS.
     #[serde(alias = "smart-split", alias = "smart_split")]
     Smart,
@@ -45,6 +46,7 @@ pub enum RoutePolicyMode {
 impl RoutePolicyMode {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Direct => "direct",
             Self::Smart => "smart",
             Self::Full => "full",
             Self::Lan => "lan",
@@ -63,11 +65,12 @@ impl FromStr for RoutePolicyMode {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.trim().to_ascii_lowercase().as_str() {
+            "direct" => Ok(Self::Direct),
             "smart" | "smart-split" | "smart_split" => Ok(Self::Smart),
             "full" | "full-tunnel" | "full_tunnel" => Ok(Self::Full),
             "lan" | "lan-only" | "lan_only" | "intranet" => Ok(Self::Lan),
             other => Err(format!(
-                "无效的路由策略模式 '{other}'，可选: smart（智能分流）、full（全隧道）、lan（仅内网组网）"
+                "无效的路由策略模式 '{other}'，可选: direct（默认直连）、smart（智能分流）、full（全隧道）、lan（仅内网组网）"
             )),
         }
     }
@@ -139,27 +142,6 @@ pub fn effective_overseas_dns(configured: &[Ipv4Addr], legacy_dns: &[Ipv4Addr]) 
     } else {
         DEFAULT_OVERSEAS_DNS.to_vec()
     }
-}
-
-/// Parses an IPv4 CIDR (e.g. `192.168.60.0/24`) or a single host IPv4
-/// (e.g. `192.168.60.10`, normalized to `/32`). Rejects `0.0.0.0/0`.
-pub fn parse_lan_source_cidr(raw: &str) -> Result<Ipv4Net, String> {
-    let trimmed = raw.trim();
-    if trimmed.contains('/') {
-        let net = Ipv4Net::from_str(trimmed)
-            .map_err(|error| format!("局域网源网段格式错误 '{trimmed}': {error}"))?
-            .trunc();
-        if net.prefix_len() == 0 {
-            return Err("局域网源网段不允许填写 0.0.0.0/0".to_string());
-        }
-        return Ok(net);
-    }
-    if let Ok(ip) = Ipv4Addr::from_str(trimmed) {
-        return Ok(Ipv4Net::new_assert(ip, 32));
-    }
-    Err(format!(
-        "无效的局域网源 IP/CIDR '{trimmed}'，示例: 192.168.60.10 或 192.168.60.128/25"
-    ))
 }
 
 /// Validates a Linux network interface name for `ip rule iif <iface>` (IFNAMSIZ <= 15,

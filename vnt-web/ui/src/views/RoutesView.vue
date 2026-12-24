@@ -47,6 +47,7 @@ const geoipSourceLabel = computed(() => {
 });
 
 const policyModes = [
+  { value: "direct", label: "默认直连" },
   { value: "smart", label: "智能分流" },
   { value: "full", label: "全隧道" },
   { value: "lan", label: "仅内网" },
@@ -336,11 +337,9 @@ const switcherClass = (fileName) =>
           </span>
         </div>
         <div
-          v-if="routeControl.lan_direct_src?.length || routeControl.lan_proxy_src?.length || routeControl.lan_proxy_ifaces?.length"
+          v-if="routeControl.lan_proxy_ifaces?.length"
           class="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-slate-200 pt-2 text-xs text-slate-600 dark:border-slate-700 dark:text-slate-300"
         >
-          <span v-if="routeControl.lan_direct_src?.length">LAN 直连排除: <strong class="font-mono">{{ routeControl.lan_direct_src.join(", ") }}</strong></span>
-          <span v-if="routeControl.lan_proxy_src?.length">LAN 仅代理: <strong class="font-mono">{{ routeControl.lan_proxy_src.join(", ") }}</strong></span>
           <span v-if="routeControl.lan_proxy_ifaces?.length">入接口白名单: <strong class="font-mono">{{ routeControl.lan_proxy_ifaces.join(", ") }}</strong></span>
         </div>
       </div>

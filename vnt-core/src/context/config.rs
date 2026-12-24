@@ -570,7 +570,7 @@ pub struct Config {
     /// 隧道 DNS 服务器地址列表（严格 IPv4 点分十进制），按顺序即主备顺序，
     /// 第 1 条为主用，其余为备用；为空时使用系统 DNS。
     pub dns: Vec<Ipv4Addr>,
-    /// 一键路由策略模式：`smart`（智能分流：CN直连+分流DNS）、`full`（全隧道）、`lan`（仅内网组网）。
+    /// 一键路由策略模式：`direct`（默认直连）、`smart`（智能分流：CN直连+分流DNS）、`full`（全隧道）、`lan`（仅内网组网）。
     /// 未设置时沿用 `input`/`direct_route`/`dns` 的显式配置。
     pub route_policy: Option<RoutePolicyMode>,
     /// 国内直连 DNS 列表（智能分流模式使用；留空默认阿里/腾讯/114）。
@@ -580,12 +580,8 @@ pub struct Config {
     /// 可选本地分流 DNS 监听地址（如 `127.0.0.1:5353` 对接 OpenWrt dnsmasq）；
     /// 留空时自动绑定虚拟网卡 IP:53（冲突时回退 `127.0.0.54:53`）。
     pub dns_listen: Option<SocketAddr>,
-    /// 局域网客户端直连排除源 IP/CIDR（黑名单：命中设备始终直连物理口且 DNS 走国内，如 NAS/下载机）。
-    pub lan_direct_src: Vec<Ipv4Net>,
     /// Linux/OpenWrt 源地址规则，支持 IPv4、CIDR、起止范围及逗号列表，后接策略和远端节点 IP。
     pub lan_policies: Vec<String>,
-    /// 局域网客户端仅代理白名单源 IP/CIDR（非空时仅命中设备走 VNT 分流，其余 LAN 设备默认直连）。
-    pub lan_proxy_src: Vec<Ipv4Net>,
     /// Linux/OpenWrt 可选入接口白名单（`ip rule iif <iface>`，如 macvlan 接口 `vnt_lan` 配合 60.1/60.2 双网关）。
     pub lan_proxy_ifaces: Vec<String>,
     /// 自定义强制直连域名后缀/精确列表（优先级高于 GeoSite，命中后走国内 DNS）。
@@ -753,9 +749,7 @@ impl Config {
         if let Some(dns_listen) = self.dns_listen {
             table.insert("dns_listen".into(), dns_listen.to_string().into());
         }
-        insert_string_array(&mut table, "lan_direct_src", &self.lan_direct_src);
         insert_string_array(&mut table, "lan_policies", &self.lan_policies);
-        insert_string_array(&mut table, "lan_proxy_src", &self.lan_proxy_src);
         insert_string_array(&mut table, "lan_proxy_ifaces", &self.lan_proxy_ifaces);
         insert_string_array(&mut table, "direct_domains", &self.direct_domains);
         insert_string_array(&mut table, "overseas_domains", &self.overseas_domains);
@@ -855,22 +849,6 @@ impl Config {
         self.domestic_dns.retain(|ip| seen_domestic.insert(*ip));
         let mut seen_overseas = HashSet::new();
         self.overseas_dns.retain(|ip| seen_overseas.insert(*ip));
-        for net in &mut self.lan_direct_src {
-            if net.prefix_len() == 0 {
-                bail!("lan_direct_src 不允许包含 0.0.0.0/0");
-            }
-            *net = net.trunc();
-        }
-        let mut seen_lan_direct = HashSet::new();
-        self.lan_direct_src.retain(|n| seen_lan_direct.insert(*n));
-        for net in &mut self.lan_proxy_src {
-            if net.prefix_len() == 0 {
-                bail!("lan_proxy_src 不允许包含 0.0.0.0/0");
-            }
-            *net = net.trunc();
-        }
-        let mut seen_lan_proxy = HashSet::new();
-        self.lan_proxy_src.retain(|n| seen_lan_proxy.insert(*n));
         let mut normalized_ifaces = Vec::with_capacity(self.lan_proxy_ifaces.len());
         let mut seen_ifaces = HashSet::new();
         for raw in &self.lan_proxy_ifaces {

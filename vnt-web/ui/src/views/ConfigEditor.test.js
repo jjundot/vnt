@@ -9,6 +9,9 @@ const fakeDependencies = {
   "virtual:editor-api": `
     export const api = {};
     export const getConfig = (...args) => api.getConfig(...args);
+    export const getLanOptions = async () => ({ interfaces: [], devices: [] });
+    export const getInstanceInfo = async () => null;
+    export const getPeers = async () => [];
     export const previewSubscription = (...args) => api.previewSubscription(...args);
     export const saveConfig = (...args) => api.saveConfig(...args);
   `,

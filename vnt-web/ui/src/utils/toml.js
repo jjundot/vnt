@@ -19,9 +19,7 @@ export const emptyFormData = () => ({
   domestic_dns: [],
   overseas_dns: [],
   dns_listen: "",
-  lan_direct_src: [],
   lan_policies: [],
-  lan_proxy_src: [],
   lan_proxy_ifaces: [],
   direct_domains: [],
   overseas_domains: [],
@@ -100,8 +98,8 @@ const readForm = (fields) => {
     throw new Error('device_mode 必须是 "no"、"tun" 或 "tap"');
   }
   data.route_policy = (data.route_policy || "").trim().toLowerCase();
-  if (data.route_policy && !["smart", "full", "lan"].includes(data.route_policy)) {
-    throw new Error('route_policy 必须是 "smart"、"full" 或 "lan"');
+  if (data.route_policy && !["direct", "smart", "full", "lan"].includes(data.route_policy)) {
+    throw new Error('route_policy 必须是 "direct"、"smart"、"full" 或 "lan"');
   }
   const certMode = data.cert_mode.trim().toLowerCase();
   if (certMode.startsWith("finger:")) {
@@ -129,9 +127,7 @@ const formValue = (key, form) => {
     if (
       (key === "domestic_dns" ||
         key === "overseas_dns" ||
-        key === "lan_direct_src" ||
         key === "lan_policies" ||
-        key === "lan_proxy_src" ||
         key === "lan_proxy_ifaces" ||
         key === "direct_domains" ||
         key === "overseas_domains") &&
@@ -154,6 +150,10 @@ export const formToToml = (form, source = "") => {
   const { fields, firstTable } = parseSource(source);
   const before = readForm(fields);
   const edits = [];
+  for (const key of ["lan_direct_src", "lan_proxy_src"]) {
+    const retired = fields.get(key);
+    if (retired) edits.push([...retired.range, ""]);
+  }
   const added = [];
   for (const key of Object.keys(before)) {
     if (formOnlyFields.has(key)) continue;
@@ -251,7 +251,7 @@ server = ["tcp://1.2.3.4:29872"]
 # 支持 "geoip:cn"（中国大陆 IPv4）与自定义 IPv4 CIDR
 # direct_route = ["geoip:cn", "192.168.0.0/16"]
 
-# 一键路由策略模式：smart（智能分流：CN直连+分流DNS）、full（全隧道）、lan（仅内网组网）
+# 一键路由策略模式：direct（默认直连）、smart（智能分流：CN直连+分流DNS）、full（全隧道）、lan（仅内网组网）
 # route_policy = "smart"
 
 # 国内直连 DNS（留空默认阿里/腾讯/114）
@@ -262,12 +262,6 @@ server = ["tcp://1.2.3.4:29872"]
 
 # 可选本地分流 DNS 监听地址（留空自动虚拟网卡 IP:53，OpenWrt 可设 127.0.0.1:5353）
 # dns_listen = "127.0.0.1:5353"
-
-# 局域网客户端直连排除源 IP/CIDR（黑名单：如 NAS/下载机强制直连，且 DNS 走国内）
-# lan_direct_src = ["192.168.60.10", "192.168.60.128/25"]
-
-# 局域网客户端仅代理白名单源 IP/CIDR（非空时仅命中设备走 VNT 分流，其余默认直连）
-# lan_proxy_src = ["192.168.60.100/30"]
 
 # Linux/OpenWrt 源子网策略，最长前缀优先，未匹配时沿用原策略。
 # direct 使用系统主表，smart 仅将需代理的流量交给指定节点，lan 仅转发已有非默认子网路由。

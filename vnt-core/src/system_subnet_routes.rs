@@ -30,6 +30,7 @@ pub(crate) struct SystemRoutePlan {
     pub lan_policies: Vec<crate::context::config::LanPolicy>,
     pub preset_gateway: Option<Ipv4Addr>,
     pub shared_smart: bool,
+    pub policy_subnets: Vec<Ipv4Net>,
     pub smart_cidrs: Vec<Ipv4Net>,
     pub enabled: bool,
     pub tunnel_routes: Vec<NetInput>,
@@ -37,10 +38,6 @@ pub(crate) struct SystemRoutePlan {
     pub tunnel_dns: Vec<Ipv4Addr>,
     pub virtual_network: Option<Ipv4Net>,
     pub protected_server_ips: Vec<Ipv4Addr>,
-    /// Linux LAN client policy: source CIDRs forced direct (bypass table 40226).
-    pub lan_direct_src: Vec<Ipv4Net>,
-    /// Linux LAN client policy: whitelist of source CIDRs allowed into table 40226.
-    pub lan_proxy_src: Vec<Ipv4Net>,
     /// Linux LAN client policy: whitelist of incoming interfaces (`iif`, e.g. macvlan).
     pub lan_proxy_ifaces: Vec<String>,
 }
@@ -316,9 +313,7 @@ impl SystemRouteReconciler {
             shared_smart: plan.shared_smart,
             policies: plan.lan_policies.clone(),
             smart: plan.smart_cidrs.clone(),
-            lan: explicit_tunnel_routes.iter().map(|r| r.net).collect(),
-            lan_direct_src: plan.lan_direct_src.clone(),
-            lan_proxy_src: plan.lan_proxy_src.clone(),
+            lan: plan.policy_subnets.clone(),
             lan_proxy_ifaces: plan.lan_proxy_ifaces.clone(),
             local_forced_tunnel_dns: forced_dns_cidrs.to_vec(),
         };

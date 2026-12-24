@@ -20,7 +20,7 @@ pub(crate) struct Args {
     /// 加载 VNT 配置路径，配置内容参考 Web 端的配置格式。
     #[arg(long)]
     conf: Option<PathBuf>,
-    /// Web API 访问令牌；未指定时会生成随机令牌并输出到日志。
+    /// Web API 访问令牌；未指定时使用已固定的令牌，或生成随机令牌并输出到日志。
     #[arg(long, env = "VNT_WEB_TOKEN")]
     token: Option<String>,
     /// 读取桌面端保存的内核设置。
@@ -85,7 +85,10 @@ fn main() {
         // 已有实例在同一网络上注册属于正常情况（用户重复启动），
         // 说明清楚后按成功退出，不把它当成程序故障。
         if let Some(held) = error.downcast_ref::<vnt_core::utils::instance_lock::LockHeld>() {
-            eprintln!("本机已有 VNT 客户端在为同一网络运行（单实例锁：{}）。", held.name);
+            eprintln!(
+                "本机已有 VNT 客户端在为同一网络运行（单实例锁：{}）。",
+                held.name
+            );
             eprintln!("请先退出已有的客户端（VNT Desktop 或 vnt2_cli）再启动。");
             return;
         }
@@ -134,14 +137,30 @@ pub(crate) async fn run_server(
     extract_wintun_dll::extract_wintun();
 
     let addr = args.addr.unwrap_or("127.0.0.1:19099".parse()?);
-    let token = args.token.unwrap_or_else(vnt_web::generate_access_token);
-    log::info!("Web access token: {}", token);
-    log::info!("Web access URL: {}", web_access_url(addr, &token));
+    let token_file = args
+        .token
+        .is_none()
+        .then(|| PathBuf::from(".vnt_web_token"));
+    let pinned = match &token_file {
+        Some(path) => vnt_web::load_pinned_access_token(path).await?,
+        None => None,
+    };
+    let reused_pinned_token = pinned.is_some();
+    let token = args
+        .token
+        .or(pinned)
+        .unwrap_or_else(vnt_web::generate_access_token);
+    if reused_pinned_token {
+        log::info!("Web access is using the pinned token");
+    } else {
+        log::info!("Web access token: {}", token);
+        log::info!("Web access URL: {}", web_access_url(addr, &token));
+    }
 
     let service = vnt_web::VntService::new(args.conf).await?;
     let cancellation = CancellationToken::new();
     let mut handle = service
-        .start_http(addr, token, cancellation.clone())
+        .start_http_with_token_file(addr, token, token_file, cancellation.clone())
         .await?;
 
     ready()?;

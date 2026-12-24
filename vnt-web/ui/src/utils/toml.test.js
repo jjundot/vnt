@@ -128,19 +128,27 @@ test("route_policy and domestic/overseas DNS round-trip cleanly", () => {
   assert.equal(parsed.dns_listen, "127.0.0.1:5353");
 });
 
-test("LAN client source and interface policy fields round-trip cleanly", () => {
-  const form = emptyFormData();
-  form.lan_direct_src = ["192.168.60.10", "192.168.60.128/25"];
-  form.lan_proxy_src = ["192.168.60.100/30"];
-  form.lan_proxy_ifaces = ["vnt_lan"];
-  const toml = formToToml(form);
-  assert.match(toml, /lan_direct_src = \["192\.168\.60\.10", "192\.168\.60\.128\/25"\]/);
-  assert.match(toml, /lan_proxy_src = \["192\.168\.60\.100\/30"\]/);
-  assert.match(toml, /lan_proxy_ifaces = \["vnt_lan"\]/);
-  const parsed = parseTomlToForm(toml);
-  assert.deepEqual(parsed.lan_direct_src, form.lan_direct_src);
-  assert.deepEqual(parsed.lan_proxy_src, form.lan_proxy_src);
-  assert.deepEqual(parsed.lan_proxy_ifaces, form.lan_proxy_ifaces);
+test("old LAN fields are ignored on load and removed on save without touching nested keys", () => {
+  const source = `# keep
+lan_direct_src = ["bad address"]
+lan_proxy_src = [
+  "192.168.60.100/30"
+]
+lan_proxy_ifaces = ["vnt_lan"]
+[custom]
+lan_direct_src = ["keep"]
+`;
+  const form = parseTomlToForm(source);
+  assert.equal("lan_proxy_src" in form, false);
+  assert.deepEqual(form.lan_policies, []);
+  form.route_policy = "direct";
+  form.lan_policies = ["192.168.60.2-192.168.60.10 smart 10.26.0.3"];
+  const saved = formToToml(form, source);
+  assert.doesNotMatch(saved.split("[custom]")[0], /lan_(direct|proxy)_src/);
+  assert.match(saved, /lan_direct_src = \["keep"\]/);
+  assert.match(saved, /# keep/);
+  assert.deepEqual(parseTomlToForm(saved), form);
+  assert.equal(formToToml(form, saved), saved);
 });
 
 test("custom direct_domains and overseas_domains round-trip cleanly", () => {

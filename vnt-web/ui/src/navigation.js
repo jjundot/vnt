@@ -31,8 +31,7 @@ export const navItems = [
     to: "/settings",
     label: "设置",
     shortLabel: "设置",
-    subtitle: "内核、服务与访问设置",
-    desktopOnly: true,
+    subtitle: globalThis.__VNT_DESKTOP__ ? "内核、服务与访问设置" : "管理登录令牌",
     icon: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Zm0 0c-2.2-2.5 3.3-5.5 3.3-9S14.2 5.5 12 3m0 18c-2.2-2.5-3.3-5.5-3.3-9S9.8 5.5 12 3M3.5 9h17m-17 6h17",
   },
   {

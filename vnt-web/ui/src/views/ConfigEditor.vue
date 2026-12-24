@@ -4,7 +4,10 @@ import AppModal from "../components/AppModal.vue";
 import AppSelect from "../components/AppSelect.vue";
 import ConfigHelp from "../components/ConfigHelp.vue";
 import { useUiStore } from "../stores/ui";
-import { getConfig, previewSubscription, saveConfig } from "../api";
+import GatewayPicker from "../components/GatewayPicker.vue";
+import LanPolicyEditor from "../components/LanPolicyEditor.vue";
+import { formatPolicy, gatewayError, interfaceError, parsePolicy, policyErrors } from "../utils/lanPolicies";
+import { getConfig, getInstanceInfo, getLanOptions, getPeers, previewSubscription, saveConfig } from "../api";
 import {
   DEFAULT_DOMESTIC_DNS,
   DEFAULT_OVERSEAS_DNS,
@@ -51,6 +54,7 @@ const deviceModeOptions = [
   { value: "tap", label: "TAP(二层)" },
 ];
 const routePolicyOptions = [
+  { value: "direct", label: "默认直连" },
   { value: "smart", label: "智能分流 (CN直连+分流DNS)" },
   { value: "full", label: "全隧道 (海外DNS屏蔽IPv6)" },
   { value: "lan", label: "仅内网组网" },
@@ -74,34 +78,62 @@ const sectionExpanded = ref({ ...DEFAULT_SECTIONS });
 const toggleSection = (key) => {
   sectionExpanded.value[key] = !sectionExpanded.value[key];
 };
-const policyParts = (line) => line.split(/\s+/);
-const updatePolicy = (index, field, value) => {
-  const parts = policyParts(formData.value.lan_policies[index]);
-  parts[field] = field === 0 ? value.replace(/\s+/g, "") : value.trim();
-  if (field === 1 && value === "direct") parts.length = 2;
-  formData.value.lan_policies[index] = parts.join(" ");
-};
+const lanOptions = ref({ interfaces: [], devices: [] });
+const policyRows = ref([]);
+const submitted = ref(false);
+const peerList = ref([]);
+const runningIp = ref("");
+const localIp = computed(() => formData.value.ip.trim() || runningIp.value);
+const nodes = computed(() => peerList.value.filter((peer) => !gatewayError(peer.ip, localIp.value)));
+const errors = computed(() => policyErrors(policyRows.value, localIp.value));
+const defaultError = computed(() => defaultExitIp.value ? gatewayError(defaultExitIp.value, localIp.value) : "");
+const ifaceErrors = computed(() => formData.value.lan_proxy_ifaces.map(
+  (name, index, names) => interfaceError(name, names, index),
+));
+const networkPanel = ref(null);
+const advanced = ref(null);
+
+function preparePolicies() {
+  submitted.value = true;
+  const invalidRule = errors.value.findIndex((e) => e.gateway || e.sources.some(Boolean));
+  const invalidIface = ifaceErrors.value.findIndex(Boolean);
+  const error = invalidRule >= 0
+    ? "规则 " + (invalidRule + 1) + "：" + (errors.value[invalidRule].sources.find(Boolean) || errors.value[invalidRule].gateway)
+    : invalidIface >= 0 ? ifaceErrors.value[invalidIface] : defaultError.value;
+  if (error) {
+    editMode.value = "form";
+    sectionExpanded.value.network = true;
+    ui.toast.error(error);
+    nextTick(() => {
+      if (invalidIface >= 0 && advanced.value) advanced.value.open = true;
+      const field = networkPanel.value?.querySelector('[aria-invalid="true"]');
+      field?.scrollIntoView({ block: "center" });
+      field?.focus({ preventScroll: true });
+    });
+    return false;
+  }
+  formData.value.lan_policies = policyRows.value.map(formatPolicy);
+  return true;
+}
+
 // 打开编辑器时重置折叠状态；已有数据的分区自动展开，避免配置被藏起来
 const resetSections = (data) => {
   if (!Array.isArray(data.lan_policies)) data.lan_policies = [];
   sectionExpanded.value = { ...DEFAULT_SECTIONS };
-  data.lan_policies = data.lan_policies.map((row) => row.trim());
+  policyRows.value = data.lan_policies.map(parsePolicy);
+  submitted.value = false;
   if (data.lan_policies.length) sectionExpanded.value.network = true;
   // 隧道 DNS：至少保留一行可编辑地址（列表为空时补一行空地址）
   if (!Array.isArray(data.dns)) data.dns = [];
   if (data.dns.length === 0) data.dns = [""];
   if (!Array.isArray(data.domestic_dns)) data.domestic_dns = [];
   if (!Array.isArray(data.overseas_dns)) data.overseas_dns = [];
-  if (!Array.isArray(data.lan_direct_src)) data.lan_direct_src = [];
-  if (!Array.isArray(data.lan_proxy_src)) data.lan_proxy_src = [];
   if (!Array.isArray(data.lan_proxy_ifaces)) data.lan_proxy_ifaces = [];
   if (!Array.isArray(data.direct_domains)) data.direct_domains = [];
   if (!Array.isArray(data.overseas_domains)) data.overseas_domains = [];
   if (
     data.input.length ||
     data.direct_route.length ||
-    data.lan_direct_src.length ||
-    data.lan_proxy_src.length ||
     data.lan_proxy_ifaces.length ||
     data.geoip_url ||
     data.output.length ||
@@ -126,6 +158,11 @@ watch(
     if (!show) return;
     const session = { fileName };
     editorSession.value = session;
+    lanOptions.value = { interfaces: [], devices: [] };
+    getLanOptions().then((options) => {
+      if (isCurrentSession(session) && Array.isArray(options?.interfaces) && Array.isArray(options?.devices))
+        lanOptions.value = options;
+    }).catch(() => {}); // Discovery is optional on older or non-Linux hosts.
     editorReady.value = false;
     saving.value = false;
     onCleanup(() => { editorSession.value = null; });
@@ -133,12 +170,21 @@ watch(
     editMode.value = "form";
     editorContent.value = "";
     sourceToml.value = "";
+    peerList.value = [];
+    runningIp.value = "";
     formData.value = emptyFormData();
     resetSections(formData.value);
     subscriptionPreview.value = null;
     subscriptionTesting.value = false;
 
     if (fileName) {
+      // Peers are optional. A stopped instance must still be editable.
+      getInstanceInfo(fileName).then(async (info) => {
+        if (!isCurrentSession(session)) return;
+        if (info?.ip && info.prefix_len != null) runningIp.value = info.ip + "/" + info.prefix_len;
+        const list = await getPeers(fileName);
+        if (isCurrentSession(session) && Array.isArray(list)) peerList.value = list;
+      }).catch(() => {});
       let data;
       try {
         data = await getConfig(fileName);
@@ -192,6 +238,7 @@ const switchToSubscriptionMode = () => switchToStructuredMode("subscription");
 const switchToTomlMode = () => {
   if (!canEdit.value || editMode.value === "toml") return;
   try {
+    if (!preparePolicies()) return;
     const merged = formToToml(formData.value, sourceToml.value);
     editorContent.value = merged || (!editorFileName.value ? NEW_CONFIG_TEMPLATE : "");
     editMode.value = "toml";
@@ -271,10 +318,7 @@ const handleSave = async () => {
       ) {
         return;
       }
-      if (defaultExitIp.value && !isValidIpv4(defaultExitIp.value)) {
-        ui.toast.error("远端出口节点 IP 无效（需为 IPv4）：" + defaultExitIp.value);
-        return;
-      }
+      if (!preparePolicies()) return;
       configContent = formToToml(formData.value, sourceToml.value);
     }
 
@@ -344,20 +388,6 @@ const removeOverseasDns = (index) => {
 const fillDefaultOverseasDns = () => {
   formData.value.overseas_dns = [...DEFAULT_OVERSEAS_DNS];
 };
-const addLanDirectSrc = () => {
-  if (!Array.isArray(formData.value.lan_direct_src)) formData.value.lan_direct_src = [];
-  formData.value.lan_direct_src.push("");
-};
-const removeLanDirectSrc = (index) => {
-  formData.value.lan_direct_src.splice(index, 1);
-};
-const addLanProxySrc = () => {
-  if (!Array.isArray(formData.value.lan_proxy_src)) formData.value.lan_proxy_src = [];
-  formData.value.lan_proxy_src.push("");
-};
-const removeLanProxySrc = (index) => {
-  formData.value.lan_proxy_src.splice(index, 1);
-};
 const addLanProxyIface = () => {
   if (!Array.isArray(formData.value.lan_proxy_ifaces)) formData.value.lan_proxy_ifaces = [];
   formData.value.lan_proxy_ifaces.push("");
@@ -388,8 +418,11 @@ const isDefaultInputEntry = (item) => {
 const defaultExitIp = computed({
   get: () => {
     for (const item of formData.value.input || []) {
-      const [cidr, target] = String(item || "").split(",").map((s) => s.trim());
-      if (cidr === "0.0.0.0/0" && target) return target;
+      const entry = String(item || "");
+      const separator = entry.indexOf(",");
+      if (separator >= 0 && isDefaultInputEntry(entry)) {
+        return entry.slice(separator + 1).trim();
+      }
     }
     return "";
   },
@@ -752,7 +785,7 @@ const sectionChevronClass = (expanded) =>
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
               </svg>
             </div>
-            <div v-show="sectionExpanded.network" class="mt-4">
+            <div ref="networkPanel" v-show="sectionExpanded.network" class="mt-4">
               <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
                   <label class="mb-2 flex items-center text-sm font-medium text-slate-600 dark:text-slate-300">
@@ -792,7 +825,7 @@ const sectionChevronClass = (expanded) =>
                 </div>
 
                 <!-- 策略模式按钮组 -->
-                <div class="grid grid-cols-2 gap-2 md:grid-cols-4">
+                <div class="grid grid-cols-2 gap-2 md:grid-cols-5">
                   <button
                     v-for="opt in routePolicyOptions"
                     :key="opt.value"
@@ -810,7 +843,10 @@ const sectionChevronClass = (expanded) =>
                 </div>
 
                 <p class="mt-2 text-xs text-slate-400">
-                  <template v-if="formData.route_policy === 'smart'">
+                  <template v-if="formData.route_policy === 'direct'">
+                    默认使用本地网络和系统 DNS，保留 VNT 虚拟网。可在下方为指定设备设置智能分流或仅内网。
+                  </template>
+                  <template v-else-if="formData.route_policy === 'smart'">
                     中国大陆流量 (<code class="rounded bg-slate-100 px-1 font-mono dark:bg-slate-800">geoip:cn</code>) 自动走本地直连，其余走远端；内置三段式分流 DNS（带 TTL 缓存，海外自动屏蔽 IPv6 AAAA）。
                   </template>
                   <template v-else-if="formData.route_policy === 'full'">
@@ -826,7 +862,7 @@ const sectionChevronClass = (expanded) =>
 
                 <!-- 远端出口节点 IP（与 input 的 0.0.0.0/0,<IP> 双向同步） -->
                 <div
-                  v-if="formData.route_policy === 'smart' || formData.route_policy === 'full'"
+                  v-if="formData.route_policy === 'smart' || formData.route_policy === 'full' || defaultError"
                   class="mt-3 rounded-lg border border-indigo-200/80 bg-indigo-50/40 p-3 dark:border-indigo-800/60 dark:bg-indigo-950/20"
                 >
                   <div class="mb-1.5 flex flex-wrap items-center justify-between gap-2">
@@ -835,19 +871,15 @@ const sectionChevronClass = (expanded) =>
                     </label>
                     <span class="font-mono text-[11px] text-slate-400">自动同步至 input: 0.0.0.0/0,&lt;IP&gt;</span>
                   </div>
-                  <input
-                    v-model="defaultExitIp"
-                    placeholder="填写远端 VNT 出口节点的虚拟 IP，例如：10.26.0.1"
-                    class="input font-mono text-xs"
-                  />
-                  <p v-if="defaultExitIp" class="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  <GatewayPicker v-model="defaultExitIp" :nodes="nodes" :error="defaultError" optional />
+                  <p v-if="defaultExitIp && !defaultError" class="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
                     已绑定默认出口 <code class="rounded bg-white px-1 font-mono dark:bg-slate-800">0.0.0.0/0,{{ defaultExitIp }}</code>（请确保远端节点配置了 <code class="rounded bg-white px-1 font-mono dark:bg-slate-800">output = ["0.0.0.0/0"]</code>）。
                   </p>
                   <p v-else-if="formData.auto_sync_subnet" class="mt-1.5 text-[11px] text-emerald-600 dark:text-emerald-400">
                     已开启「自动同步子网」，将自动使用远端节点上报的 0.0.0.0/0 出口；也可在此手动指定固定出口。
                   </p>
                   <p v-else class="mt-1.5 text-[11px] text-amber-600 dark:text-amber-400">
-                    尚未指定远端出口节点：请填写上方远端虚拟 IP，或在下方「子网路由」开启「自动同步子网」，否则不会接管公网出口。
+                    尚未指定远端出口节点：请选择上方远端节点，或在下方「子网路由」开启「自动同步子网」，否则不会接管公网出口。
                   </p>
                 </div>
 
@@ -969,99 +1001,41 @@ const sectionChevronClass = (expanded) =>
                   </div>
                 </div>
 
-                <section class="mt-4 border-t border-slate-200 pt-4 dark:border-slate-700">
-                  <div class="flex items-center justify-between">
-                    <h4 class="text-sm font-semibold">源子网策略 · Linux / OpenWrt</h4>
-                    <button type="button" class="text-xs font-semibold text-blue-600 dark:text-blue-400"
-                      @click="formData.lan_policies.push(' smart ')">＋ 添加规则</button>
-                  </div>
-                  <p class="mt-1 mb-3 text-xs text-slate-500">支持单个 IPv4、CIDR、连续范围（含首尾）和逗号列表。范围拆成 CIDR 后按最长前缀匹配，未命中时沿用名单和全局策略。</p>
-                  <p class="mb-3 break-words font-mono text-xs text-slate-500">192.168.60.2-192.168.60.10　或　192.168.60.2,192.168.60.6</p>
-                  <div v-for="(line, i) in formData.lan_policies" :key="i" class="mb-2 grid grid-cols-2 gap-2 md:grid-cols-[3fr_1fr_2fr_auto]">
-                    <input aria-label="源 IP、CIDR、范围或列表" class="min-w-0 rounded border bg-transparent px-2 py-2 font-mono text-xs" placeholder="192.168.1.0/24"
-                      :value="policyParts(line)[0]" @input="updatePolicy(i, 0, $event.target.value)" />
-                    <select aria-label="策略" class="rounded border bg-white px-2 text-xs dark:bg-slate-900" :value="policyParts(line)[1]" @change="updatePolicy(i, 1, $event.target.value)">
-                      <option value="direct">直连</option><option value="smart">智能分流</option><option value="lan">仅内网</option>
-                    </select>
-                    <input aria-label="远端 VNT 网关" class="min-w-0 rounded border bg-transparent px-2 py-2 font-mono text-xs disabled:opacity-50"
-                      :disabled="policyParts(line)[1] === 'direct'" :placeholder="policyParts(line)[1] === 'direct' ? '无需网关' : 'VNT 网关 10.26.0.2'"
-                      :value="policyParts(line)[2] || ''" @input="updatePolicy(i, 2, $event.target.value)" />
-                    <button type="button" class="text-xs text-red-500" @click="formData.lan_policies.splice(i, 1)">删除</button>
-                  </div>
-                </section>
-                <!-- 局域网客户端源 IP / 入接口分流控制（Linux / OpenWrt 路由模式） -->
-                <div class="mt-4 border-t border-slate-200 pt-4 dark:border-slate-700">
-                  <div class="mb-2 flex items-center justify-between">
-                    <span class="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                      局域网客户端分流策略（Linux / OpenWrt 路由器生效）
-                    </span>
-                    <span class="text-[11px] text-slate-400">支持单 IP、CIDR 或 macvlan 入接口</span>
-                  </div>
-                  <div class="grid grid-cols-1 gap-3 md:grid-cols-3">
-                    <!-- 直连排除（黑名单） -->
-                    <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-700 dark:bg-slate-800/40">
-                      <label class="mb-1.5 flex items-center text-xs font-semibold text-slate-700 dark:text-slate-200">
-                        直连排除（黑名单） <ConfigHelp :help="configHelp.lan_direct_src" />
-                      </label>
-                      <p class="mb-2 text-[11px] text-slate-400">命中设备强制走物理直连且 DNS 走国内</p>
-                      <div class="space-y-1.5">
-                        <div v-for="(entry, index) in formData.lan_direct_src" :key="index" class="flex items-center gap-1.5">
-                          <input
-                            v-model="formData.lan_direct_src[index]"
-                            placeholder="如 192.168.60.10"
-                            class="input flex-1 font-mono text-xs"
-                          />
-                          <button type="button" :class="removeBtnClass" @click="removeLanDirectSrc(index)">✕</button>
-                        </div>
-                      </div>
-                      <button type="button" :class="addBtnClass" class="mt-2 text-xs" @click="addLanDirectSrc">
-                        ＋ 添加直连 IP/网段
-                      </button>
-                    </div>
-
-                    <!-- 仅代理白名单 -->
-                    <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-700 dark:bg-slate-800/40">
-                      <label class="mb-1.5 flex items-center text-xs font-semibold text-slate-700 dark:text-slate-200">
-                        仅代理白名单 <ConfigHelp :help="configHelp.lan_proxy_src" />
-                      </label>
-                      <p class="mb-2 text-[11px] text-slate-400">非空时仅命中设备走 VNT，其余默认直连</p>
-                      <div class="space-y-1.5">
-                        <div v-for="(entry, index) in formData.lan_proxy_src" :key="index" class="flex items-center gap-1.5">
-                          <input
-                            v-model="formData.lan_proxy_src[index]"
-                            placeholder="如 192.168.60.100/30"
-                            class="input flex-1 font-mono text-xs"
-                          />
-                          <button type="button" :class="removeBtnClass" @click="removeLanProxySrc(index)">✕</button>
-                        </div>
-                      </div>
-                      <button type="button" :class="addBtnClass" class="mt-2 text-xs" @click="addLanProxySrc">
-                        ＋ 添加白名单 IP/网段
-                      </button>
-                    </div>
-
+                <LanPolicyEditor :devices="lanOptions.devices" v-model="policyRows" :nodes="nodes" :errors="errors" :submitted="submitted" />
+                <details ref="advanced" class="mt-4 border-t border-slate-200 pt-4 dark:border-slate-700" :open="formData.lan_proxy_ifaces.length > 0">
+                  <summary class="cursor-pointer text-xs font-semibold">高级设置 · 入接口限制</summary>
+                  <div class="mt-2">
                     <!-- 可选入接口白名单（macvlan 多网关） -->
                     <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-700 dark:bg-slate-800/40">
                       <label class="mb-1.5 flex items-center text-xs font-semibold text-slate-700 dark:text-slate-200">
                         入接口白名单（可选） <ConfigHelp :help="configHelp.lan_proxy_ifaces" />
                       </label>
-                      <p class="mb-2 text-[11px] text-slate-400">兼容 OpenWrt macvlan 双网关（iif）</p>
+                      <p class="mb-2 text-[11px] text-slate-400">留空时允许所有入接口。填写后，仅指定接口的流量使用源地址策略和全局分流。</p>
                       <div class="space-y-1.5">
                         <div v-for="(entry, index) in formData.lan_proxy_ifaces" :key="index" class="flex items-center gap-1.5">
-                          <input
-                            v-model="formData.lan_proxy_ifaces[index]"
+                          <div class="min-w-0 flex-1">
+                            <input
+                            :aria-invalid="!!ifaceErrors[index] && (submitted || !!entry)"
+                            v-model.trim="formData.lan_proxy_ifaces[index]"
                             placeholder="如 vnt_lan"
                             class="input flex-1 font-mono text-xs"
                           />
+                            <p v-if="ifaceErrors[index] && (submitted || entry)" role="alert" class="mt-1 text-xs text-red-500">{{ ifaceErrors[index] }}</p>
+                          </div>
                           <button type="button" :class="removeBtnClass" @click="removeLanProxyIface(index)">✕</button>
                         </div>
                       </div>
+                      <select v-if="lanOptions.interfaces.length" class="input mt-2 text-xs" aria-label="选择入接口"
+                        @change="formData.lan_proxy_ifaces.push($event.target.value); $event.target.value = ''">
+                        <option value="" disabled selected>选择入接口</option>
+                        <option v-for="name in lanOptions.interfaces" :key="name" :disabled="formData.lan_proxy_ifaces.includes(name)">{{ name }}</option>
+                      </select>
                       <button type="button" :class="addBtnClass" class="mt-2 text-xs" @click="addLanProxyIface">
-                        ＋ 添加入接口名
+                        ＋ 自定义接口
                       </button>
                     </div>
                   </div>
-                </div>
+                </details>
 
                 <!-- 传统网卡 DNS（未启用一键策略时显示，保持兼容） -->
                 <div v-if="!formData.route_policy" class="mt-4 border-t border-slate-200 pt-3 dark:border-slate-700">

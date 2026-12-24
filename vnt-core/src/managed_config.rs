@@ -519,15 +519,7 @@ fn parse_envelope_config(update: &SubscriptionConfigEnvelope) -> EnvelopeConfig 
         domestic_dns: parse_typed_list(&table, "domestic_dns"),
         overseas_dns: parse_typed_list(&table, "overseas_dns"),
         dns_listen: parse_typed(&table, "dns_listen"),
-        lan_direct_src: parse_envelope_string_list(&table, "lan_direct_src")
-            .iter()
-            .filter_map(|v| crate::dns_router::parse_lan_source_cidr(v).ok())
-            .collect(),
         lan_policies: parse_envelope_string_list(&table, "lan_policies"),
-        lan_proxy_src: parse_envelope_string_list(&table, "lan_proxy_src")
-            .iter()
-            .filter_map(|v| crate::dns_router::parse_lan_source_cidr(v).ok())
-            .collect(),
         lan_proxy_ifaces: parse_envelope_string_list(&table, "lan_proxy_ifaces")
             .iter()
             .filter_map(|v| crate::dns_router::validate_lan_iface_name(v).ok())
