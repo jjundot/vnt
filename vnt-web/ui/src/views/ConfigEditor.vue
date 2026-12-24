@@ -90,6 +90,13 @@ const defaultError = computed(() => defaultExitIp.value ? gatewayError(defaultEx
 const ifaceErrors = computed(() => formData.value.lan_proxy_ifaces.map(
   (name, index, names) => interfaceError(name, names, index),
 ));
+const targetDirectErrors = computed(() => formData.value.direct_route.map((rule) => {
+  const value = rule.trim();
+  if (!value || value.toLowerCase() === "geoip:cn") return "";
+  const [address, prefix = "32", ...extra] = value.split("/");
+  if (isValidIpv4(address) && /^(?:[1-9]|[12][0-9]|3[0-2])$/.test(prefix) && !extra.length) return "";
+  return "请输入 IPv4 或前缀长度为 1–32 的 IPv4 网段";
+}));
 const networkPanel = ref(null);
 const advanced = ref(null);
 
@@ -99,7 +106,7 @@ function preparePolicies() {
   const invalidIface = ifaceErrors.value.findIndex(Boolean);
   const error = invalidRule >= 0
     ? "规则 " + (invalidRule + 1) + "：" + (errors.value[invalidRule].sources.find(Boolean) || errors.value[invalidRule].gateway)
-    : invalidIface >= 0 ? ifaceErrors.value[invalidIface] : defaultError.value;
+    : invalidIface >= 0 ? ifaceErrors.value[invalidIface] : defaultError.value || targetDirectErrors.value.find(Boolean);
   if (error) {
     editMode.value = "form";
     sectionExpanded.value.network = true;
@@ -1256,12 +1263,12 @@ const sectionChevronClass = (expanded) =>
                 <div class="rounded-lg border border-slate-200 p-4 dark:border-slate-700">
                   <div class="mb-3 flex items-center justify-between gap-2">
                     <span class="flex items-center text-sm font-semibold text-slate-900 dark:text-white">
-                      直连分流与 GeoIP
+                      目标网段直连
                       <ConfigHelp :help="configHelp.direct_route" />
                     </span>
-                    <span class="text-xs text-slate-400">自动识别默认网关直连</span>
+                    <span class="text-xs text-slate-400">适用于 Global 和智能分流</span>
                   </div>
-                  <label :class="toggleLabelClass" class="mb-3">
+                  <label v-if="formData.route_policy !== 'full'" :class="toggleLabelClass" class="mb-3">
                     <div class="flex-1">
                       <div class="text-sm font-medium text-slate-800 dark:text-white">
                         启用 <code class="rounded bg-slate-200/70 px-1 font-mono text-xs dark:bg-slate-700">geoip:cn</code> 国内直连
@@ -1274,13 +1281,15 @@ const sectionChevronClass = (expanded) =>
                   </label>
                   <div class="space-y-2">
                     <label class="block text-xs font-medium text-slate-500 dark:text-slate-400">
-                      直连规则列表（支持 <code class="font-mono">geoip:cn</code> 或 IPv4 CIDR）
+                      目标 IPv4 地址或网段。已有的本地子网路由会优先使用。
                     </label>
                     <div v-for="(item, idx) in formData.direct_route" :key="idx" class="flex gap-2">
                       <input
                         v-model="formData.direct_route[idx]"
                         type="text"
-                        placeholder="例如: geoip:cn 或 192.168.0.0/16"
+                        placeholder="例如 192.168.80.0/24"
+                        :aria-invalid="!!targetDirectErrors[idx]"
+                        :title="targetDirectErrors[idx]"
                         class="input flex-1 font-mono"
                       />
                       <button @click="formData.direct_route.splice(idx, 1)" :class="removeBtnClass">

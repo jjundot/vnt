@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { formatPolicy, gatewayError, interfaceError, parsePolicy, policyErrors } from "./lanPolicies.js";
+import { newPolicy, formatPolicy, gatewayError, interfaceError, parsePolicy, policyErrors } from "./lanPolicies.js";
 
 const local = "10.26.0.1/24";
 const check = (...lines) => policyErrors(lines.map(parsePolicy), local);
@@ -31,6 +31,27 @@ test("gateway must be a different host on the virtual subnet", () => {
   assert.equal(gatewayError("10.26.0.2", local), "");
   assert.ok(check("192.168.1.1 lan")[0].gateway);
   assert.equal(check("192.168.1.1 direct")[0].gateway, "");
+});
+
+test("tunnel-only policies preserve their required gateway", () => {
+  const rule = "192.168.60.15 tunnel 10.26.0.9";
+  assert.equal(formatPolicy(parsePolicy(rule)), rule);
+  assert.equal(check(rule)[0].gateway, "");
+  assert.ok(check("192.168.60.15 tunnel")[0].gateway);
+});
+
+test("Global defaults to tunnel-only and both states round-trip", () => {
+  const row = newPolicy();
+  row.sources[0].address = "192.168.60.15";
+  row.mode = "full";
+  row.gateway = "10.26.0.9";
+  assert.equal(formatPolicy(row), "192.168.60.15 tunnel 10.26.0.9");
+  row.tunnelOnly = false;
+  const saved = formatPolicy(row);
+  assert.equal(saved, "192.168.60.15 full 10.26.0.9");
+  assert.equal(parsePolicy(saved).mode, "full");
+  assert.equal(parsePolicy(saved).tunnelOnly, false);
+  assert.equal(parsePolicy("192.168.60.15 tunnel 10.26.0.9").tunnelOnly, true);
 });
 
 test("validate interface names and reject duplicates", () => {

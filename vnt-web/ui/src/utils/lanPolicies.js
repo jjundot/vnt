@@ -2,14 +2,14 @@ import { isValidIpv4 } from "./ipv4.js";
 
 const numberOf = (ip) => ip.split(".").reduce((n, octet) => n * 256 + Number(octet), 0);
 const blockStart = (value, size) => Math.floor(value / size) * size;
-const modes = ["direct", "smart", "lan"];
+const modes = ["direct", "smart", "lan", "full", "tunnel"];
 
 export function newSource(kind = "ip", address = "") {
   return { kind, address, end: "", prefix: "24" };
 }
 
 export function newPolicy() {
-  return { id: Symbol(), sources: [newSource()], mode: "smart", gateway: "" };
+  return { id: Symbol(), sources: [newSource()], mode: "smart", gateway: "", tunnelOnly: true };
 }
 
 export function parsePolicy(line) {
@@ -26,16 +26,23 @@ export function parsePolicy(line) {
     }
     return newSource("ip", entry);
   });
-  return { id: Symbol(), sources, mode, gateway };
+  return {
+    id: Symbol(),
+    sources,
+    mode: mode === "tunnel" ? "full" : mode,
+    gateway,
+    tunnelOnly: mode !== "full",
+  };
 }
 
-export function formatPolicy({ sources, mode, gateway }) {
+export function formatPolicy({ sources, mode, gateway, tunnelOnly = true }) {
   const list = sources.map(({ kind, address, prefix, end }) => {
     if (kind === "network") return address + "/" + prefix;
     if (kind === "range") return address + "-" + end;
     return address;
   }).join(",");
-  return [list, mode, gateway].filter(Boolean).join(" ");
+  const savedMode = mode === "full" && tunnelOnly ? "tunnel" : mode;
+  return [list, savedMode, gateway].filter(Boolean).join(" ");
 }
 
 export function gatewayError(ip, local) {

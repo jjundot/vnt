@@ -599,6 +599,15 @@ impl RouteController {
                 }
                 self.expand_direct_rules(&rules)
             };
+            let full_direct_cidrs = if state
+                .lan_policies
+                .iter()
+                .any(|policy| policy.mode == crate::context::config::LanMode::Full)
+            {
+                self.expand_direct_rules(&Self::explicit_direct_rules(&state.direct_rules))
+            } else {
+                Vec::new()
+            };
             let plan = SystemRoutePlan {
                 enabled: state.enabled,
                 // With a direct default, keep subnet destinations out of MAIN.
@@ -615,6 +624,7 @@ impl RouteController {
                 preset_gateway: state.preset_gateway,
                 shared_smart,
                 smart_cidrs,
+                full_direct_cidrs,
                 lan_proxy_ifaces: state.lan_proxy_ifaces.clone(),
             };
             let summary = self.inner.device_io.apply_system_route_plan(plan).await;
@@ -755,9 +765,18 @@ impl RouteController {
                 }
                 rules
             }
-            Some(RoutePolicyMode::Direct | RoutePolicyMode::Full | RoutePolicyMode::Lan) => Vec::new(),
+            Some(RoutePolicyMode::Full) => Self::explicit_direct_rules(&state.direct_rules),
+            Some(RoutePolicyMode::Direct | RoutePolicyMode::Lan) => Vec::new(),
             None => state.direct_rules.clone(),
         }
+    }
+
+    fn explicit_direct_rules(rules: &[DirectRouteRule]) -> Vec<DirectRouteRule> {
+        rules
+            .iter()
+            .filter(|rule| !rule.is_geoip_cn())
+            .cloned()
+            .collect()
     }
 
     fn expand_direct_rules(&self, rules: &[DirectRouteRule]) -> Vec<Ipv4Net> {

@@ -212,7 +212,7 @@ export const configHelp = {
   direct_route: {
     param: "direct_route / --direct-route",
     summary: "配置绕过隧道、自动走系统默认物理网关直连的规则。",
-    usage: "常与 0.0.0.0/0 出口路由配合使用。填写 geoip:cn 可让中国大陆 IPv4 走默认网关直连，其余流量走隧道；也可追加自定义 IPv4 CIDR。Linux 使用独立策略路由表 + throw 路由，Windows 使用 Wintun 补集路由，支持快速关闭与零残留清理。",
+    usage: "常与 0.0.0.0/0 出口路由配合使用。填写 geoip:cn 可让中国大陆 IPv4 走默认网关直连，其余流量走隧道；也可追加自定义 IPv4 CIDR。Global 模式应用手动添加的地址和网段。Linux 使用独立策略路由表 + throw 路由，Windows 使用 Wintun 补集路由，支持快速关闭与零残留清理。",
     format: "geoip:cn 或 IPv4 CIDR / 单 IP 数组",
     example: '["geoip:cn", "192.168.0.0/16"]',
     notes: ["配置了隧道 DNS 时，DNS 服务器 /32 优先级高于直连规则，确保 DNS 始终走隧道。"],

@@ -9,7 +9,7 @@ defineProps({ devices: Array, nodes: Array, errors: Array, submitted: Boolean })
 const root = ref(null);
 const deviceListId = useId();
 const modes = [
-  ["direct", "直连"], ["smart", "智能分流"], ["lan", "仅内网"],
+  ["direct", "直连"], ["smart", "智能分流"], ["lan", "仅内网"], ["full", "Global"],
 ];
 function addRule() {
   rows.value.push(newPolicy());
@@ -84,6 +84,13 @@ function setMode(row, mode) {
           <GatewayPicker v-model="row.gateway" :nodes="nodes" :error="submitted || row.gateway ? errors[i].gateway : ''" />
         </div>
         <p v-else class="self-center text-xs text-slate-500">使用本地出口，无需选择网关。</p>
+        <label v-if="row.mode === 'full'" class="flex items-center gap-2 text-sm font-medium sm:col-span-2">
+          <input v-model="row.tunnelOnly" type="checkbox" class="h-4 w-4 accent-indigo-600" />
+          仅走 VNT
+        </label>
+        <p v-if="row.mode === 'full' && row.tunnelOnly" class="text-xs text-amber-700 sm:col-span-2 dark:text-amber-400">
+          此设备的 IPv4 转发一律走 VNT。要在服务停止后继续拦截直连，请为设备配置 OpenWrt 独立防火墙区域，仅允许转发到 VNT。
+        </p>
       </div>
     </article>
   </section>

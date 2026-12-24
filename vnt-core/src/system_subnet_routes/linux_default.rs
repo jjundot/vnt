@@ -11,6 +11,8 @@ pub(crate) const TRANSPORT_MARK: u32 = 0x564e5400;
 use crate::context::config::{LanMode, LanPolicy};
 const SMART: u32 = 40227;
 const LAN: u32 = 40228;
+const STRICT: u32 = 40229;
+const FULL: u32 = 40230;
 const FIRST: u32 = 30100;
 const TABLE: u32 = 40226;
 // Mark new entries so recovery can distinguish them from unrelated rules.
@@ -29,6 +31,7 @@ pub(super) struct ClientPolicySpec {
     pub source_only: bool,
     pub policies: Vec<LanPolicy>,
     pub smart: Vec<Ipv4Net>,
+    pub full_direct: Vec<Ipv4Net>,
     pub lan: Vec<Ipv4Net>,
     pub lan_proxy_ifaces: Vec<String>,
     pub local_forced_tunnel_dns: Vec<Ipv4Net>,
@@ -89,17 +92,25 @@ fn policy(spec: &ClientPolicySpec) -> Vec<RuleMessage> {
             for p in &spec.policies {
                 let base = FIRST + 1 + 3 * u32::from(32 - p.src.prefix_len());
                 let src = Some(p.src);
-                if p.mode != LanMode::Direct {
+                if p.mode == LanMode::Tunnel {
+                    rules.push(rule(base, STRICT, src, None, iface));
+                    let mut reject = rule(base + 1, STRICT, src, None, iface);
+                    reject.header.action = RuleAction::Unreachable;
+                    rules.push(reject);
+                    continue;
+                }
+                let table = match p.mode {
+                    LanMode::Direct => None,
+                    LanMode::Smart => Some(SMART),
+                    LanMode::Lan => Some(LAN),
+                    LanMode::Full => Some(FULL),
+                    LanMode::Tunnel => unreachable!("handled before local routes"),
+                };
+                if let Some(table) = table {
                     let mut local = rule(base, MAIN, src, None, iface);
                     local.attributes.push(R::SuppressPrefixLen(0));
                     rules.push(local);
-                    rules.push(rule(
-                        base + 1,
-                        if p.mode == LanMode::Smart { SMART } else { LAN },
-                        src,
-                        None,
-                        iface,
-                    ));
+                    rules.push(rule(base + 1, table, src, None, iface));
                 }
                 rules.push(rule(base + 2, MAIN, src, None, iface));
             }
@@ -188,6 +199,23 @@ fn desired_routes(
             desired.insert((SMART, n.trunc()), None);
         }
         desired.insert((SMART, Ipv4Net::default()), Some(gateway));
+        if spec
+            .policies
+            .iter()
+            .any(|policy| policy.mode == LanMode::Tunnel)
+        {
+            desired.insert((STRICT, Ipv4Net::default()), Some(gateway));
+        }
+        if spec
+            .policies
+            .iter()
+            .any(|policy| policy.mode == LanMode::Full)
+        {
+            for net in &spec.full_direct {
+                desired.insert((FULL, net.trunc()), None);
+            }
+            desired.insert((FULL, Ipv4Net::default()), Some(gateway));
+        }
         for n in &spec.lan {
             desired.insert((LAN, n.trunc()), Some(gateway));
         }
@@ -359,8 +387,12 @@ fn owned_rule(r: &RuleMessage) -> io::Result<bool> {
     if (FIRST..=FIRST + 96).contains(&priority) && r.attributes.contains(&R::Protocol(VNT_PROTOCOL))
     {
         return Ok(!extra
-            && matches!(table, MAIN | SMART | LAN)
-            && r.header.action == RuleAction::ToTable
+            && (matches!(table, MAIN | SMART | LAN | STRICT | FULL)
+                && r.header.action == RuleAction::ToTable
+                || table == STRICT
+                    && r.header.action == RuleAction::Unreachable
+                    && r.header.src_len != 0
+                    && mark.is_none())
             && (priority != FIRST || iface.is_none())
             && r.header.dst_len == 0
             && (mark.is_none() || mark == Some(TRANSPORT_MARK)));
@@ -415,7 +447,7 @@ fn cleanup(nl: &mut Netlink) -> io::Result<usize> {
         })
         .collect::<io::Result<_>>()?;
     let mut routes = nl.routes(AddressFamily::Inet, TABLE)?;
-    for table in [SMART, LAN] {
+    for table in [SMART, LAN, STRICT, FULL] {
         let extra = nl.routes(AddressFamily::Inet, table)?;
         if extra.iter().any(|r| r.header.protocol != VNT_PROTOCOL) {
             return Err(io::Error::new(
@@ -520,6 +552,62 @@ mod tests {
         let full = desired_routes(gateway, &[], &[], &spec);
         assert_eq!(full[&(TABLE, Ipv4Net::default())], Some(gateway));
         assert_eq!(full[&(SMART, direct[0])], None);
+    }
+
+    #[test]
+    fn tunnel_only_uses_separate_table_and_rejects_on_lookup_miss() {
+        let gateway = Ipv4Addr::new(10, 26, 0, 2);
+        let source = "192.168.60.15/32".parse().unwrap();
+        let direct = "192.168.0.0/16".parse().unwrap();
+        let spec = ClientPolicySpec {
+            policies: vec![LanPolicy {
+                src: source,
+                mode: LanMode::Tunnel,
+                gateway: Some(gateway),
+            }],
+            lan_proxy_ifaces: vec!["br-vntonly".into()],
+            ..Default::default()
+        };
+        let rules = policy(&spec);
+        assert_eq!(
+            rules[1],
+            rule(FIRST + 1, STRICT, Some(source), None, Some("br-vntonly"))
+        );
+        let mut reject = rule(FIRST + 2, STRICT, Some(source), None, Some("br-vntonly"));
+        reject.header.action = RuleAction::Unreachable;
+        assert_eq!(rules[2], reject);
+        assert!(owned_rule(&reject).unwrap());
+        let routes = desired_routes(gateway, &[direct], &[], &spec);
+        assert_eq!(routes[&(STRICT, Ipv4Net::default())], Some(gateway));
+        assert_eq!(routes[&(TABLE, direct)], None);
+        assert!(!routes.contains_key(&(STRICT, direct)));
+    }
+
+    #[test]
+    fn source_global_uses_only_explicit_direct_routes() {
+        let gateway = Ipv4Addr::new(10, 26, 0, 2);
+        let source = "192.168.60.15/32".parse().unwrap();
+        let manual = "192.168.80.0/24".parse().unwrap();
+        let geoip = "223.5.5.0/24".parse().unwrap();
+        let spec = ClientPolicySpec {
+            policies: vec![LanPolicy {
+                src: source,
+                mode: LanMode::Full,
+                gateway: Some(gateway),
+            }],
+            full_direct: vec![manual],
+            smart: vec![geoip],
+            ..Default::default()
+        };
+        let rules = policy(&spec);
+        assert!(rules[1].attributes.contains(&R::SuppressPrefixLen(0)));
+        assert_eq!(rules[2], rule(FIRST + 2, FULL, Some(source), None, None));
+        assert_eq!(rules[3], rule(FIRST + 3, MAIN, Some(source), None, None));
+        assert!(owned_rule(&rules[2]).unwrap());
+        let routes = desired_routes(gateway, &[geoip], &[], &spec);
+        assert_eq!(routes[&(FULL, Ipv4Net::default())], Some(gateway));
+        assert_eq!(routes[&(FULL, manual)], None);
+        assert!(!routes.contains_key(&(FULL, geoip)));
     }
 
     #[test]
@@ -664,6 +752,7 @@ mod tests {
             source_only: false,
             policies: vec![],
             smart: vec![],
+            full_direct: vec![],
             lan: vec![],
             lan_proxy_ifaces: vec!["lan".into()],
             local_forced_tunnel_dns: vec!["1.1.1.1/32".parse().unwrap()],
@@ -725,6 +814,7 @@ mod tests {
             source_only: false,
             policies: vec![],
             smart: vec![],
+            full_direct: vec![],
             lan: vec![],
             lan_proxy_ifaces: vec!["lan".into()],
             local_forced_tunnel_dns: dns.to_vec(),

@@ -2,6 +2,8 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - '*'
   workflow_dispatch:
@@ -466,9 +468,9 @@ jobs:
         shell: pwsh
         run: |
           $config = Get-Content vnt-desktop/src-tauri/tauri.conf.json | ConvertFrom-Json
-          $tagVersion = "${{ github.ref_name }}" -replace '^v', ''
+          $tagVersion = $env:GITHUB_REF_NAME -replace '^v', '' -replace '-rebuild\.[1-9][0-9]*$', ''
           if ($tagVersion -ne $config.version) {
-            throw "Tag ${{ github.ref_name }} does not match desktop version $($config.version)"
+            throw "Tag $env:GITHUB_REF_NAME does not match desktop version $($config.version)"
           }
       - name: Build and publish Windows desktop installers
         uses: tauri-apps/tauri-action@v1

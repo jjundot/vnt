@@ -1603,6 +1603,8 @@ pub(crate) enum LanMode {
     Direct,
     Smart,
     Lan,
+    Full,
+    Tunnel,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LanPolicy {
@@ -1626,7 +1628,9 @@ pub(crate) fn parse_lan_policies(
             Some("direct") => LanMode::Direct,
             Some("smart") => LanMode::Smart,
             Some("lan") => LanMode::Lan,
-            _ => bail!("lan_policies 策略应为 direct、smart 或 lan: {row}"),
+            Some("full") => LanMode::Full,
+            Some("tunnel") => LanMode::Tunnel,
+            _ => bail!("lan_policies 策略应为 direct、smart、lan、full 或 tunnel: {row}"),
         };
         let gateway = fields.next().map(str::parse::<Ipv4Addr>).transpose()?;
         if fields.next().is_some() || (mode != LanMode::Direct && gateway.is_none()) {

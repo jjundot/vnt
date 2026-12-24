@@ -267,6 +267,7 @@ fn client_scope(peer_ip: IpAddr, cfg: &RuntimeDnsConfig) -> CacheScope {
         if let Some(p) = cfg.lan_policies.lookup(ip) {
             return match p.mode {
                 crate::context::config::LanMode::Smart => CacheScope::Split,
+                crate::context::config::LanMode::Full => CacheScope::FullTunnel,
                 _ => CacheScope::DirectOnly,
             };
         }
@@ -344,6 +345,18 @@ async fn handle_dns_packet(
     let started = Instant::now();
     let parsed = wire::parse_query(req)?;
     metrics.total_queries.fetch_add(1, Ordering::Relaxed);
+
+    // These clients must query a resolver through their selected VNT exit.
+    // A query through the local resolver would lose its source routing policy.
+    if let IpAddr::V4(ip) = peer_ip
+        && cfg
+            .lan_policies
+            .lookup(ip)
+            .is_some_and(|policy| policy.mode == crate::context::config::LanMode::Tunnel)
+    {
+        const RCODE_REFUSED: u8 = 5;
+        return Some(wire::build_empty_response(req, &parsed, RCODE_REFUSED));
+    }
 
     let cache_scope = client_scope(peer_ip, cfg);
     if let Some(cached) = cache.get_response(
@@ -1000,6 +1013,36 @@ mod tests {
         assert_eq!(scope("192.168.60.200"), CacheScope::Split);
         assert_eq!(scope("192.168.60.11"), CacheScope::DirectOnly);
         assert_eq!(scope("192.168.60.20"), CacheScope::FullTunnel);
+    }
+
+    #[tokio::test]
+    async fn tunnel_only_client_cannot_use_local_dns() {
+        let dir = std::env::temp_dir().join(format!("vnt-dns-tunnel-only-{}", uuid::Uuid::new_v4()));
+        let geoip = GeoIpManager::new_with_options(None, Some(0), None, dir.clone(), 1, 100);
+        let mut cfg = RuntimeDnsConfig {
+            mode: DnsRouterMode::SmartSplit,
+            domestic_dns: vec![],
+            overseas_dns: vec![],
+            physical_interface: None,
+            tunnel_local_ip: None,
+            lan_policies: crate::context::config::parse_lan_policies(
+                &["192.168.60.15 tunnel 10.26.0.9".into()],
+                None,
+            )
+            .unwrap()
+            .into(),
+        };
+        let req = wire::build_simple_query(42, "example.com", QTYPE_A).unwrap();
+        let rules = crate::dns_router::rules::DomainRules::builtin();
+        for mode in [DnsRouterMode::SmartSplit, DnsRouterMode::FullTunnel] {
+            cfg.mode = mode;
+            let resp = handle_dns_packet(
+                "192.168.60.15".parse().unwrap(), &req, &cfg, &rules, &geoip,
+                &DnsCache::new(), &Metrics::default(), None,
+            ).await.unwrap();
+            assert_eq!(wire::parse_response(&resp).unwrap().rcode, 5);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
