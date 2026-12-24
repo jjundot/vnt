@@ -478,8 +478,10 @@ fn run_cmd_stdout(program: &str, args: &[&str]) -> Option<String> {
 /// Automatically releases UDP/TCP port 53 on Linux when an explicit `:53`
 /// `dns_listen` hits `EADDRINUSE`:
 /// - OpenWrt / ImmortalWrt / LiBwrt: sets `dnsmasq` `port='0'` (keeps DHCP
-///   alive and ensures DHCP Option 6 advertises the LAN IP), commits `dhcp`,
-///   and restarts `/etc/init.d/dnsmasq`.
+///   alive and ensures DHCP Option 6 advertises the LAN IP), disables
+///   `dnsmasq.dns_redirect` (which would otherwise redirect UDP 53 to `:0`)
+///   and `dhcp.lan` IPv6 RDNSS advertisement, commits `dhcp`, and restarts
+///   `/etc/init.d/dnsmasq` (and `/etc/init.d/odhcpd` if updated).
 /// - Ubuntu / Debian / systemd Linux: disables `dnsmasq` DNS via `port=0`
 ///   drop-in (or stops `dnsmasq`), disables `systemd-resolved` stub listener
 ///   (`DNSStubListener=no`), and updates stub `/etc/resolv.conf` to `127.0.0.1`.
@@ -495,6 +497,15 @@ fn resolve_linux_port53_conflict(addr: SocketAddr) {
         let _ = run_cmd_status("uci", &["set", "dhcp.@dnsmasq[0].port=0"]);
         let _ = run_cmd_status("uci", &["-q", "delete", "dhcp.@dnsmasq[0].noresolv"]);
         let _ = run_cmd_status("uci", &["-q", "delete", "dhcp.@dnsmasq[0].server"]);
+
+        // Prevent `/etc/init.d/dnsmasq` from installing `redirect to :0` when `port=0`.
+        if let Some(val) = run_cmd_stdout("uci", &["-q", "get", "dhcp.@dnsmasq[0].dns_redirect"])
+            && !val.is_empty()
+            && val != "0"
+        {
+            let _ = run_cmd_status("uci", &["-q", "delete", "dhcp.@dnsmasq[0].dns_redirect"]);
+            log::info!("已关闭 OpenWrt dnsmasq.dns_redirect，避免 port=0 时将 53 端口重定向到 :0");
+        }
 
         // With `port=0`, dnsmasq stops sending DHCP Option 6 (DNS server) by default.
         // Ensure LAN DHCP explicitly advertises the router's LAN IP as DNS server.
@@ -517,9 +528,39 @@ fn resolve_linux_port53_conflict(addr: SocketAddr) {
             }
         }
 
+        // When IPv6 RA is enabled on LAN, disable IPv6 RDNSS advertisement so dual-stack
+        // clients query VNT over IPv4 (`lan_policies` matches IPv4 source addresses) instead
+        // of hitting the router's ULA IPv6 `:53` where dnsmasq is no longer listening.
+        let mut updated_odhcpd = false;
+        if let Some(ra_mode) = run_cmd_stdout("uci", &["-q", "get", "dhcp.lan.ra"])
+            && !ra_mode.is_empty()
+            && ra_mode != "disabled"
+        {
+            let dns_service = run_cmd_stdout("uci", &["-q", "get", "dhcp.lan.dns_service"])
+                .unwrap_or_default();
+            let ra_dns = run_cmd_stdout("uci", &["-q", "get", "dhcp.lan.ra_dns"])
+                .unwrap_or_default();
+            if dns_service != "0" {
+                let _ = run_cmd_status("uci", &["set", "dhcp.lan.dns_service=0"]);
+                updated_odhcpd = true;
+            }
+            if ra_dns != "0" {
+                let _ = run_cmd_status("uci", &["set", "dhcp.lan.ra_dns=0"]);
+                updated_odhcpd = true;
+            }
+            if updated_odhcpd {
+                log::info!("已关闭 OpenWrt LAN IPv6 RDNSS 下发 (dns_service=0, ra_dns=0)，引导终端使用 IPv4 DNS");
+            }
+        }
+
         let _ = run_cmd_status("uci", &["commit", "dhcp"]);
         if run_cmd_status("/etc/init.d/dnsmasq", &["restart"]) {
             acted = true;
+        }
+        // Best-effort cleanup of any residual `table inet dnsmasq` hijack rule.
+        let _ = run_cmd_status("nft", &["delete", "table", "inet", "dnsmasq"]);
+        if updated_odhcpd && Path::new("/etc/init.d/odhcpd").exists() {
+            let _ = run_cmd_status("/etc/init.d/odhcpd", &["restart"]);
         }
         // Keep router itself resolving via local VNT DNS on 127.0.0.1.
         if addr.ip().is_unspecified() || addr.ip().is_loopback() {
