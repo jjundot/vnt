@@ -798,6 +798,41 @@ mod tests {
         manager.stop().await;
     }
 
+    #[tokio::test]
+    async fn smart_source_hot_updates_replace_the_selected_gateway() {
+        let owner = crate::utils::task_control::TaskGroupManager::new();
+        let (group, _guard) = owner.create_task().unwrap();
+        let (routes, _receiver) = tokio::sync::watch::channel(Vec::new());
+        let mut manager = NetworkManager::create_network(
+            Box::new(Config {
+                network_code: "source-gateway-switch".into(),
+                device_id: "source-gateway-switch".into(),
+                device_mode: crate::context::config::DeviceMode::No,
+                ip: Some("192.168.226.126/24".parse().unwrap()),
+                ..Config::default()
+            }),
+            group,
+            std::sync::Arc::new(crate::log_manager::InstanceLog::new("source-gateway-switch")),
+            routes,
+        )
+        .await
+        .unwrap();
+        let source = "192.168.126.221".parse().unwrap();
+        let policy = manager.runtime_policy.clone();
+        for last_octet in [21, 22, 23, 21, 23, 22] {
+            let gateway = std::net::Ipv4Addr::new(192, 168, 226, last_octet);
+            let mut config = (*manager.config).clone();
+            config.lan_policies = vec![format!("{source} smart {gateway}")];
+            let change = RuntimeChange { config, routes: Vec::new() };
+            assert!(manager.needs_policy_change(&change));
+            assert!(manager.apply_policy_change(&change));
+            manager.apply_network_change(&change).await.unwrap();
+            assert_eq!(policy.load().lan_policies.lookup(source).unwrap().gateway, Some(gateway));
+            assert!(!manager.needs_policy_change(&change));
+        }
+        manager.stop().await;
+    }
+
     #[test]
     fn policy_field_changes_are_detected() {
         let current = Config::default();

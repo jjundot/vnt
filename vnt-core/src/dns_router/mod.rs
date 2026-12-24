@@ -78,6 +78,7 @@ impl FromStr for RoutePolicyMode {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DnsRouterMode {
+    Direct,
     SmartSplit,
     FullTunnel,
 }
@@ -85,6 +86,7 @@ pub(crate) enum DnsRouterMode {
 impl DnsRouterMode {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
+            Self::Direct => "direct",
             Self::SmartSplit => "smart",
             Self::FullTunnel => "full",
         }

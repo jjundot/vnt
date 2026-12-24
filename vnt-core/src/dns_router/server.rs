@@ -273,6 +273,7 @@ fn client_scope(peer_ip: IpAddr, cfg: &RuntimeDnsConfig) -> CacheScope {
         }
     }
     match cfg.mode {
+        DnsRouterMode::Direct => CacheScope::DirectOnly,
         DnsRouterMode::SmartSplit => CacheScope::Split,
         DnsRouterMode::FullTunnel => CacheScope::FullTunnel,
     }

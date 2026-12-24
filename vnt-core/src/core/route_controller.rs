@@ -559,16 +559,7 @@ impl RouteController {
         let geoip_enabled = state.preset_gateway.is_some()
             || Self::effective_wants_geoip(state.policy_mode, &state.direct_rules);
 
-        let effective_tunnel_routes: Vec<NetInput> = match state.policy_mode {
-            Some(RoutePolicyMode::Direct) => Vec::new(),
-            Some(RoutePolicyMode::Lan) => state
-                .tunnel_routes
-                .iter()
-                .filter(|route| route.net.prefix_len() != 0)
-                .cloned()
-                .collect(),
-            _ => state.tunnel_routes.clone(),
-        };
+        let effective_tunnel_routes = effective_tunnel_routes(state.policy_mode, &state.tunnel_routes);
 
         let domestic_dns = effective_domestic_dns(&state.domestic_dns);
         let overseas_dns = effective_overseas_dns(&state.overseas_dns, &state.dns_servers);
@@ -579,7 +570,10 @@ impl RouteController {
             match state.policy_mode {
                 Some(RoutePolicyMode::Smart) => (overseas_dns.clone(), Some(DnsRouterMode::SmartSplit)),
                 Some(RoutePolicyMode::Full) => (overseas_dns.clone(), Some(DnsRouterMode::FullTunnel)),
-                Some(RoutePolicyMode::Direct | RoutePolicyMode::Lan) => (Vec::new(), None),
+                Some(RoutePolicyMode::Direct | RoutePolicyMode::Lan) => {
+                    // A configured listener may be the sole upstream of dnsmasq.
+                    (Vec::new(), state.dns_listen.map(|_| DnsRouterMode::Direct))
+                }
                 None => (state.dns_servers.clone(), None),
             }
         };
@@ -610,8 +604,7 @@ impl RouteController {
             };
             let plan = SystemRoutePlan {
                 enabled: state.enabled,
-                // With a direct default, keep subnet destinations out of MAIN.
-                // Only matching source policies may use them via the LAN table.
+                // Per-source LAN policy also needs the explicit tunnel subnets.
                 policy_subnets: state.tunnel_routes.iter()
                     .filter(|route| route.net.prefix_len() != 0)
                     .map(|route| route.net).collect(),
@@ -638,7 +631,7 @@ impl RouteController {
                 )
                 .await;
 
-            let effective_dns: Vec<Ipv4Addr> = if !state.enabled {
+            let effective_dns: Vec<Ipv4Addr> = if !state.enabled || desired_dns_router_mode == Some(DnsRouterMode::Direct) {
                 Vec::new()
             } else if let Some(addr) = listen_addr {
                 if addr.port() == 53 {
@@ -798,6 +791,42 @@ impl RouteController {
             }
         }
         cidr_set::canonicalize_cidrs(expanded)
+    }
+}
+
+fn effective_tunnel_routes(mode: Option<RoutePolicyMode>, routes: &[NetInput]) -> Vec<NetInput> {
+    // Direct and LAN modes keep explicit subnet routes, including management
+    // access via remote sites. They leave the system default route in place.
+    let use_default = !matches!(mode, Some(RoutePolicyMode::Direct | RoutePolicyMode::Lan));
+    routes
+        .iter()
+        .filter(|route| use_default || route.net.prefix_len() != 0)
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod route_mode_tests {
+    use super::*;
+
+    #[test]
+    fn direct_mode_preserves_explicit_subnet_routes_and_local_default() {
+        let gateway = "192.168.226.69".parse().unwrap();
+        let subnet = NetInput {
+            net: "192.168.68.0/24".parse().unwrap(),
+            target_ip: gateway,
+        };
+        let default = NetInput {
+            net: "0.0.0.0/0".parse().unwrap(),
+            target_ip: gateway,
+        };
+        let routes = vec![subnet.clone(), default];
+        for mode in [RoutePolicyMode::Direct, RoutePolicyMode::Lan] {
+            assert_eq!(effective_tunnel_routes(Some(mode), &routes), vec![subnet.clone()]);
+        }
+        for mode in [RoutePolicyMode::Smart, RoutePolicyMode::Full] {
+            assert_eq!(effective_tunnel_routes(Some(mode), &routes), routes);
+        }
     }
 }
 

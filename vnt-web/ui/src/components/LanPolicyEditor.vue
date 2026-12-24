@@ -33,7 +33,7 @@ function setMode(row, mode) {
       <h4 class="text-sm font-semibold">源地址策略 <span class="ml-1 text-xs font-normal text-slate-500">Linux / OpenWrt</span></h4>
       <button type="button" class="rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white hover:bg-indigo-500" @click="addRule">＋ 添加规则</button>
     </header>
-    <p class="text-xs leading-5 text-slate-500 dark:text-slate-400">一条规则可添加多个地址。范围包含首尾，拆为网段后按最长前缀匹配。未匹配的设备沿用全局策略。</p>
+    <p class="text-xs leading-5 text-slate-500 dark:text-slate-400">一条规则可添加多个地址。范围包含首尾，拆为网段后按最长前缀匹配。未匹配的设备沿用默认策略。</p>
     <datalist v-if="devices.length" :id="deviceListId">
       <option v-for="device in devices" :key="device.ip + ':' + device.iface" :value="device.ip" :label="device.iface" />
     </datalist>

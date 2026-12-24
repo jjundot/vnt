@@ -860,6 +860,44 @@ mod tests {
         assert!(forwarded("10.10.0.129", "1.2.3.4").contains("dev wan"));
         assert!(forwarded("10.10.0.2", "8.8.8.8").contains("dev wan"));
         assert!(forwarded("10.10.0.129", "8.8.8.8").contains("dev tun"));
+        // Reuse the same source and priorities while changing destination tables.
+        // A stale rule could keep directing new connections to the previous mode.
+        let mut switching = mixed.clone();
+        switching.policies.truncate(1);
+        switching.policies[0].src = "10.10.0.129/32".parse().unwrap();
+        switching.full_direct = direct.to_vec();
+        for _ in 0..6 {
+            for (mode, public_dev, direct_dev) in [
+                (LanMode::Smart, "tun", "wan"),
+                (LanMode::Direct, "wan", "wan"),
+                (LanMode::Tunnel, "tun", "tun"),
+                (LanMode::Full, "tun", "wan"),
+                (LanMode::Lan, "wan", "wan"),
+                (LanMode::Smart, "tun", "wan"),
+            ] {
+                switching.policies[0].mode = mode;
+                state.update(gw, &[], &[], &switching).unwrap();
+                let public = forwarded("10.10.0.129", "8.8.8.8");
+                let direct = forwarded("10.10.0.129", "1.2.3.4");
+                assert!(
+                    public.contains(&format!("dev {public_dev}")),
+                    "{mode:?}: {public}"
+                );
+                assert!(
+                    direct.contains(&format!("dev {direct_dev}")),
+                    "{mode:?}: {direct}"
+                );
+                let rule_count = state
+                    .nl
+                    .rules()
+                    .unwrap()
+                    .iter()
+                    .filter(|rule| owned_rule(rule).unwrap())
+                    .count();
+                assert_eq!(rule_count, policy(&switching).len(), "{mode:?}");
+            }
+        }
+
         let mut other_iface = mixed.clone();
         other_iface.lan_proxy_ifaces = vec!["wan".into()];
         state.update(gw, &[], &[], &other_iface).unwrap();

@@ -99,6 +99,7 @@ const targetDirectErrors = computed(() => formData.value.direct_route.map((rule)
 }));
 const networkPanel = ref(null);
 const advanced = ref(null);
+const fallbackSettings = ref(null);
 
 function preparePolicies() {
   submitted.value = true;
@@ -113,6 +114,7 @@ function preparePolicies() {
     ui.toast.error(error);
     nextTick(() => {
       if (invalidIface >= 0 && advanced.value) advanced.value.open = true;
+      if (defaultError.value && fallbackSettings.value) fallbackSettings.value.open = true;
       const field = networkPanel.value?.querySelector('[aria-invalid="true"]');
       field?.scrollIntoView({ block: "center" });
       field?.focus({ preventScroll: true });
@@ -819,14 +821,20 @@ const sectionChevronClass = (expanded) =>
                 </div>
               </div>
 
-              <!-- 一键分流策略 & 国内外 DNS -->
               <div class="mt-5 rounded-lg border border-slate-200 p-4 dark:border-slate-700">
+                <LanPolicyEditor :devices="lanOptions.devices" v-model="policyRows" :nodes="nodes" :errors="errors" :submitted="submitted" />
+                <details ref="fallbackSettings" class="mt-4 border-t border-slate-200 pt-3 dark:border-slate-700" :open="!!defaultError">
+                  <summary class="cursor-pointer text-xs font-semibold">
+                    高级设置 · 默认出口与 DNS
+                    <span class="ml-1 font-normal text-slate-500">{{ routePolicyOptions.find((option) => option.value === formData.route_policy)?.label }}</span>
+                  </summary>
+                  <p class="my-3 text-xs text-slate-500 dark:text-slate-400">默认出口用于未匹配设备规则的流量，也影响网关本机的默认出口和 DNS。</p>
                 <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
                   <div class="flex items-center gap-2">
                     <svg class="h-4 w-4 text-indigo-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0zM3.6 9h16.8M3.6 15h16.8M12 3a15 15 0 010 18 15 15 0 010-18z" />
                     </svg>
-                    <span class="text-sm font-semibold text-slate-900 dark:text-white">一键分流策略与 DNS</span>
+                    <span class="text-sm font-semibold text-slate-900 dark:text-white">默认策略</span>
                     <ConfigHelp :help="configHelp.route_policy" />
                   </div>
                 </div>
@@ -851,7 +859,7 @@ const sectionChevronClass = (expanded) =>
 
                 <p class="mt-2 text-xs text-slate-400">
                   <template v-if="formData.route_policy === 'direct'">
-                    默认使用本地网络和系统 DNS，保留 VNT 虚拟网。可在下方为指定设备设置智能分流或仅内网。
+                    默认使用本地出口和系统 DNS，保留 VNT 虚拟网及已配置的远端子网路由。
                   </template>
                   <template v-else-if="formData.route_policy === 'smart'">
                     中国大陆流量 (<code class="rounded bg-slate-100 px-1 font-mono dark:bg-slate-800">geoip:cn</code>) 自动走本地直连，其余走远端；内置三段式分流 DNS（带 TTL 缓存，海外自动屏蔽 IPv6 AAAA）。
@@ -1008,7 +1016,7 @@ const sectionChevronClass = (expanded) =>
                   </div>
                 </div>
 
-                <LanPolicyEditor :devices="lanOptions.devices" v-model="policyRows" :nodes="nodes" :errors="errors" :submitted="submitted" />
+                </details>
                 <details ref="advanced" class="mt-4 border-t border-slate-200 pt-4 dark:border-slate-700" :open="formData.lan_proxy_ifaces.length > 0">
                   <summary class="cursor-pointer text-xs font-semibold">高级设置 · 入接口限制</summary>
                   <div class="mt-2">
