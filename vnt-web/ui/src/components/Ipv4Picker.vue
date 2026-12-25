@@ -10,6 +10,6 @@ defineProps({
 
 <template>
   <input v-model.trim="model" type="text" inputmode="decimal" autocomplete="off" spellcheck="false"
-    class="input font-mono" :class="{ 'border-red-500 dark:border-red-500': invalid }"
+    class="input font-mono" :style="invalid ? 'border-color: var(--n-rose);' : ''"
     :list="list" :aria-label="label" :aria-invalid="invalid" :placeholder="placeholder" />
 </template>

@@ -14,6 +14,7 @@ const updateInfo = ref(null);
 const resultKind = ref("");
 const message = ref("");
 const currentVersion = computed(() => app.version || "2.0.10");
+
 const versionParts = (value) => {
   const match = String(value || "").trim().match(/^v?(\d+)\.(\d+)\.(\d+)(?:[+-].*)?$/);
   return match ? match.slice(1).map(Number) : null;
@@ -84,60 +85,65 @@ onMounted(async () => {
     try {
       app.version = await getVersion();
     } catch {
-      // 顶栏的版本加载逻辑仍会继续重试。
+      // 忽略
     }
   }
 });
 </script>
 
 <template>
-  <div class="page-stack">
-    <section class="card flex items-center gap-4">
-      <img :src="vntIcon" alt="VNT" class="h-16 w-16 shrink-0 rounded-2xl" />
-      <div class="min-w-0">
-        <h2 class="text-lg font-bold text-slate-900 dark:text-white">VNT</h2>
-        <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">简单、高效的异地组网与内网穿透工具</p>
-        <p class="mt-2 font-mono text-xs text-slate-400">当前版本 v{{ currentVersion }}</p>
+  <div class="mx-auto max-w-3xl space-y-3">
+    <section class="nord-panel flex items-center justify-between gap-4 p-4">
+      <div class="flex items-center gap-3">
+        <img :src="vntIcon" alt="VNT" class="h-11 w-11 shrink-0 rounded-[8px]" />
+        <div class="min-w-0">
+          <div class="flex items-center gap-2">
+            <h2 class="text-sm font-bold text-[var(--n-ink)]">VNT</h2>
+            <span class="badge-gray font-mono">v{{ currentVersion }}</span>
+          </div>
+          <p class="mt-0.5 text-xs text-[var(--n-sub)]">简单、高效的异地组网与内网穿透工具</p>
+        </div>
       </div>
-    </section>
-
-    <section class="card">
-      <h2 class="text-sm font-semibold text-slate-900 dark:text-white">开源项目</h2>
-      <p class="mt-2 text-sm leading-6 text-slate-500 dark:text-slate-400">项目代码、使用说明和问题反馈均托管在 GitHub。</p>
-      <button class="btn-ghost mt-4" type="button" @click="openUrl(PROJECT_URL)">
-        <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-          <path d="M14 5h5v5m0-5-9 9M19 13v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" />
-        </svg>
-        github.com/vnt-dev/vnt
+      <button class="btn-ghost btn-xs" type="button" @click="openUrl(PROJECT_URL)">
+        GitHub ↗
       </button>
     </section>
 
-    <section class="card">
-      <div class="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <h2 class="text-sm font-semibold text-slate-900 dark:text-white">软件更新</h2>
-          <p class="mt-2 text-sm text-slate-500 dark:text-slate-400">
-            检查 GitHub 上发布的最新版本。
-          </p>
+    <section class="nord-panel">
+      <div class="nord-section-bar">
+        <span>软件更新</span>
+      </div>
+      <div class="p-3.5">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <p class="text-xs text-[var(--n-sub)]">检查 GitHub 上发布的最新版本。</p>
+          <button class="btn-primary btn-xs" type="button" :disabled="checking" @click="checkUpdate">
+            {{ checking ? "正在检查…" : "检查更新" }}
+          </button>
         </div>
-        <button class="btn-primary" type="button" :disabled="checking" @click="checkUpdate">
-          {{ checking ? "正在检查…" : "检查更新" }}
+
+        <div
+          v-if="message"
+          class="mt-3 rounded-[5px] border px-3 py-2 text-xs"
+          :class="
+            resultKind === 'error'
+              ? 'border-[var(--n-rose-border)] bg-[var(--n-rose-bg)] text-nord-rose'
+              : resultKind === 'update'
+                ? 'border-[var(--n-frost-border)] bg-[var(--n-frost-bg)] text-nord-frost'
+                : 'border-[var(--n-border)] bg-[var(--n-list)] text-[var(--n-sub)]'
+          "
+        >
+          {{ message }}
+        </div>
+
+        <button
+          v-if="resultKind === 'update'"
+          class="btn-ghost btn-xs mt-2.5"
+          type="button"
+          @click="openUrl(updateInfo?.url || RELEASES_URL)"
+        >
+          查看发布版本 ↗
         </button>
       </div>
-
-      <div
-        v-if="message"
-        class="mt-5 rounded-lg border px-4 py-3 text-sm"
-        :class="resultKind === 'error'
-          ? 'border-red-200 bg-red-50 text-red-700 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300'
-          : resultKind === 'update'
-            ? 'border-indigo-200 bg-indigo-50 text-indigo-700 dark:border-indigo-900 dark:bg-indigo-950/40 dark:text-indigo-300'
-            : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300'"
-      >
-        {{ message }}
-      </div>
-
-      <button v-if="resultKind === 'update'" class="btn-ghost mt-4" type="button" @click="openUrl(updateInfo?.url || RELEASES_URL)">查看发布版本</button>
     </section>
   </div>
 </template>

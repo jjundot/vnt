@@ -12,10 +12,10 @@ const ui = useUiStore();
     @close="ui.confirmCancel"
   >
     <template #header>
-      <h3 class="text-lg font-bold text-slate-900 flex items-center gap-2 dark:text-white">
+      <h3 class="flex items-center gap-2 text-sm font-semibold text-[var(--n-ink)]">
         <svg
           v-if="ui.confirmState.danger"
-          class="w-5 h-5 text-red-400"
+          class="h-4 w-4 text-nord-rose"
           fill="none"
           stroke="currentColor"
           viewBox="0 0 24 24"
@@ -31,14 +31,14 @@ const ui = useUiStore();
       </h3>
     </template>
     <template #body>
-      <p class="px-6 py-5 text-sm text-slate-600 break-all dark:text-slate-300">
+      <p class="break-all px-4 py-3.5 text-xs leading-5 text-[var(--n-sub)]">
         {{ ui.confirmState.message }}
       </p>
     </template>
     <template #footer>
-      <button class="btn-ghost" @click="ui.confirmCancel">取消</button>
+      <button class="btn-ghost btn-sm" @click="ui.confirmCancel">取消</button>
       <button
-        :class="ui.confirmState.danger ? 'btn-danger' : 'btn-primary'"
+        :class="ui.confirmState.danger ? 'btn-danger btn-sm' : 'btn-solid btn-sm'"
         @click="ui.confirmOk"
       >
         {{ ui.confirmState.confirmText }}

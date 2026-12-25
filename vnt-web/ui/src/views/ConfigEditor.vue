@@ -403,13 +403,13 @@ const handleSave = async (andReload = false) => {
 
 // 表单分组内的小型重复控件
 const checkboxClass =
-  "h-5 w-5 rounded border-slate-300 bg-white text-indigo-600 focus:ring-indigo-500 dark:border-slate-600 dark:bg-slate-700";
+  "h-4 w-4 rounded border-[var(--n-border)] bg-[var(--n-surface)] accent-[var(--n-frost)]";
 const toggleLabelClass =
-  "flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/50 dark:hover:bg-slate-800";
+  "flex cursor-pointer items-center justify-between gap-2 rounded-[5px] border border-[var(--n-border)] bg-[var(--n-list)] px-3 py-2 transition-colors hover:bg-[var(--n-surface-2)]";
 const removeBtnClass =
-  "shrink-0 rounded-lg bg-red-50 px-3 py-2 text-red-500 transition-colors hover:bg-red-100 dark:bg-red-900/20 dark:text-red-500 dark:hover:bg-red-900/40";
+  "shrink-0 rounded-[5px] border border-[var(--n-rose-border)] bg-[var(--n-rose-bg)] px-2.5 py-1.5 text-xs text-nord-rose transition-colors hover:bg-[var(--n-rose)] hover:text-white";
 const addBtnClass =
-  "flex w-full items-center justify-center gap-1 rounded-lg bg-slate-100 px-3 py-2 text-sm text-slate-600 transition-colors hover:bg-slate-200 dark:bg-slate-700/50 dark:text-slate-300 dark:hover:bg-slate-700";
+  "flex w-full items-center justify-center gap-1 rounded-[5px] border border-[var(--n-border)] bg-[var(--n-list)] px-3 py-1.5 text-xs text-[var(--n-sub)] transition-colors hover:border-[var(--n-frost-border)] hover:text-[var(--n-ink)]";
 
 // DNS 输入框引用，用于新增行后自动聚焦
 const dnsInputRefs = ref([]);
@@ -503,9 +503,9 @@ const geoipCnEnabled = computed({
     formData.value.direct_route = list;
   },
 });
-const sectionTitleClass = "text-md flex items-center font-bold text-slate-900 dark:text-white";
+const sectionTitleClass = "flex items-center text-sm font-semibold text-[var(--n-ink)]";
 const sectionChevronClass = (expanded) =>
-  `h-5 w-5 shrink-0 text-slate-400 transition-transform duration-200 ${expanded ? "rotate-180" : ""}`;
+  `h-4 w-4 shrink-0 text-[var(--n-dim)] transition-transform duration-200 ${expanded ? "rotate-180" : ""}`;
 </script>
 
 <template>
@@ -516,19 +516,19 @@ const sectionChevronClass = (expanded) =>
     @close="emit('close')"
   >
     <template #header>
-      <h3 class="text-lg font-bold text-slate-900 dark:text-white">
-        {{ editorMode === "new" ? "新建配置" : "编辑配置" }}
+      <h3 class="text-sm font-semibold text-[var(--n-ink)]">
+        {{ editorFileName ? "编辑配置" : "新建配置" }}
       </h3>
-      <div class="flex items-center gap-4">
+      <div class="flex items-center gap-3">
         <!-- 模式切换按钮 -->
-        <div class="flex rounded-lg border border-slate-300 bg-slate-100 p-1 dark:border-slate-600 dark:bg-slate-800">
+        <div class="nord-seg">
           <button
             :disabled="!canEdit"
             @click="switchToFormMode"
-            :class="editMode === 'form' ? 'bg-white text-slate-900 shadow-sm dark:bg-indigo-600 dark:text-white' : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'"
-            class="px-4 py-1.5 rounded text-sm font-medium transition-colors flex items-center"
+            :class="editMode === 'form' ? 'is-active' : ''"
+            class="nord-seg-btn flex items-center gap-1"
           >
-            <svg class="w-4 h-4 mr-1.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path
                 stroke-linecap="round"
                 stroke-linejoin="round"
@@ -536,15 +536,15 @@ const sectionChevronClass = (expanded) =>
                 d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
               />
             </svg>
-            表单模式
+            表单
           </button>
           <button
             :disabled="!canEdit"
             @click="switchToSubscriptionMode"
-            :class="editMode === 'subscription' ? 'bg-white text-slate-900 shadow-sm dark:bg-indigo-600 dark:text-white' : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'"
-            class="px-4 py-1.5 rounded text-sm font-medium transition-colors flex items-center"
+            :class="editMode === 'subscription' ? 'is-active' : ''"
+            class="nord-seg-btn flex items-center gap-1"
           >
-            <svg class="w-4 h-4 mr-1.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path
                 stroke-linecap="round"
                 stroke-linejoin="round"
@@ -552,15 +552,15 @@ const sectionChevronClass = (expanded) =>
                 d="M13.828 10.172a4 4 0 010 5.656l-2 2a4 4 0 01-5.656-5.656l1.1-1.1m3.9 2.756a4 4 0 010-5.656l2-2a4 4 0 015.656 5.656l-1.1 1.1"
               />
             </svg>
-            订阅配置
+            订阅
           </button>
           <button
             :disabled="!canEdit"
             @click="switchToTomlMode"
-            :class="editMode === 'toml' ? 'bg-white text-slate-900 shadow-sm dark:bg-indigo-600 dark:text-white' : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'"
-            class="px-4 py-1.5 rounded text-sm font-medium transition-colors flex items-center"
+            :class="editMode === 'toml' ? 'is-active' : ''"
+            class="nord-seg-btn flex items-center gap-1"
           >
-            <svg class="w-4 h-4 mr-1.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path
                 stroke-linecap="round"
                 stroke-linejoin="round"
@@ -568,10 +568,10 @@ const sectionChevronClass = (expanded) =>
                 d="M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4"
               />
             </svg>
-            TOML模式
+            TOML
           </button>
         </div>
-        <div class="text-sm text-slate-500 font-mono hidden md:block" v-if="editorFileName">
+        <div class="hidden font-mono text-xs text-[var(--n-dim)] md:block" v-if="editorFileName">
           {{ editorFileName }}
         </div>
       </div>
@@ -580,8 +580,8 @@ const sectionChevronClass = (expanded) =>
     <template #body>
       <div v-if="!canEdit" class="p-6 text-slate-500" role="status">正在加载配置…</div>
       <!-- 表单模式 -->
-      <div v-if="canEdit" v-show="editMode === 'form'" class="h-full overflow-y-auto scrollbar-hide p-6">
-        <div class="max-w-4xl mx-auto space-y-6">
+      <div v-if="canEdit" v-show="editMode === 'form'" class="h-full overflow-y-auto scrollbar-hide bg-[var(--n-bg)] p-4">
+        <div class="mx-auto max-w-4xl space-y-3">
           <!-- 基础配置 -->
           <div class="card">
             <div
@@ -608,7 +608,7 @@ const sectionChevronClass = (expanded) =>
                 </div>
                 <div>
                   <label class="mb-2 flex items-center text-sm font-medium text-slate-600 dark:text-slate-300">
-                    网络编号 <span class="text-red-500">*</span> <ConfigHelp :help="configHelp.network_code" />
+                    网络编号 <span class="text-nord-rose">*</span> <ConfigHelp :help="configHelp.network_code" />
                   </label>
                   <input v-model="formData.network_code" type="text" placeholder="例如: my_network" required class="input" />
                 </div>
@@ -877,7 +877,7 @@ const sectionChevronClass = (expanded) =>
                   <p class="my-3 text-xs text-slate-500 dark:text-slate-400">默认出口用于未匹配设备规则的流量，也影响网关本机的默认出口和 DNS。</p>
                 <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
                   <div class="flex items-center gap-2">
-                    <svg class="h-4 w-4 text-indigo-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <svg class="h-4 w-4 text-nord-frost" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0zM3.6 9h16.8M3.6 15h16.8M12 3a15 15 0 010 18 15 15 0 010-18z" />
                     </svg>
                     <span class="text-sm font-semibold text-slate-900 dark:text-white">默认策略</span>
@@ -894,8 +894,8 @@ const sectionChevronClass = (expanded) =>
                     @click="formData.route_policy = opt.value"
                     :class="
                       formData.route_policy === opt.value
-                        ? 'border-indigo-500 bg-indigo-50 text-indigo-700 dark:border-indigo-400 dark:bg-indigo-900/40 dark:text-indigo-200'
-                        : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/50 dark:text-slate-300 dark:hover:bg-slate-800'
+                        ? 'border-[var(--n-frost-border)] bg-[var(--n-frost-bg)] text-nord-frost'
+                        : 'border-[var(--n-border)] bg-[var(--n-list)] text-[var(--n-sub)] hover:bg-[var(--n-surface-2)]'
                     "
                     class="rounded-lg border px-3 py-2 text-left text-xs font-medium transition-colors"
                   >
@@ -924,7 +924,7 @@ const sectionChevronClass = (expanded) =>
                 <!-- 默认出口网关（独立于下方自定义入栈网段展示） -->
                 <div
                   v-if="formData.route_policy === 'smart' || formData.route_policy === 'full' || defaultError"
-                  class="mt-3 rounded-lg border border-indigo-200/80 bg-indigo-50/40 p-3 dark:border-indigo-800/60 dark:bg-indigo-950/20"
+                  class="mt-3 rounded-[5px] border border-[var(--n-frost-border)] bg-[var(--n-frost-bg)] p-3"
                 >
                   <div class="mb-1.5 flex flex-wrap items-center justify-between gap-2">
                     <label class="flex items-center text-xs font-semibold text-slate-700 dark:text-slate-200">
@@ -952,7 +952,7 @@ const sectionChevronClass = (expanded) =>
                       <label class="flex items-center text-xs font-semibold text-slate-700 dark:text-slate-200">
                         国内直连 DNS <ConfigHelp :help="configHelp.domestic_dns" />
                       </label>
-                      <button type="button" class="text-xs text-indigo-600 hover:underline dark:text-indigo-400" @click="fillDefaultDomesticDns">
+                      <button type="button" class="text-xs text-nord-frost hover:underline" @click="fillDefaultDomesticDns">
                         恢复默认
                       </button>
                     </div>
@@ -980,7 +980,7 @@ const sectionChevronClass = (expanded) =>
                       <label class="flex items-center text-xs font-semibold text-slate-700 dark:text-slate-200">
                         海外隧道 DNS <ConfigHelp :help="configHelp.overseas_dns" />
                       </label>
-                      <button type="button" class="text-xs text-indigo-600 hover:underline dark:text-indigo-400" @click="fillDefaultOverseasDns">
+                      <button type="button" class="text-xs text-nord-frost hover:underline" @click="fillDefaultOverseasDns">
                         恢复默认
                       </button>
                     </div>
@@ -1011,7 +1011,7 @@ const sectionChevronClass = (expanded) =>
                     </label>
                     <button
                       type="button"
-                      class="text-xs text-indigo-600 hover:underline dark:text-indigo-400"
+                      class="text-xs text-nord-frost hover:underline"
                       @click="formData.dns_listen = '0.0.0.0:53'"
                     >
                       接管 0.0.0.0:53
@@ -1090,7 +1090,7 @@ const sectionChevronClass = (expanded) =>
                             placeholder="如 vnt_lan"
                             class="input flex-1 font-mono text-xs"
                           />
-                            <p v-if="ifaceErrors[index] && (submitted || entry)" role="alert" class="mt-1 text-xs text-red-500">{{ ifaceErrors[index] }}</p>
+                            <p v-if="ifaceErrors[index] && (submitted || entry)" role="alert" class="mt-1 text-xs text-nord-rose">{{ ifaceErrors[index] }}</p>
                           </div>
                           <button type="button" :class="removeBtnClass" @click="removeLanProxyIface(index)">✕</button>
                         </div>
@@ -1120,8 +1120,8 @@ const sectionChevronClass = (expanded) =>
                       <span
                         class="shrink-0 rounded-md px-2 py-1 text-[11px] font-medium"
                         :class="index === 0
-                          ? 'bg-indigo-50 text-indigo-600 dark:bg-indigo-900/30 dark:text-indigo-400'
-                          : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'"
+                          ? 'bg-[var(--n-frost-bg)] text-nord-frost'
+                          : 'bg-[var(--n-surface-2)] text-[var(--n-sub)]'"
                       >{{ index === 0 ? '主' : '备' }}</span>
                       <input
                         v-model="formData.dns[index]"
@@ -1674,11 +1674,11 @@ const sectionChevronClass = (expanded) =>
       </div>
 
       <!-- 订阅配置 -->
-      <div v-if="canEdit" v-show="editMode === 'subscription'" class="h-full overflow-y-auto scrollbar-hide p-6">
+      <div v-if="canEdit" v-show="editMode === 'subscription'" class="h-full overflow-y-auto scrollbar-hide bg-[var(--n-bg)] p-4">
         <div class="mx-auto max-w-4xl">
           <div class="card">
-            <div class="mb-5 flex items-start gap-3">
-              <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-300">
+            <div class="mb-4 flex items-start gap-3">
+              <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[5px] border border-[var(--n-frost-border)] bg-[var(--n-frost-bg)] text-nord-frost">
                 <svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                   <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13.828 10.172a4 4 0 010 5.656l-2 2a4 4 0 01-5.656-5.656l1.1-1.1m3.9 2.756a4 4 0 010-5.656l2-2a4 4 0 015.656 5.656l-1.1 1.1" />
                 </svg>
@@ -1742,7 +1742,7 @@ const sectionChevronClass = (expanded) =>
             <div v-if="subscriptionPreview" class="mt-6 space-y-3 border-t border-slate-200 pt-5 dark:border-slate-700">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <h5 class="font-semibold text-slate-900 dark:text-white">服务端配置</h5>
-                <span class="rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+                <span class="badge-green">
                   测试成功 · revision {{ subscriptionPreview.revision }}
                 </span>
               </div>
@@ -1769,7 +1769,7 @@ const sectionChevronClass = (expanded) =>
       <div v-if="canEdit" v-show="editMode === 'toml'" class="h-full">
         <textarea
           v-model="editorContent"
-          class="h-full w-full resize-none bg-slate-50 p-4 font-mono text-sm text-slate-800 focus:outline-none dark:bg-slate-950 dark:text-slate-200"
+          class="h-full w-full resize-none bg-[var(--n-bg)] p-4 font-mono text-xs leading-5 text-[var(--n-ink)] focus:outline-none"
           spellcheck="false"
           placeholder="# 在此处输入 TOML 配置..."
         ></textarea>

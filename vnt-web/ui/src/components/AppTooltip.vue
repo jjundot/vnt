@@ -1,7 +1,6 @@
 <script setup>
 import { ref } from "vue";
 
-// 全局 NAT tooltip(保留原定位/悬停逻辑)
 const tooltipState = ref({ show: false, x: 0, y: 0, info: null });
 let tooltipHideTimer = null;
 
@@ -15,7 +14,7 @@ const showPeerTooltip = (event, peer) => {
   tooltipState.value = {
     show: true,
     x: rect.left + rect.width / 2,
-    y: rect.bottom + 10,
+    y: rect.bottom + 8,
     info: peer.nat_info,
   };
 };
@@ -49,37 +48,26 @@ defineExpose({ showPeerTooltip, hidePeerTooltip });
       @mouseenter="onTooltipEnter"
       @mouseleave="onTooltipLeave"
     >
-      <div
-        class="w-auto min-w-[260px] max-w-[320px] rounded-lg border border-slate-200 bg-white p-4 text-left text-sm text-slate-600 shadow-2xl dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200"
-      >
-        <div
-          class="absolute -top-2 left-1/2 h-4 w-4 -translate-x-1/2 rotate-45 transform border-l border-t border-slate-200 bg-white dark:border-slate-600 dark:bg-slate-800"
-        ></div>
-        <div class="relative z-10 mb-2 flex items-center justify-between border-b border-slate-200 pb-2 dark:border-slate-600">
-          <span class="text-xs font-bold uppercase text-slate-400">NAT Type</span>
-          <span class="badge-green border border-green-200 dark:border-green-800">{{
-            tooltipState.info.nat_type
-          }}</span>
+      <div class="w-auto min-w-[230px] max-w-[300px] rounded-[6px] border border-[var(--n-border)] bg-[var(--n-surface)] p-3 text-left text-xs text-[var(--n-sub)] shadow-xl">
+        <div class="absolute -top-1.5 left-1/2 h-3 w-3 -translate-x-1/2 rotate-45 border-l border-t border-[var(--n-border)] bg-[var(--n-surface)]"></div>
+        <div class="relative z-10 mb-2 flex items-center justify-between border-b border-[var(--n-border-soft)] pb-1.5">
+          <span class="text-[10px] font-semibold uppercase tracking-wider text-[var(--n-dim)]">NAT Type</span>
+          <span class="badge-green">{{ tooltipState.info.nat_type }}</span>
         </div>
-        <div
-          v-if="tooltipState.info.public_ips && tooltipState.info.public_ips.length > 0"
-          class="relative z-10 mb-3"
-        >
-          <span class="mb-1 block text-xs text-slate-400">Public IPv4:</span>
+        <div v-if="tooltipState.info.public_ips && tooltipState.info.public_ips.length > 0" class="relative z-10 mb-2">
+          <span class="mb-1 block text-[10px] text-[var(--n-dim)]">Public IPv4</span>
           <div class="flex flex-wrap gap-1">
             <span
               v-for="pip in tooltipState.info.public_ips"
               :key="pip"
-              class="rounded border border-slate-200 bg-slate-100 px-1.5 py-0.5 font-mono text-xs tabular-nums text-slate-600 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-200"
+              class="rounded border border-[var(--n-border)] bg-[var(--n-surface-2)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-[var(--n-ink)]"
               >{{ pip }}</span
             >
           </div>
         </div>
         <div v-if="tooltipState.info.ipv6" class="relative z-10">
-          <span class="mb-1 block text-xs text-slate-400">IPv6:</span>
-          <div
-            class="whitespace-normal break-all rounded border border-slate-200 bg-slate-50 p-1.5 font-mono text-xs leading-relaxed text-slate-600 dark:border-slate-700/50 dark:bg-slate-900/50 dark:text-slate-200"
-          >
+          <span class="mb-1 block text-[10px] text-[var(--n-dim)]">IPv6</span>
+          <div class="whitespace-normal break-all rounded border border-[var(--n-border)] bg-[var(--n-list)] p-1.5 font-mono text-[11px] text-[var(--n-ink)]">
             {{ tooltipState.info.ipv6 }}
           </div>
         </div>

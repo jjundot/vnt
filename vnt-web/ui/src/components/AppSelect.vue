@@ -35,9 +35,7 @@ const firstEnabledIndex = (from, direction) => {
 const openMenu = async () => {
   if (props.disabled) return;
   open.value = true;
-  activeIndex.value = selectedIndex.value >= 0
-    ? selectedIndex.value
-    : firstEnabledIndex(-1, 1);
+  activeIndex.value = selectedIndex.value >= 0 ? selectedIndex.value : firstEnabledIndex(-1, 1);
   await nextTick();
   root.value?.querySelector(`[data-option-index="${activeIndex.value}"]`)?.scrollIntoView({ block: "nearest" });
 };
@@ -94,9 +92,12 @@ const onDocumentPointerDown = (event) => {
   if (open.value && !root.value?.contains(event.target)) closeMenu();
 };
 
-watch(() => props.disabled, (disabled) => {
-  if (disabled) closeMenu();
-});
+watch(
+  () => props.disabled,
+  (disabled) => {
+    if (disabled) closeMenu();
+  },
+);
 onMounted(() => document.addEventListener("pointerdown", onDocumentPointerDown));
 onBeforeUnmount(() => document.removeEventListener("pointerdown", onDocumentPointerDown));
 </script>
@@ -112,17 +113,17 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", onDocumentPoin
       :aria-controls="listboxId"
       aria-haspopup="listbox"
       :disabled="disabled"
-      class="input flex min-h-10 items-center justify-between gap-3 text-left"
-      :class="open ? 'border-indigo-500 ring-2 ring-indigo-500/25' : ''"
+      class="input flex min-h-8 items-center justify-between gap-2 text-left"
+      :style="open ? 'border-color: var(--n-frost); box-shadow: 0 0 0 2px var(--n-frost-bg);' : ''"
       @click="open ? closeMenu() : openMenu()"
       @keydown="onKeydown"
     >
-      <span class="min-w-0 flex-1 truncate" :class="selectedOption ? '' : 'text-slate-400 dark:text-slate-500'">
+      <span class="min-w-0 flex-1 truncate" :class="selectedOption ? 'text-[var(--n-ink)]' : 'text-[var(--n-dim)]'">
         {{ selectedOption?.label || placeholder }}
       </span>
       <svg
-        class="h-4 w-4 shrink-0 fill-none stroke-current text-slate-400 transition-transform duration-150"
-        :class="open ? 'rotate-180 text-indigo-500' : ''"
+        class="h-3.5 w-3.5 shrink-0 fill-none stroke-current text-[var(--n-dim)] transition-transform duration-150"
+        :class="open ? 'rotate-180 text-[var(--n-frost)]' : ''"
         viewBox="0 0 24 24"
         aria-hidden="true"
       >
@@ -135,7 +136,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", onDocumentPoin
         v-if="open"
         :id="listboxId"
         role="listbox"
-        class="custom-scrollbar absolute z-40 mt-1.5 max-h-60 w-full overflow-y-auto rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl shadow-slate-900/10 dark:border-slate-700 dark:bg-slate-800 dark:shadow-black/30"
+        class="custom-scrollbar absolute z-40 mt-1 max-h-56 w-full overflow-y-auto rounded-[6px] border border-[var(--n-border)] bg-[var(--n-surface)] p-1 shadow-lg"
       >
         <button
           v-for="(option, index) in options"
@@ -145,24 +146,22 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", onDocumentPoin
           :aria-selected="Object.is(option.value, modelValue)"
           :disabled="option.disabled"
           :data-option-index="index"
-          class="flex w-full items-center gap-2 rounded-lg px-3 py-2.5 text-left text-sm transition-colors disabled:cursor-not-allowed disabled:opacity-40"
+          class="flex w-full items-center gap-2 rounded-[4px] px-2.5 py-1.5 text-left text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-40"
           :class="[
             Object.is(option.value, modelValue)
-              ? 'bg-indigo-50 font-medium text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300'
-              : 'text-slate-600 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-700/70',
-            activeIndex === index && !Object.is(option.value, modelValue)
-              ? 'bg-slate-100 dark:bg-slate-700/70'
-              : '',
+              ? 'bg-[var(--n-frost-bg)] font-semibold text-[var(--n-frost)]'
+              : 'text-[var(--n-ink)] hover:bg-[var(--n-surface-2)]',
+            activeIndex === index && !Object.is(option.value, modelValue) ? 'bg-[var(--n-surface-2)]' : '',
           ]"
           @mouseenter="activeIndex = index"
           @click="choose(option)"
         >
           <span class="min-w-0 flex-1 truncate">{{ option.label }}</span>
-          <svg v-if="Object.is(option.value, modelValue)" class="h-4 w-4 shrink-0 fill-none stroke-current" viewBox="0 0 24 24" aria-hidden="true">
+          <svg v-if="Object.is(option.value, modelValue)" class="h-3.5 w-3.5 shrink-0 fill-none stroke-current" viewBox="0 0 24 24" aria-hidden="true">
             <path d="m5 12 4 4L19 6" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" />
           </svg>
         </button>
-        <div v-if="options.length === 0" class="px-3 py-4 text-center text-xs text-slate-400">暂无可选项</div>
+        <div v-if="options.length === 0" class="px-2.5 py-3 text-center text-xs text-[var(--n-dim)]">暂无可选项</div>
       </div>
     </transition>
   </div>
@@ -172,12 +171,11 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", onDocumentPoin
 .select-menu-enter-active,
 .select-menu-leave-active {
   transform-origin: top;
-  transition: opacity 120ms ease, transform 120ms ease;
+  transition: opacity 110ms ease, transform 110ms ease;
 }
-
 .select-menu-enter-from,
 .select-menu-leave-to {
   opacity: 0;
-  transform: translateY(-4px) scale(0.98);
+  transform: translateY(-3px) scale(0.98);
 }
 </style>

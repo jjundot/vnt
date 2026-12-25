@@ -6,7 +6,6 @@ import { getConfig } from "../api";
 import AppSelect from "./AppSelect.vue";
 import AppModal from "./AppModal.vue";
 
-// 启动组网面板:选择配置 + 启动,总览页与实例页复用
 const app = useAppStore();
 const ui = useUiStore();
 
@@ -16,7 +15,6 @@ const previewText = ref("");
 const previewName = ref("");
 const previewLoading = ref(false);
 
-// 只列出没有对应实例的配置(同一配置最多一个实例)
 const availableConfigs = computed(() =>
   app.configList.filter(
     (cfg) => !app.instanceList.some((inst) => inst.file_name === cfg.file_name),
@@ -29,7 +27,6 @@ const configOptions = computed(() =>
   })),
 );
 
-// 默认选中第一个可用配置;当前选中项不可用时(如已启动)自动切到下一个
 watch(
   availableConfigs,
   (list) => {
@@ -48,7 +45,6 @@ const handleStart = () => {
   app.startVnt(localSelectedConfig.value);
 };
 
-// 预览配置文件的原始内容(尚未启动,没有合并后的生效配置)
 const openPreview = async (fileName) => {
   previewName.value = fileName;
   previewText.value = "";
@@ -75,56 +71,61 @@ const copyPreview = async () => {
 </script>
 
 <template>
-  <div class="card">
-    <h2 class="mb-4 text-base font-bold text-slate-900 dark:text-white">启动组网</h2>
-
-    <div v-if="app.configList.length === 0" class="flex flex-wrap items-center justify-between gap-3">
-      <p class="text-sm muted">还没有任何配置，先创建一个组网配置吧。</p>
+  <div class="p-4">
+    <div v-if="app.configList.length === 0" class="flex flex-wrap items-center justify-between gap-3 rounded-[5px] border border-[var(--n-border)] bg-[var(--n-list)] px-4 py-3.5">
+      <div>
+        <div class="text-xs font-semibold text-[var(--n-ink)]">尚未创建组网配置</div>
+        <p class="mt-0.5 text-xs text-[var(--n-sub)]">先创建一个组网配置，然后一键启动虚拟局域网。</p>
+      </div>
       <router-link to="/config" class="btn-primary btn-sm">去新建配置</router-link>
     </div>
 
-    <div v-else-if="availableConfigs.length === 0" class="text-sm muted">
-      所有配置均已启动。
+    <div v-else-if="availableConfigs.length === 0" class="text-xs text-[var(--n-sub)]">
+      所有配置均已启动，请在左侧点击实例查看详情。
     </div>
 
-    <div v-else class="flex flex-col gap-3 sm:flex-row sm:items-end">
-      <div class="flex-1">
-        <label class="mb-1.5 block text-xs font-medium muted">选择配置</label>
-        <AppSelect v-model="localSelectedConfig" :options="configOptions" placeholder="请选择配置…" aria-label="选择配置" />
+    <div v-else class="rounded-[5px] border border-[var(--n-border)] bg-[var(--n-list)] p-3.5">
+      <div class="mb-2 text-xs font-semibold text-[var(--n-ink)]">快速启动组网</div>
+      <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
+        <div class="flex-1">
+          <AppSelect v-model="localSelectedConfig" :options="configOptions" placeholder="请选择配置…" aria-label="选择配置" />
+        </div>
+        <div class="flex items-center gap-1.5">
+          <button
+            class="btn-ghost btn-sm"
+            :disabled="!localSelectedConfig"
+            @click="openPreview(localSelectedConfig)"
+          >
+            预览
+          </button>
+          <button
+            class="btn-solid btn-sm px-4"
+            :disabled="!localSelectedConfig || !!app.loadingMap[localSelectedConfig]"
+            @click="handleStart"
+          >
+            <span v-if="app.loadingMap[localSelectedConfig]" class="animate-spin">⟳</span>
+            启动
+          </button>
+        </div>
       </div>
-      <button
-        class="btn-ghost"
-        :disabled="!localSelectedConfig"
-        @click="openPreview(localSelectedConfig)"
-      >
-        预览
-      </button>
-      <button
-        class="btn-primary px-8"
-        :disabled="!localSelectedConfig || !!app.loadingMap[localSelectedConfig]"
-        @click="handleStart"
-      >
-        <span v-if="app.loadingMap[localSelectedConfig]" class="animate-spin">⟳</span>
-        启动
-      </button>
     </div>
   </div>
 
   <AppModal :show="showPreview" panel-class="w-full max-w-2xl" @close="showPreview = false">
     <template #header>
       <div>
-        <h2 class="text-lg font-bold text-slate-900 dark:text-white">配置预览</h2>
-        <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{{ previewName }}</p>
+        <h2 class="text-sm font-semibold text-[var(--n-ink)]">配置预览</h2>
+        <p class="mt-0.5 font-mono text-[11px] text-[var(--n-dim)]">{{ previewName }}</p>
       </div>
-      <div class="flex gap-2">
-        <button class="btn-ghost btn-sm" type="button" :disabled="!previewText" @click="copyPreview">复制</button>
-        <button class="btn-ghost btn-sm" type="button" @click="showPreview = false">关闭</button>
+      <div class="flex gap-1.5">
+        <button class="btn-ghost btn-xs" type="button" :disabled="!previewText" @click="copyPreview">复制</button>
+        <button class="btn-ghost btn-xs" type="button" @click="showPreview = false">关闭</button>
       </div>
     </template>
     <template #body>
-      <div class="p-6">
-        <div v-if="previewLoading" class="py-16 text-center text-sm muted">正在读取…</div>
-        <pre v-else class="max-h-[60vh] overflow-auto rounded-lg bg-slate-50 p-4 font-mono text-xs leading-5 text-slate-800 dark:bg-slate-800 dark:text-slate-200">{{ previewText }}</pre>
+      <div class="p-3.5">
+        <div v-if="previewLoading" class="py-12 text-center text-xs text-[var(--n-dim)]">正在读取…</div>
+        <pre v-else class="max-h-[60vh] overflow-auto rounded-[5px] border border-[var(--n-border)] bg-[var(--n-bg)] p-3 font-mono text-xs leading-5 text-[var(--n-ink)]">{{ previewText }}</pre>
       </div>
     </template>
   </AppModal>

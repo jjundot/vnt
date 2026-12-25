@@ -3,9 +3,7 @@ import { watch, onUnmounted } from "vue";
 
 const props = defineProps({
   show: { type: Boolean, default: false },
-  // 点击遮罩是否关闭
   maskClosable: { type: Boolean, default: true },
-  // ESC 是否关闭
   escClosable: { type: Boolean, default: true },
   panelClass: { type: String, default: "w-full max-w-2xl" },
 });
@@ -36,16 +34,16 @@ const onMaskClick = () => {
     <transition name="modal">
       <div
         v-if="show"
-        class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-sm"
+        class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 backdrop-blur-[2px]"
         @click.self="onMaskClick"
       >
         <div
-          class="modal-panel flex max-h-[90vh] flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+          class="modal-panel flex max-h-[90vh] flex-col overflow-hidden rounded-[6px] border border-[var(--n-border)] bg-[var(--n-surface)] text-[var(--n-ink)] shadow-xl"
           :class="panelClass"
         >
           <div
             v-if="$slots.header"
-            class="flex shrink-0 items-center justify-between gap-3 border-b border-slate-200 bg-slate-50/60 px-6 py-4 dark:border-slate-700 dark:bg-slate-800/50"
+            class="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--n-border)] bg-[var(--n-header)] px-4 py-2.5"
           >
             <slot name="header" />
           </div>
@@ -54,7 +52,7 @@ const onMaskClick = () => {
           </div>
           <div
             v-if="$slots.footer"
-            class="flex shrink-0 items-center justify-end gap-3 border-t border-slate-200 bg-slate-50/60 px-6 py-4 dark:border-slate-700 dark:bg-slate-800/50"
+            class="flex shrink-0 items-center justify-end gap-2 border-t border-[var(--n-border)] bg-[var(--n-list)] px-4 py-2.5"
           >
             <slot name="footer" />
           </div>

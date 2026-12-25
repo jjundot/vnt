@@ -3,16 +3,15 @@ import { useUiStore } from "../stores/ui";
 
 const ui = useUiStore();
 
-// 浅色卡片 + 左侧色条
 const barClass = (type) =>
-  type === "success" ? "bg-green-500" : type === "error" ? "bg-red-500" : "bg-indigo-500";
+  type === "success" ? "dot-sage" : type === "error" ? "dot-rose" : "dot-frost";
 
 const iconClass = (type) =>
   type === "success"
-    ? "text-green-500"
+    ? "text-nord-sage"
     : type === "error"
-      ? "text-red-500"
-      : "text-indigo-500";
+      ? "text-nord-rose"
+      : "text-nord-frost";
 
 const iconPath = (type) =>
   type === "success"
@@ -24,19 +23,19 @@ const iconPath = (type) =>
 
 <template>
   <teleport to="body">
-    <div class="pointer-events-none fixed right-4 top-4 z-[100] flex flex-col items-end gap-2">
+    <div class="pointer-events-none fixed right-3 top-13 z-[100] flex flex-col items-end gap-1.5">
       <transition-group name="toast">
         <div
           v-for="t in ui.toasts"
           :key="t.id"
-          class="pointer-events-auto flex max-w-sm items-stretch overflow-hidden rounded-lg border border-slate-200 bg-white shadow-lg dark:border-slate-700 dark:bg-slate-800"
+          class="pointer-events-auto flex max-w-sm items-stretch overflow-hidden rounded-[5px] border border-[var(--n-border)] bg-[var(--n-surface)] shadow-md"
         >
           <span class="w-1 shrink-0" :class="barClass(t.type)"></span>
-          <div class="flex items-center gap-2 px-4 py-2.5">
-            <svg class="h-4 w-4 shrink-0" :class="iconClass(t.type)" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <div class="flex items-center gap-2 px-3 py-2">
+            <svg class="h-3.5 w-3.5 shrink-0" :class="iconClass(t.type)" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" :d="iconPath(t.type)" />
             </svg>
-            <span class="break-all text-sm text-slate-700 dark:text-slate-200">{{ t.message }}</span>
+            <span class="break-all text-xs text-[var(--n-ink)]">{{ t.message }}</span>
           </div>
         </div>
       </transition-group>

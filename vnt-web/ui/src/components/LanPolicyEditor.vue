@@ -31,16 +31,16 @@ function setMode(row, mode) {
   <section ref="root" class="mt-5 space-y-3 border-t border-slate-200 pt-4 dark:border-slate-700">
     <header class="flex flex-wrap items-center justify-between gap-2">
       <h4 class="text-sm font-semibold">源地址策略 <span class="ml-1 text-xs font-normal text-slate-500">Linux / OpenWrt</span></h4>
-      <button type="button" class="rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white hover:bg-indigo-500" @click="addRule">＋ 添加规则</button>
+      <button type="button" class="btn-primary btn-xs" @click="addRule">＋ 添加规则</button>
     </header>
     <p class="text-xs leading-5 text-slate-500 dark:text-slate-400">一条规则可添加多个地址。范围包含首尾，拆为网段后按最长前缀匹配。未匹配的设备沿用默认策略。</p>
     <datalist v-if="devices.length" :id="deviceListId">
       <option v-for="device in devices" :key="device.ip + ':' + device.iface" :value="device.ip" :label="device.iface" />
     </datalist>
-    <article v-for="(row, i) in rows" :key="row.id" class="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-800/50">
+    <article v-for="(row, i) in rows" :key="row.id" class="space-y-2.5 rounded-[5px] border border-[var(--n-border)] bg-[var(--n-list)] p-3">
       <div class="flex items-center justify-between">
-        <h5 class="text-xs font-semibold">规则 {{ i + 1 }}</h5>
-        <button type="button" class="text-xs text-red-500" @click="rows.splice(i, 1)">删除规则</button>
+        <h5 class="text-xs font-semibold text-[var(--n-ink)]">规则 {{ i + 1 }}</h5>
+        <button type="button" class="text-xs text-nord-rose hover:underline" @click="rows.splice(i, 1)">删除规则</button>
       </div>
       <div v-for="(source, j) in row.sources" :key="j" class="space-y-1">
         <div class="flex flex-wrap items-end gap-2">
@@ -64,18 +64,18 @@ function setMode(row, mode) {
               <option v-for="n in 32" :key="n" :value="String(n)">/{{ n }}</option>
             </select>
           </label>
-          <button v-if="row.sources.length > 1" type="button" class="px-1 py-2 text-sm text-red-500" aria-label="删除地址" @click="row.sources.splice(j, 1)">✕</button>
+          <button v-if="row.sources.length > 1" type="button" class="px-1 py-1.5 text-xs text-nord-rose" aria-label="删除地址" @click="row.sources.splice(j, 1)">✕</button>
         </div>
-        <p v-if="errors[i].sources[j] && (submitted || source.address || source.end)" role="alert" class="text-xs text-red-600 dark:text-red-400">{{ errors[i].sources[j] }}</p>
+        <p v-if="errors[i].sources[j] && (submitted || source.address || source.end)" role="alert" class="text-xs text-nord-rose">{{ errors[i].sources[j] }}</p>
       </div>
-      <button type="button" class="text-xs font-medium text-indigo-600 dark:text-indigo-300" @click="addSource(row)">＋ 添加地址</button>
-      <div class="grid gap-3 border-t border-slate-200 pt-3 sm:grid-cols-2 dark:border-slate-700">
+      <button type="button" class="text-xs font-medium text-nord-frost hover:underline" @click="addSource(row)">＋ 添加地址</button>
+      <div class="grid gap-3 border-t border-[var(--n-border-soft)] pt-2.5 sm:grid-cols-2">
         <div class="space-y-1 text-xs">
           <span>转发策略</span>
-          <div class="flex rounded-lg bg-slate-200/70 p-1 dark:bg-slate-900">
+          <div class="nord-seg w-full">
             <button v-for="[value, label] in modes" :key="value" type="button" :aria-pressed="row.mode === value"
-              class="flex-1 rounded-md py-2 font-medium"
-              :class="row.mode === value ? 'bg-white text-indigo-700 shadow-sm dark:bg-indigo-600 dark:text-white' : 'text-slate-600 dark:text-slate-300'"
+              class="nord-seg-btn flex-1 py-1.5"
+              :class="row.mode === value ? 'is-active' : ''"
               @click="setMode(row, value)">{{ label }}</button>
           </div>
         </div>
@@ -83,12 +83,12 @@ function setMode(row, mode) {
           <span>远端网关</span>
           <GatewayPicker v-model="row.gateway" :nodes="nodes" :error="submitted || row.gateway ? errors[i].gateway : ''" />
         </div>
-        <p v-else class="self-center text-xs text-slate-500">使用本地出口，无需选择网关。</p>
-        <label v-if="row.mode === 'full'" class="flex items-center gap-2 text-sm font-medium sm:col-span-2">
-          <input v-model="row.tunnelOnly" type="checkbox" class="h-4 w-4 accent-indigo-600" />
+        <p v-else class="self-center text-xs text-[var(--n-sub)]">使用本地出口，无需选择网关。</p>
+        <label v-if="row.mode === 'full'" class="flex items-center gap-2 text-xs font-medium sm:col-span-2">
+          <input v-model="row.tunnelOnly" type="checkbox" class="h-4 w-4 accent-[var(--n-frost)]" />
           仅走 VNT
         </label>
-        <p v-if="row.mode === 'full' && row.tunnelOnly" class="text-xs text-amber-700 sm:col-span-2 dark:text-amber-400">
+        <p v-if="row.mode === 'full' && row.tunnelOnly" class="text-xs text-nord-ochre sm:col-span-2">
           此设备的 IPv4 转发一律走 VNT。要在服务停止后继续拦截直连，请为设备配置 OpenWrt 独立防火墙区域，仅允许转发到 VNT。
         </p>
       </div>

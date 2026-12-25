@@ -14,6 +14,6 @@ const listId = useId();
     <datalist v-if="nodes.length" :id="listId">
       <option v-for="node in nodes" :key="node.ip" :value="node.ip" :label="node.name" />
     </datalist>
-    <p v-if="error" role="alert" class="text-xs text-red-600 dark:text-red-400">{{ error }}</p>
+    <p v-if="error" role="alert" class="text-xs text-nord-rose">{{ error }}</p>
   </div>
 </template>

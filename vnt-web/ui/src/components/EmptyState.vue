@@ -5,9 +5,9 @@ defineProps({
 </script>
 
 <template>
-  <div class="card p-12 text-center text-slate-500 dark:text-slate-400">
+  <div class="nord-panel px-6 py-10 text-center text-xs text-[var(--n-sub)]">
     <svg
-      class="w-12 h-12 mx-auto mb-3 text-slate-300 dark:text-slate-600"
+      class="mx-auto mb-2.5 h-8 w-8 text-[var(--n-dim)] opacity-60"
       fill="none"
       stroke="currentColor"
       viewBox="0 0 24 24"
