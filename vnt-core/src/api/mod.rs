@@ -150,6 +150,14 @@ impl VntApi {
             .map(|controller| controller.status())
             .unwrap_or_default()
     }
+    /// 获取当前运行期生效的一键路由策略模式（可能被运行期快捷切换覆盖）
+    pub fn runtime_policy_mode(&self) -> Option<crate::dns_router::RoutePolicyMode> {
+        self.app_state
+            .route_controller
+            .lock()
+            .as_ref()
+            .and_then(|controller| controller.current_policy_mode())
+    }
     /// 运行期一键开启或关闭系统外部路由与隧道 DNS（不断开组网）
     pub async fn set_routes_enabled(&self, enabled: bool) -> anyhow::Result<RouteControlStatus> {
         let controller = self

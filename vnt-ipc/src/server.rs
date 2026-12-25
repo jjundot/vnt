@@ -4,8 +4,8 @@ use crate::message::ipc_request::IpcCmd;
 use crate::message::ipc_response::ResponsePayload;
 use crate::message::{
     AppInfo, ClientInfoItem, ClientInfoList, ClientIpItem, ClientIpList, ClientRouteItem,
-    ClientRouteList, GeoIpStatusInfo, IpcRequest, IpcResponse, PacketLoss, Route, RouteStatus,
-    ServerInfo, StopResult,
+    ClientRouteList, GeoIpStatusInfo, IpcRequest, IpcResponse, PacketLoss, ReloadResult, Route,
+    RouteStatus, ServerInfo, StopResult,
 };
 use anyhow::bail;
 use futures::{SinkExt, StreamExt};
@@ -22,11 +22,15 @@ use tokio_util::sync::CancellationToken;
 use vnt_core::api::VntApi;
 
 type ShutdownControl = (String, CancellationToken);
+pub type IpcReloadSender = tokio::sync::mpsc::Sender<
+    tokio::sync::oneshot::Sender<anyhow::Result<vnt_core::network_info::ReloadReport>>,
+>;
 
 async fn handle_connection(
     stream: TcpStream,
-    vnt_api: VntApi,
+    vnt_api: Option<VntApi>,
     shutdown: Option<&ShutdownControl>,
+    reload: Option<&IpcReloadSender>,
 ) -> anyhow::Result<()> {
     let mut framed = Framed::new(stream, LengthDelimitedCodec::new());
 
@@ -42,13 +46,19 @@ async fn handle_connection(
         let Some(cmd) = request.ipc_cmd else {
             bail!("Received an IpcRequest but it was None");
         };
+        let require_api = || -> anyhow::Result<&VntApi> {
+            vnt_api
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("组网实例当前未运行，请修复配置后执行 reload 或重启"))
+        };
         let mut stop = None;
         let rs = match cmd {
             IpcCmd::AppInfo(_) => {
-                let info = app_info(&vnt_api);
+                let info = app_info(require_api()?);
                 ResponsePayload::AppInfo(info)
             }
             IpcCmd::ClientIps(_) => {
+                let vnt_api = require_api()?;
                 let items = vnt_api
                     .client_ips()
                     .into_iter()
@@ -69,6 +79,7 @@ async fn handle_connection(
                 ResponsePayload::ClientIps(ClientIpList { items })
             }
             IpcCmd::ClientList(_) => {
+                let vnt_api = require_api()?;
                 let client_list = vnt_api.server_rpc().client_list().await?;
                 let config = vnt_api.get_config();
                 let key_sign = config.as_ref().and_then(|config| config.key_sign());
@@ -115,7 +126,7 @@ async fn handle_connection(
                 })
             }
             IpcCmd::AllRoute(_) => {
-                let route_list = all_route(&vnt_api);
+                let route_list = all_route(require_api()?);
                 ResponsePayload::AllRoute(route_list)
             }
             IpcCmd::Stop(request) => {
@@ -129,77 +140,81 @@ async fn handle_connection(
                 })
             }
             IpcCmd::RouteStatus(_) => {
-                let status = vnt_api.route_control_status();
+                let status = require_api()?.route_control_status();
                 ResponsePayload::RouteStatus(to_ipc_route_status(status, None))
             }
-            IpcCmd::RouteControl(request) => match request.action.to_ascii_lowercase().as_str() {
-                "enable" | "on" => {
-                    let status = vnt_api.set_routes_enabled(true).await?;
-                    ResponsePayload::RouteStatus(to_ipc_route_status(
-                        status,
-                        Some("已开启分流路由与隧道 DNS".to_string()),
-                    ))
+            IpcCmd::RouteControl(request) => {
+                let vnt_api = require_api()?;
+                match request.action.to_ascii_lowercase().as_str() {
+                    "enable" | "on" => {
+                        let status = vnt_api.set_routes_enabled(true).await?;
+                        ResponsePayload::RouteStatus(to_ipc_route_status(
+                            status,
+                            Some("已开启分流路由与隧道 DNS".to_string()),
+                        ))
+                    }
+                    "disable" | "off" => {
+                        let status = vnt_api.set_routes_enabled(false).await?;
+                        ResponsePayload::RouteStatus(to_ipc_route_status(
+                            status,
+                            Some("已关闭分流路由与隧道 DNS".to_string()),
+                        ))
+                    }
+                    "direct" | "mode:direct" => {
+                        let status = vnt_api
+                            .set_route_policy_mode(vnt_core::dns_router::RoutePolicyMode::Direct)
+                            .await?;
+                        ResponsePayload::RouteStatus(to_ipc_route_status(
+                            status,
+                            Some("已切换为默认直连模式".to_string()),
+                        ))
+                    }
+                    "smart" | "mode:smart" => {
+                        let status = vnt_api
+                            .set_route_policy_mode(vnt_core::dns_router::RoutePolicyMode::Smart)
+                            .await?;
+                        ResponsePayload::RouteStatus(to_ipc_route_status(
+                            status,
+                            Some("已切换为智能分流模式（CN直连 + 分流DNS）".to_string()),
+                        ))
+                    }
+                    "full" | "mode:full" => {
+                        let status = vnt_api
+                            .set_route_policy_mode(vnt_core::dns_router::RoutePolicyMode::Full)
+                            .await?;
+                        ResponsePayload::RouteStatus(to_ipc_route_status(
+                            status,
+                            Some("已切换为全隧道模式（海外DNS屏蔽IPv6）".to_string()),
+                        ))
+                    }
+                    "lan" | "mode:lan" => {
+                        let status = vnt_api
+                            .set_route_policy_mode(vnt_core::dns_router::RoutePolicyMode::Lan)
+                            .await?;
+                        ResponsePayload::RouteStatus(to_ipc_route_status(
+                            status,
+                            Some("已切换为仅内网组网模式".to_string()),
+                        ))
+                    }
+                    "clean" => {
+                        #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+                        let msg = {
+                            let report = vnt_api.clean_system_routes().await?;
+                            format!(
+                                "已清理系统路由（清理条目: {}，DNS 恢复: {}）",
+                                report.routes_removed, report.dns_restored
+                            )
+                        };
+                        #[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
+                        let msg = "当前平台无需清理系统路由".to_string();
+                        let status = vnt_api.route_control_status();
+                        ResponsePayload::RouteStatus(to_ipc_route_status(status, Some(msg)))
+                    }
+                    other => bail!("不支持的路由控制指令: {other}"),
                 }
-                "disable" | "off" => {
-                    let status = vnt_api.set_routes_enabled(false).await?;
-                    ResponsePayload::RouteStatus(to_ipc_route_status(
-                        status,
-                        Some("已关闭分流路由与隧道 DNS".to_string()),
-                    ))
-                }
-                "direct" | "mode:direct" => {
-                    let status = vnt_api
-                        .set_route_policy_mode(vnt_core::dns_router::RoutePolicyMode::Direct)
-                        .await?;
-                    ResponsePayload::RouteStatus(to_ipc_route_status(
-                        status,
-                        Some("已切换为默认直连模式".to_string()),
-                    ))
-                }
-                "smart" | "mode:smart" => {
-                    let status = vnt_api
-                        .set_route_policy_mode(vnt_core::dns_router::RoutePolicyMode::Smart)
-                        .await?;
-                    ResponsePayload::RouteStatus(to_ipc_route_status(
-                        status,
-                        Some("已切换为智能分流模式（CN直连 + 分流DNS）".to_string()),
-                    ))
-                }
-                "full" | "mode:full" => {
-                    let status = vnt_api
-                        .set_route_policy_mode(vnt_core::dns_router::RoutePolicyMode::Full)
-                        .await?;
-                    ResponsePayload::RouteStatus(to_ipc_route_status(
-                        status,
-                        Some("已切换为全隧道模式（海外DNS屏蔽IPv6）".to_string()),
-                    ))
-                }
-                "lan" | "mode:lan" => {
-                    let status = vnt_api
-                        .set_route_policy_mode(vnt_core::dns_router::RoutePolicyMode::Lan)
-                        .await?;
-                    ResponsePayload::RouteStatus(to_ipc_route_status(
-                        status,
-                        Some("已切换为仅内网组网模式".to_string()),
-                    ))
-                }
-                "clean" => {
-                    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
-                    let msg = {
-                        let report = vnt_api.clean_system_routes().await?;
-                        format!(
-                            "已清理系统路由（清理条目: {}，DNS 恢复: {}）",
-                            report.routes_removed, report.dns_restored
-                        )
-                    };
-                    #[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
-                    let msg = "当前平台无需清理系统路由".to_string();
-                    let status = vnt_api.route_control_status();
-                    ResponsePayload::RouteStatus(to_ipc_route_status(status, Some(msg)))
-                }
-                other => bail!("不支持的路由控制指令: {other}"),
-            },
+            }
             IpcCmd::GeoipUpdate(_) => {
+                let vnt_api = require_api()?;
                 let msg = match vnt_api.update_geoip_now().await {
                     Ok(geoip) => format!(
                         "GeoIP 更新成功（来源: {}, 条目: {}）",
@@ -209,6 +224,61 @@ async fn handle_connection(
                 };
                 let status = vnt_api.route_control_status();
                 ResponsePayload::RouteStatus(to_ipc_route_status(status, Some(msg)))
+            }
+            IpcCmd::Reload(_) => {
+                let result = match reload {
+                    Some(tx) => {
+                        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                        if tx.send(reply_tx).await.is_err() {
+                            ReloadResult {
+                                ok: false,
+                                mode: "error".to_string(),
+                                message: "主进程已退出，无法执行重载".to_string(),
+                                reconnect_fields: Vec::new(),
+                                route_count: 0,
+                            }
+                        } else {
+                            match tokio::time::timeout(Duration::from_secs(60), reply_rx).await {
+                                Ok(Ok(Ok(report))) => ReloadResult {
+                                    ok: true,
+                                    mode: reload_mode_str(report.mode).to_string(),
+                                    message: report.message,
+                                    reconnect_fields: report.reconnect_fields,
+                                    route_count: report.route_count as u32,
+                                },
+                                Ok(Ok(Err(err))) => ReloadResult {
+                                    ok: false,
+                                    mode: "error".to_string(),
+                                    message: format!("{err:#}"),
+                                    reconnect_fields: Vec::new(),
+                                    route_count: 0,
+                                },
+                                Ok(Err(_)) => ReloadResult {
+                                    ok: false,
+                                    mode: "error".to_string(),
+                                    message: "重载请求被取消".to_string(),
+                                    reconnect_fields: Vec::new(),
+                                    route_count: 0,
+                                },
+                                Err(_) => ReloadResult {
+                                    ok: false,
+                                    mode: "error".to_string(),
+                                    message: "重载配置超时（60s）".to_string(),
+                                    reconnect_fields: Vec::new(),
+                                    route_count: 0,
+                                },
+                            }
+                        }
+                    }
+                    None => ReloadResult {
+                        ok: false,
+                        mode: "error".to_string(),
+                        message: "当前实例不支持热重载".to_string(),
+                        reconnect_fields: Vec::new(),
+                        route_count: 0,
+                    },
+                };
+                ResponsePayload::Reload(result)
             }
         };
         let rs = IpcResponse {
@@ -350,6 +420,15 @@ fn all_route(vnt_api: &VntApi) -> ClientRouteList {
     ClientRouteList { items }
 }
 
+fn reload_mode_str(mode: vnt_core::network_info::ReloadMode) -> &'static str {
+    match mode {
+        vnt_core::network_info::ReloadMode::NoChange => "no_change",
+        vnt_core::network_info::ReloadMode::HotReloaded => "hot_reloaded",
+        vnt_core::network_info::ReloadMode::DeviceRestarted => "device_restarted",
+        vnt_core::network_info::ReloadMode::InstanceRebuilt => "instance_rebuilt",
+    }
+}
+
 pub async fn run_server(bind_port: Option<u16>, vnt_api: VntApi) -> anyhow::Result<()> {
     let (_sender, receiver) = tokio::sync::watch::channel(vnt_api);
     run_server_dynamic(bind_port, receiver).await
@@ -367,10 +446,29 @@ pub async fn run_server_dynamic(
 
 pub async fn run_server_with_shutdown(
     bind_port: Option<u16>,
-    vnt_api: tokio::sync::watch::Receiver<VntApi>,
+    mut vnt_api: tokio::sync::watch::Receiver<VntApi>,
     shutdown: Option<(String, CancellationToken)>,
 ) -> anyhow::Result<()> {
+    let (tx, rx) = tokio::sync::watch::channel(Some(vnt_api.borrow().clone()));
+    tokio::spawn(async move {
+        while vnt_api.changed().await.is_ok() {
+            let api = vnt_api.borrow().clone();
+            if tx.send(Some(api)).is_err() {
+                break;
+            }
+        }
+    });
+    run_server_with_controls(bind_port, rx, shutdown, None).await
+}
+
+pub async fn run_server_with_controls(
+    bind_port: Option<u16>,
+    vnt_api: tokio::sync::watch::Receiver<Option<VntApi>>,
+    shutdown: Option<(String, CancellationToken)>,
+    reload: Option<IpcReloadSender>,
+) -> anyhow::Result<()> {
     let shutdown = shutdown.map(Arc::new);
+    let reload = reload.map(Arc::new);
     let mut port = bind_port.unwrap_or(DEFAULT_PORT);
     let listener;
 
@@ -406,8 +504,11 @@ pub async fn run_server_with_shutdown(
         log::info!("IPC Connection from {}", peer_addr);
         let vnt_api = vnt_api.borrow().clone();
         let shutdown = shutdown.clone();
+        let reload = reload.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_connection(stream, vnt_api, shutdown.as_deref()).await {
+            if let Err(e) =
+                handle_connection(stream, vnt_api, shutdown.as_deref(), reload.as_deref()).await
+            {
                 log::warn!("IPC Error handling client: {:?},peer_addr={peer_addr}", e);
             }
         });
@@ -454,7 +555,7 @@ mod tests {
         ] {
             let server = async {
                 let (stream, _) = listener.accept().await.unwrap();
-                handle_connection(stream, api.clone(), control).await
+                handle_connection(stream, Some(api.clone()), control, None).await
             };
             let request = IpcCmd::Stop(StopCmd {
                 token: token.into(),
@@ -503,7 +604,7 @@ mod tests {
         ] {
             let server = async {
                 let (stream, _) = listener.accept().await.unwrap();
-                handle_connection(stream, api.clone(), None).await
+                handle_connection(stream, Some(api.clone()), None, None).await
             };
             let (server, client) = tokio::join!(server, crate::client::run_client(cmd, Some(port)));
             server.unwrap();
@@ -512,5 +613,51 @@ mod tests {
         assert!(api.route_control_status().enabled);
         drop(api);
         manager.stop().await;
+    }
+
+    #[tokio::test]
+    async fn reload_ipc_round_trip_and_unavailable_api_handling() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (reload_tx, mut reload_rx) = tokio::sync::mpsc::channel::<
+            tokio::sync::oneshot::Sender<anyhow::Result<vnt_core::network_info::ReloadReport>>,
+        >(4);
+
+        // 即使实例暂时停止（vnt_api = None），reload 仍必须可用以便恢复
+        let responder = tokio::spawn(async move {
+            let reply = reload_rx.recv().await.unwrap();
+            let _ = reply.send(Ok(vnt_core::network_info::ReloadReport {
+                mode: vnt_core::network_info::ReloadMode::HotReloaded,
+                reconnect_fields: Vec::new(),
+                changed_categories: vec!["routes".to_string()],
+                route_count: 2,
+                message: "热重载成功（未中断连接）：已更新 路由策略".to_string(),
+            }));
+            let reply = reload_rx.recv().await.unwrap();
+            let _ = reply.send(Err(anyhow::anyhow!("配置文件语法错误")));
+        });
+
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_connection(stream, None, None, Some(&reload_tx)).await
+        };
+        let (server_res, client_res) = tokio::join!(
+            server,
+            crate::client::run_client(IpcCmd::Reload(crate::message::ReloadCmd {}), Some(port))
+        );
+        server_res.unwrap();
+        client_res.unwrap();
+
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_connection(stream, None, None, Some(&reload_tx)).await
+        };
+        let (server_res, client_res) = tokio::join!(
+            server,
+            crate::client::run_client(IpcCmd::Reload(crate::message::ReloadCmd {}), Some(port))
+        );
+        server_res.unwrap();
+        assert!(format!("{:#}", client_res.unwrap_err()).contains("配置文件语法错误"));
+        responder.await.unwrap();
     }
 }

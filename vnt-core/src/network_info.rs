@@ -1,14 +1,15 @@
 use crate::api::VntApi;
 use crate::context::NetworkAddr;
 use crate::context::config::{Config, DeviceMode};
-use crate::core::NetworkManager;
+use crate::core::{NetworkManager, ReloadImpact, ReloadPlan};
 use crate::log_manager::InstanceLog;
 use crate::managed_config::{Subscription, SubscriptionListener};
 use crate::nat::NetInput;
 use crate::utils::task_control::{TaskGroupGuard, TaskGroupManager};
 use anyhow::Context;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 /// The latest complete runtime snapshot exposed to callers.
@@ -124,13 +125,112 @@ pub enum ChangeOutcome {
     NeedFd(String),
 }
 
+/// 本地配置重载最终采用的生效方式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReloadMode {
+    NoChange,
+    HotReloaded,
+    DeviceRestarted,
+    InstanceRebuilt,
+}
+
+/// 一次本地配置重载的执行报告。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadReport {
+    pub mode: ReloadMode,
+    pub reconnect_fields: Vec<String>,
+    pub changed_categories: Vec<String>,
+    pub route_count: usize,
+    pub message: String,
+}
+
+/// 本地配置重载请求的回执发送端。
+pub struct ReloadResponder {
+    reply: oneshot::Sender<anyhow::Result<ReloadReport>>,
+}
+
+impl ReloadResponder {
+    pub fn respond(self, result: anyhow::Result<ReloadReport>) {
+        let _ = self.reply.send(result);
+    }
+}
+
+/// 发往事件循环的本地配置重载请求。
+pub struct ReloadRequest {
+    pub config: Config,
+    force_device_restart: bool,
+    reply: oneshot::Sender<anyhow::Result<ReloadReport>>,
+}
+
+impl std::fmt::Debug for ReloadRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReloadRequest")
+            .field("network_code", &self.config.network_code)
+            .field("force_device_restart", &self.force_device_restart)
+            .finish()
+    }
+}
+
+impl ReloadRequest {
+    pub fn force_device_restart(&self) -> bool {
+        self.force_device_restart
+    }
+
+    pub fn into_parts(self) -> (Config, ReloadResponder) {
+        (self.config, ReloadResponder { reply: self.reply })
+    }
+}
+
+/// 跨任务触发本地配置热重载的句柄，无需争夺 `RuntimeChangeManager` 锁。
+#[derive(Clone)]
+pub struct ReloadHandle {
+    tx: mpsc::Sender<ReloadRequest>,
+}
+
+impl ReloadHandle {
+    pub async fn reload(&self, local_config: Config) -> anyhow::Result<ReloadReport> {
+        self.reload_with_device_restart(local_config, false).await
+    }
+
+    /// 触发配置重载；当宿主侧参数（如移动端的系统 DNS / 路由模式）要求强制重建
+    /// 虚拟接口时可将 `force_device_restart` 设为 true。
+    pub async fn reload_with_device_restart(
+        &self,
+        local_config: Config,
+        force_device_restart: bool,
+    ) -> anyhow::Result<ReloadReport> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ReloadRequest {
+                config: local_config,
+                force_device_restart,
+                reply,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("组网实例已停止，无法重载配置"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("重载请求在完成前被取消"))?
+    }
+}
+
+/// 已完成校验与影响预判的本地重载快照，供桌面同步应用或移动宿主分阶段应用。
+pub struct PreparedReload {
+    pub local_config: Config,
+    pub change: RuntimeChange,
+    pub plan: ReloadPlan,
+    pub change_plan: ChangePlan,
+}
+
 /// 一次运行期事件。
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum RuntimeEvent {
     /// 组网实例已停止（重建换代或自行退出）
     InstanceStopped,
     /// 收到新的完整快照
     Changed(Box<RuntimeChange>),
+    /// 收到本地配置重载请求（由外部通过 [`ReloadHandle`] 发起）
+    Reload(Box<ReloadRequest>),
 }
 
 /// 一次快照相对当前组网实例需要的处理方式，
@@ -161,6 +261,8 @@ pub struct RuntimeChangeManager {
     local_config: Config,
     reverse_proxy_tx: watch::Sender<bool>,
     reverse_proxy_rx: watch::Receiver<bool>,
+    reload_tx: mpsc::Sender<ReloadRequest>,
+    reload_rx: mpsc::Receiver<ReloadRequest>,
     subscription_listener: Option<SubscriptionListener>,
     routes_tx: watch::Sender<Vec<NetInput>>,
     routes_rx: watch::Receiver<Vec<NetInput>>,
@@ -199,11 +301,14 @@ impl RuntimeChangeManager {
     ) -> anyhow::Result<Self> {
         let (routes_tx, routes_rx) = watch::channel(Vec::new());
         let (reverse_proxy_tx, reverse_proxy_rx) = watch::channel(local_config.allow_reverse_proxy);
+        let (reload_tx, reload_rx) = mpsc::channel(8);
         let subscription_listener = subscription.map(SubscriptionListener::new);
         let mut manager = Self {
             local_config,
             reverse_proxy_tx,
             reverse_proxy_rx,
+            reload_tx,
+            reload_rx,
             subscription_listener,
             routes_tx,
             routes_rx,
@@ -225,6 +330,156 @@ impl RuntimeChangeManager {
     /// Updates the permission owned by the local client on the next runtime event.
     pub fn reverse_proxy_control(&self) -> watch::Sender<bool> {
         self.reverse_proxy_tx.clone()
+    }
+
+    /// 获取本地配置重载句柄，供 HTTP/IPC/信号处理器安全触发热重载。
+    pub fn reload_handle(&self) -> ReloadHandle {
+        ReloadHandle {
+            tx: self.reload_tx.clone(),
+        }
+    }
+
+    /// 准备一次本地配置重载：合并订阅信封、校验合法性、预演有效路由并给出影响分级。
+    /// 失败时不会修改任何运行态。
+    pub async fn prepare_reload(&mut self, new_local_config: Config) -> anyhow::Result<PreparedReload> {
+        anyhow::ensure!(!self.shutdown.is_cancelled(), "组网实例正在停止");
+        let mut target = match self.subscription_listener.as_mut() {
+            Some(listener) => {
+                let envelope = listener.current_config().await?;
+                merge_present_config(
+                    new_local_config.clone(),
+                    &envelope.config,
+                    &envelope.present,
+                )
+            }
+            None => new_local_config.clone(),
+        };
+        target.check_transport_features()?;
+        target.normalize()?;
+        target.check()?;
+        if let Some(mtu) = target.mtu
+            && mtu < crate::core::MIN_MTU
+        {
+            anyhow::bail!(
+                "配置 MTU {mtu} 低于下限 {}，已拒绝重载",
+                crate::core::MIN_MTU
+            );
+        }
+
+        let mut plan = match &self.instance {
+            Some(instance) => instance.manager.inspect_reload(&target),
+            None => ReloadPlan {
+                impact: ReloadImpact::Reconnect,
+                reconnect_fields: vec!["instance".to_string()],
+                changed_categories: vec!["instance".to_string()],
+            },
+        };
+        let routes = match &self.instance {
+            Some(instance) => instance.manager.preview_routes(&target),
+            None => self.current_routes(),
+        };
+        let change = RuntimeChange {
+            config: target,
+            routes,
+        };
+        let change_plan = self.inspect_change(&change);
+        if change_plan.vpn_rebuild && plan.impact == ReloadImpact::Hot {
+            plan.impact = ReloadImpact::DeviceRestart;
+        }
+        Ok(PreparedReload {
+            local_config: new_local_config,
+            change,
+            plan,
+            change_plan,
+        })
+    }
+
+    /// 在重载快照实际生效（或确认为无变更）后提交本地配置并生成执行报告。
+    pub fn finish_reload(
+        &mut self,
+        prepared: PreparedReload,
+        device_rebuilt: bool,
+    ) -> ReloadReport {
+        self.local_config = prepared.local_config;
+        let _ = self
+            .reverse_proxy_tx
+            .send_replace(prepared.change.config.allow_reverse_proxy);
+        let _ = self.reverse_proxy_rx.borrow_and_update();
+        // 同步刷新路由通道已读标记，避免 `set_route_table` 触发冗余二次应用
+        let _ = self.routes_rx.borrow_and_update();
+
+        let route_count = self.current_routes().len();
+        let effective_impact = if device_rebuilt
+            && matches!(prepared.plan.impact, ReloadImpact::None | ReloadImpact::Hot)
+        {
+            ReloadImpact::DeviceRestart
+        } else {
+            prepared.plan.impact
+        };
+        let (mode, message) = match effective_impact {
+            ReloadImpact::None => (ReloadMode::NoChange, "配置无变化，无需重载".to_string()),
+            ReloadImpact::Hot => {
+                let labels = format_changed_categories(&prepared.plan.changed_categories);
+                (
+                    ReloadMode::HotReloaded,
+                    format!("热重载成功（未中断连接）：已更新 {labels}"),
+                )
+            }
+            ReloadImpact::DeviceRestart => (
+                ReloadMode::DeviceRestarted,
+                if HOST_PROVIDES_TUN_FD {
+                    "重载成功（已重建 VPN 接口，未中断服务端连接）".to_string()
+                } else {
+                    "重载成功（已重启虚拟网卡，未中断服务端连接）".to_string()
+                },
+            ),
+            ReloadImpact::Reconnect => {
+                let reason = if prepared.plan.reconnect_fields.is_empty()
+                    || prepared
+                        .plan
+                        .reconnect_fields
+                        .iter()
+                        .all(|f| f == "instance")
+                {
+                    "已重建组网实例".to_string()
+                } else {
+                    format!(
+                        "因修改 {}，已进程内重建连接",
+                        prepared.plan.reconnect_fields.join("、")
+                    )
+                };
+                (ReloadMode::InstanceRebuilt, format!("重载成功（{reason}）"))
+            }
+        };
+        ReloadReport {
+            mode,
+            reconnect_fields: prepared.plan.reconnect_fields,
+            changed_categories: prepared.plan.changed_categories,
+            route_count,
+            message,
+        }
+    }
+
+    /// 将新的本地配置应用到运行中实例（自动选择最小代价：无变化 / 原地热加载 /
+    /// 仅重启网卡 / 进程内重建连接）。订阅模式下会先与当前订阅信封合并。
+    pub async fn apply_reload(&mut self, new_local_config: Config) -> anyhow::Result<ReloadReport> {
+        let prepared = self.prepare_reload(new_local_config).await?;
+        if prepared.plan.impact == ReloadImpact::None {
+            return Ok(self.finish_reload(prepared, false));
+        }
+
+        let _ = self
+            .reverse_proxy_tx
+            .send_replace(prepared.change.config.allow_reverse_proxy);
+        let _ = self.reverse_proxy_rx.borrow_and_update();
+
+        match self.apply_change(&prepared.change).await? {
+            ChangeOutcome::Applied => {}
+            outcome @ (ChangeOutcome::Rebuild | ChangeOutcome::NeedFd(_)) => {
+                anyhow::bail!("当前平台重载需要宿主重建接口: {outcome:?}");
+            }
+        }
+        Ok(self.finish_reload(prepared, false))
     }
 
     /// 当前订阅信封携带的受管身份（network_code, device_id）。非阻塞：
@@ -619,6 +874,7 @@ impl RuntimeChangeManager {
         let instance = &mut self.instance;
         let subscription_listener = &mut self.subscription_listener;
         let routes_rx = &mut self.routes_rx;
+        let reload_rx = &mut self.reload_rx;
         let local_config = &self.local_config;
         let stopped = async {
             match instance.as_mut() {
@@ -637,6 +893,7 @@ impl RuntimeChangeManager {
             biased;
             _ = self.shutdown.cancelled() => Ok(RuntimeEvent::InstanceStopped),
             _ = stopped => Ok(RuntimeEvent::InstanceStopped),
+            Some(request) = reload_rx.recv() => Ok(RuntimeEvent::Reload(Box::new(request))),
             result = changed => result.map(|change| RuntimeEvent::Changed(Box::new(change))),
         }
     }
@@ -719,6 +976,25 @@ impl RuntimeChangeManager {
             config,
             routes: routes_rx.borrow_and_update().clone(),
         })
+    }
+}
+
+fn format_changed_categories(categories: &[String]) -> String {
+    let labels: Vec<&str> = categories
+        .iter()
+        .map(|c| match c.as_str() {
+            "routes" => "路由策略",
+            "dns" => "DNS",
+            "policy" => "传输策略",
+            "server" => "服务端列表",
+            "device" => "网卡参数",
+            other => other,
+        })
+        .collect();
+    if labels.is_empty() {
+        "配置".to_string()
+    } else {
+        labels.join("、")
     }
 }
 #[cfg(test)]
@@ -1043,10 +1319,13 @@ mod rebuild_recovery_tests {
         let (routes_tx, routes_rx) = watch::channel(Vec::new());
         let shutdown = CancellationToken::new();
         let (reverse_proxy_tx, reverse_proxy_rx) = watch::channel(false);
+        let (reload_tx, reload_rx) = mpsc::channel(8);
         let manager = Arc::new(tokio::sync::Mutex::new(RuntimeChangeManager {
             local_config: Config::default(),
             reverse_proxy_tx,
             reverse_proxy_rx,
+            reload_tx,
+            reload_rx,
             subscription_listener: Some(SubscriptionListener::from_test_receiver(receiver)),
             routes_tx,
             routes_rx,
@@ -1111,5 +1390,69 @@ mod rebuild_recovery_tests {
             pending_change.await.unwrap().config.device_name,
             "corrected"
         );
+    }
+
+    #[tokio::test]
+    async fn reload_handle_hot_reloads_routes_and_rebuilds_only_when_required() {
+        let mut config = standalone_config("reload-handle-test");
+        let mut manager = RuntimeChangeManager::new(
+            config.clone(),
+            None,
+            Arc::new(InstanceLog::new("reload-handle-test")),
+        )
+        .await
+        .unwrap();
+        manager.start_device().await.unwrap();
+        let handle = manager.reload_handle();
+
+        // 在后台运行事件循环处理 Reload 事件
+        let loop_task = tokio::spawn(async move {
+            loop {
+                match manager.next_event().await {
+                    Ok(RuntimeEvent::InstanceStopped) => break,
+                    Ok(RuntimeEvent::Reload(req)) => {
+                        let (cfg, responder) = req.into_parts();
+                        let res = manager.apply_reload(cfg).await;
+                        responder.respond(res);
+                    }
+                    Ok(RuntimeEvent::Changed(change)) => {
+                        let _ = manager.apply_change(&change).await;
+                    }
+                    Err(_) => break,
+                }
+            }
+            manager.stop().await;
+        });
+
+        // 1. 无变更 -> NoChange
+        let report = handle.reload(config.clone()).await.unwrap();
+        assert_eq!(report.mode, ReloadMode::NoChange);
+
+        // 2. 新增路由表 & 定向策略 -> HotReloaded（不重建连接）
+        config
+            .input
+            .push("192.168.88.0/24,10.26.0.8".parse().unwrap());
+        config
+            .lan_policies
+            .push("192.168.1.0/24 smart 10.26.0.8".into());
+        let report = handle.reload(config.clone()).await.unwrap();
+        assert_eq!(report.mode, ReloadMode::HotReloaded);
+        assert!(report.reconnect_fields.is_empty());
+        assert_eq!(report.route_count, 1);
+
+        // 3. 非法配置 -> 前置校验拒绝，不影响现有运行态
+        let mut invalid = config.clone();
+        invalid.mtu = Some(100);
+        assert!(handle.reload(invalid).await.is_err());
+
+        // 4. 修改 password -> InstanceRebuilt（进程内重建）
+        config.password = Some("new-secret".into());
+        let report = handle.reload(config.clone()).await.unwrap();
+        assert_eq!(report.mode, ReloadMode::InstanceRebuilt);
+        assert!(report.reconnect_fields.contains(&"password".to_string()));
+
+        // 停止事件循环（关闭 handle 并等实例收尾）
+        drop(handle);
+        loop_task.abort();
     }
 }

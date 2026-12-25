@@ -8,6 +8,7 @@ import {
   startVntApi,
   stopVntApi,
   restartVntApi,
+  reloadVntApi,
   deleteInstance,
 } from "../api";
 import { useUiStore } from "./ui";
@@ -197,6 +198,23 @@ export const useAppStore = defineStore("app", () => {
     }
   };
 
+  const reloadVnt = async (fileName) => {
+    if (!fileName || loadingMap.value[fileName]) return null;
+    loadingMap.value[fileName] = true;
+    try {
+      const report = await reloadVntApi(fileName);
+      ui.toast.success(report?.message || "配置已重载");
+      await fetchInstances();
+      return report;
+    } catch (e) {
+      ui.toast.error("重载失败: " + e.message);
+      await fetchInstances();
+      return null;
+    } finally {
+      loadingMap.value[fileName] = false;
+    }
+  };
+
   // 移除已停止(启动失败残留)的实例条目
   const dismissInstance = async (fileName) => {
     if (!fileName || loadingMap.value[fileName]) return;
@@ -272,6 +290,7 @@ export const useAppStore = defineStore("app", () => {
     startVnt,
     stopVnt,
     restartVnt,
+    reloadVnt,
     dismissInstance,
   };
 });

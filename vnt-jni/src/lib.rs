@@ -3,7 +3,7 @@ use jni::JNIEnv;
 use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jboolean, jint, jlong, jstring};
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 #[cfg(unix)]
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -14,13 +14,22 @@ use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 use vnt_core::api::VntApi;
 use vnt_core::context::config::{Config, DeviceMode, PeerAddress, PunchRule, TurnRule, VirtualIp};
+use vnt_core::core::{ReloadImpact, inspect_reload_configs};
 use vnt_core::log_manager::LogManager;
 use vnt_core::managed_config::Subscription;
 use vnt_core::nat::{NetInput, SubnetMapping};
-use vnt_core::network_info::{ChangeOutcome, RuntimeChange, RuntimeChangeManager, RuntimeEvent};
+use vnt_core::network_info::{
+    ChangeOutcome, PreparedReload, ReloadHandle, ReloadResponder, RuntimeChange,
+    RuntimeChangeManager, RuntimeEvent,
+};
 use vnt_core::port_mapping::PortMapping;
 use vnt_core::tls::verifier::CertValidationMode;
 use vnt_core::tunnel_core::server::transport::config::ProtocolAddress;
+
+struct PendingReload {
+    prepared: PreparedReload,
+    responder: ReloadResponder,
+}
 
 /// 全局状态管理
 struct GlobalState {
@@ -30,12 +39,18 @@ struct GlobalState {
     managers: HashMap<i64, Arc<tokio::sync::Mutex<RuntimeChangeManager>>>,
     /// 创建中的实例也登记令牌，使销毁可以取消首次订阅等待。
     shutdown_tokens: HashMap<i64, CancellationToken>,
+    /// 跨线程触发本地配置热重载的句柄，无需争夺 manager 锁
+    reload_handles: HashMap<i64, ReloadHandle>,
+    /// 订阅托管模式实例集合（热重载解析本地配置时忽略本地身份占位）
+    managed_handles: HashSet<i64>,
     /// API实例
     vnt_apis: HashMap<i64, VntApi>,
     /// 按 handle 管理的实例日志（每个实例保留最近 50 条）
     logs: Arc<LogManager>,
     /// nextEvent 收到的最新快照，等待 applyRuntimeChange 消费
     pending_changes: HashMap<i64, RuntimeChange>,
+    /// nextEvent 交付的本地重载上下文，等待 applyRuntimeChange 完成后回执
+    pending_reloads: HashMap<i64, PendingReload>,
 }
 
 impl GlobalState {
@@ -44,13 +59,21 @@ impl GlobalState {
             runtime: Arc::new(Runtime::new()?),
             managers: HashMap::new(),
             shutdown_tokens: HashMap::new(),
+            reload_handles: HashMap::new(),
+            managed_handles: HashSet::new(),
             vnt_apis: HashMap::new(),
             logs: Arc::new(LogManager::new()),
             pending_changes: HashMap::new(),
+            pending_reloads: HashMap::new(),
         })
     }
 
     fn stop(self) {
+        for (_, pending) in self.pending_reloads {
+            pending
+                .responder
+                .respond(Err(anyhow::anyhow!("组网实例已停止")));
+        }
         self.runtime.block_on(async {
             for manager in self.managers.into_values() {
                 manager.lock().await.stop().await;
@@ -199,12 +222,15 @@ fn create_network(
     };
 
     let result = load_config().and_then(|(config, subscription)| {
-        runtime.block_on(RuntimeChangeManager::new_with_shutdown(
-            config,
-            subscription,
-            instance_log,
-            shutdown,
-        ))
+        let is_managed = subscription.is_some();
+        runtime
+            .block_on(RuntimeChangeManager::new_with_shutdown(
+                config,
+                subscription,
+                instance_log,
+                shutdown,
+            ))
+            .map(|manager| (manager, is_managed))
     });
 
     // 只向创建时的全局状态提交实例。
@@ -213,10 +239,14 @@ fn create_network(
         .as_mut()
         .filter(|state| Arc::ptr_eq(&state.runtime, &runtime));
     match result {
-        Ok(mut manager) => {
+        Ok((mut manager, is_managed)) => {
             if let Some(state) = state
                 && state.shutdown_tokens.contains_key(&id)
             {
+                state.reload_handles.insert(id, manager.reload_handle());
+                if is_managed {
+                    state.managed_handles.insert(id);
+                }
                 state
                     .managers
                     .insert(id, Arc::new(tokio::sync::Mutex::new(manager)));
@@ -483,34 +513,91 @@ pub extern "system" fn Java_com_vnt_VntNetwork_nativeNextEvent<'local>(
                 (manager, state.runtime.clone())
             };
             // 同一次持锁内取事件与处理计划，避免两者之间状态变化
-            let (response, pending) = runtime.block_on(async {
+            let (response, pending, pending_reload) = runtime.block_on(async {
                 let mut guard = manager.lock().await;
-                match guard.next_event().await? {
-                    RuntimeEvent::InstanceStopped => Ok::<_, anyhow::Error>((
-                        serde_json::json!({
-                            "event": "instance_stopped",
-                        }),
-                        None,
-                    )),
-                    RuntimeEvent::Changed(change) => {
-                        let plan = guard.inspect_change(&change);
-                        let response = serde_json::json!({
-                            "event": "changed",
-                            "change": {
-                                "config": {
-                                    "network_code": change.config.network_code,
-                                    "device_id": change.config.device_id,
-                                    "device_name": change.config.device_name,
-                                    "ip": change.config.ip.as_ref().map(ToString::to_string),
-                                    "mtu": change.config.mtu,
-                                    "dns": change.config.dns.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                loop {
+                    match guard.next_event().await? {
+                        RuntimeEvent::InstanceStopped => {
+                            break Ok::<_, anyhow::Error>((
+                                serde_json::json!({
+                                    "event": "instance_stopped",
+                                }),
+                                None,
+                                None,
+                            ));
+                        }
+                        RuntimeEvent::Reload(request) => {
+                            let force_device_restart = request.force_device_restart();
+                            let (cfg, responder) = request.into_parts();
+                            match guard.prepare_reload(cfg).await {
+                                Err(error) => {
+                                    responder.respond(Err(error));
+                                }
+                                Ok(prepared) => {
+                                    let has_device = guard.device_mode().has_device();
+                                    let needs_vpn_rebuild = prepared.change_plan.vpn_rebuild
+                                        || (force_device_restart && has_device);
+                                    let needs_instance_rebuild =
+                                        prepared.change_plan.instance_rebuild;
+                                    if prepared.plan.impact == ReloadImpact::None
+                                        && !needs_vpn_rebuild
+                                    {
+                                        let report = guard.finish_reload(prepared, false);
+                                        responder.respond(Ok(report));
+                                    } else {
+                                        let change = prepared.change.clone();
+                                        let response = serde_json::json!({
+                                            "event": "changed",
+                                            "change": {
+                                                "config": {
+                                                    "network_code": change.config.network_code,
+                                                    "device_id": change.config.device_id,
+                                                    "device_name": change.config.device_name,
+                                                    "ip": change.config.ip.as_ref().map(ToString::to_string),
+                                                    "mtu": change.config.mtu,
+                                                    "dns": change.config.dns.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                                                },
+                                                "routes": change.routes,
+                                                "needs_vpn_rebuild": needs_vpn_rebuild,
+                                                "needs_instance_rebuild": needs_instance_rebuild,
+                                                "is_reload": true,
+                                                "reload_impact": prepared.plan.impact,
+                                                "reconnect_fields": prepared.plan.reconnect_fields,
+                                            },
+                                        });
+                                        break Ok((
+                                            response,
+                                            Some(change),
+                                            Some(PendingReload {
+                                                prepared,
+                                                responder,
+                                            }),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        RuntimeEvent::Changed(change) => {
+                            let plan = guard.inspect_change(&change);
+                            let response = serde_json::json!({
+                                "event": "changed",
+                                "change": {
+                                    "config": {
+                                        "network_code": change.config.network_code,
+                                        "device_id": change.config.device_id,
+                                        "device_name": change.config.device_name,
+                                        "ip": change.config.ip.as_ref().map(ToString::to_string),
+                                        "mtu": change.config.mtu,
+                                        "dns": change.config.dns.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                                    },
+                                    "routes": change.routes,
+                                    "needs_vpn_rebuild": plan.vpn_rebuild,
+                                    "needs_instance_rebuild": plan.instance_rebuild,
+                                    "is_reload": false,
                                 },
-                                "routes": change.routes,
-                                "needs_vpn_rebuild": plan.vpn_rebuild,
-                                "needs_instance_rebuild": plan.instance_rebuild,
-                            },
-                        });
-                        Ok((response, Some(*change)))
+                            });
+                            break Ok((response, Some(*change), None));
+                        }
                     }
                 }
             })?;
@@ -519,7 +606,20 @@ pub extern "system" fn Java_com_vnt_VntNetwork_nativeNextEvent<'local>(
                 let state = global_state.as_mut().context("VNT not initialized")?;
                 if state.managers.contains_key(&handle) {
                     state.pending_changes.insert(handle, change);
+                    if let Some(previous) = state.pending_reloads.remove(&handle) {
+                        previous
+                            .responder
+                            .respond(Err(anyhow::anyhow!("重载请求已被新快照覆盖")));
+                    }
+                    if let Some(reload) = pending_reload {
+                        state.pending_reloads.insert(handle, reload);
+                    }
                 } else {
+                    if let Some(reload) = pending_reload {
+                        reload
+                            .responder
+                            .respond(Err(anyhow::anyhow!("组网实例已停止")));
+                    }
                     return Ok(serde_json::json!({"event": "instance_stopped"}).to_string());
                 }
             }
@@ -543,7 +643,7 @@ pub extern "system" fn Java_com_vnt_VntNetwork_nativeNextEvent<'local>(
 /// 未携带 fd 时网卡相关变更无法应用（返回 need_fd/rebuild，提示宿主忽略
 /// 了 nextEvent 携带的标志，应改用携带 fd 的入口）。
 fn apply_pending_change(handle: jlong, tun_fd: Option<TunFd>) -> anyhow::Result<String> {
-    let (manager, runtime, change) = {
+    let (manager, runtime, change, pending_reload) = {
         let mut global_state = GLOBAL_STATE.lock();
         let state = global_state.as_mut().context("VNT not initialized")?;
         let manager = state
@@ -555,43 +655,100 @@ fn apply_pending_change(handle: jlong, tun_fd: Option<TunFd>) -> anyhow::Result<
             .pending_changes
             .remove(&handle)
             .context("没有待应用的运行期变更，请先调用 nextEvent")?;
-        (manager, state.runtime.clone(), change)
+        let pending_reload = state.pending_reloads.remove(&handle);
+        (manager, state.runtime.clone(), change, pending_reload)
     };
 
+    #[cfg(unix)]
+    let has_fd = tun_fd.is_some();
+    #[cfg(not(unix))]
+    let has_fd = false;
     #[cfg(not(unix))]
     let _ = tun_fd;
-    #[cfg(unix)]
-    let outcome = runtime.block_on(async {
+
+    let (outcome, report_or_alive) = runtime.block_on(async {
         let mut guard = manager.lock().await;
-        guard.apply_change_fd(&change, tun_fd).await
-    });
-    #[cfg(not(unix))]
-    let outcome = runtime.block_on(async {
-        let mut guard = manager.lock().await;
-        guard.apply_change(&change).await
-    });
-    match outcome? {
-        ChangeOutcome::Applied => {}
-        // 宿主未按 nextEvent 的标志提供新 fd：需要先重建 VPN 接口
-        ChangeOutcome::Rebuild => {
-            return Ok(serde_json::json!({
-                "action": "rebuild",
-                "config_ip": change.config.ip.as_ref().map(ToString::to_string),
-            })
-            .to_string());
+        #[cfg(unix)]
+        let outcome = guard.apply_change_fd(&change, tun_fd).await;
+        #[cfg(not(unix))]
+        let outcome = guard.apply_change(&change).await;
+        match outcome {
+            Ok(ChangeOutcome::Applied) => {
+                let report = pending_reload.map(|pending| {
+                    let report = guard.finish_reload(pending.prepared, has_fd);
+                    (pending.responder, report)
+                });
+                (Ok(ChangeOutcome::Applied), (report, None, guard.api().is_some()))
+            }
+            Ok(other) => (Ok(other), (None, pending_reload, guard.api().is_some())),
+            Err(error) => (Err(error), (None, pending_reload, guard.api().is_some())),
         }
-        ChangeOutcome::NeedFd(error) => {
-            return Ok(serde_json::json!({
+    });
+
+    match outcome {
+        Ok(ChangeOutcome::Applied) => {
+            if let (Some((responder, report)), _, _) = report_or_alive {
+                responder.respond(Ok(report));
+            }
+            Ok(serde_json::json!({
+                "action": "applied",
+            })
+            .to_string())
+        }
+        // 宿主未按 nextEvent 的标志提供新 fd：保留快照与重载上下文供携带 fd 重试
+        Ok(ChangeOutcome::Rebuild) => {
+            let config_ip = change.config.ip.as_ref().map(ToString::to_string);
+            restore_pending_change(handle, change, report_or_alive.1);
+            Ok(serde_json::json!({
+                "action": "rebuild",
+                "config_ip": config_ip,
+            })
+            .to_string())
+        }
+        Ok(ChangeOutcome::NeedFd(error)) => {
+            restore_pending_change(handle, change, report_or_alive.1);
+            Ok(serde_json::json!({
                 "action": "need_fd",
                 "error": error,
             })
-            .to_string());
+            .to_string())
+        }
+        Err(error) => {
+            if let (_, Some(pending), instance_alive) = report_or_alive {
+                let message = format!("{error:#}");
+                pending.responder.respond(Err(anyhow::anyhow!(message.clone())));
+                return Ok(serde_json::json!({
+                    "action": "failed",
+                    "error": message,
+                    "instance_alive": instance_alive,
+                })
+                .to_string());
+            }
+            Err(error)
         }
     }
-    Ok(serde_json::json!({
-        "action": "applied",
-    })
-    .to_string())
+}
+
+fn restore_pending_change(
+    handle: jlong,
+    change: RuntimeChange,
+    pending_reload: Option<PendingReload>,
+) {
+    let mut global_state = GLOBAL_STATE.lock();
+    if let Some(state) = global_state.as_mut()
+        && state.managers.contains_key(&handle)
+    {
+        state.pending_changes.insert(handle, change);
+        if let Some(pending) = pending_reload {
+            state.pending_reloads.insert(handle, pending);
+        }
+        return;
+    }
+    if let Some(pending) = pending_reload {
+        pending
+            .responder
+            .respond(Err(anyhow::anyhow!("组网实例已停止")));
+    }
 }
 
 fn runtime_change_result(env: &mut JNIEnv, result: anyhow::Result<String>) -> jstring {
@@ -685,6 +842,139 @@ pub extern "system" fn Java_com_vnt_VntNetwork_nativeApplyRuntimeChangeFd<'local
         // when the handle or pending snapshot is no longer available.
         let tun_fd = unsafe { take_tun_fd(tun_fd) };
         runtime_change_result(&mut env, apply_pending_change(handle, tun_fd))
+    })
+}
+
+/// 预判将新配置 JSON 应用到当前运行中实例所需的影响级别（不争夺 manager 锁，
+/// 也不修改任何运行态）。
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_vnt_VntNetwork_nativeInspectReload<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    config_json: JString<'local>,
+) -> jstring {
+    jni_guard!(env, std::ptr::null_mut(), {
+        let result: anyhow::Result<String> = (|| {
+            let config_str: String = env.get_string(&config_json)?.into();
+            let (api, is_managed) = {
+                let global_state = GLOBAL_STATE.lock();
+                let state = global_state.as_ref().context("VNT not initialized")?;
+                let api = state
+                    .vnt_apis
+                    .get(&handle)
+                    .context("Invalid API handle")?
+                    .clone();
+                let is_managed = state.managed_handles.contains(&handle);
+                (api, is_managed)
+            };
+            let running_core = api.get_config().context("组网实例未启动")?;
+            let runtime_policy_mode = api.runtime_policy_mode();
+            let mut new_core = parse_config_from_json(&config_str, is_managed)?;
+            new_core.normalize()?;
+            if is_managed {
+                new_core.network_code = running_core.network_code.clone();
+                new_core.device_id = running_core.device_id.clone();
+                new_core.device_name = running_core.device_name.clone();
+                new_core.ip = running_core.ip;
+                new_core.managed = running_core.managed.clone();
+                if new_core.server_addr.is_empty() {
+                    new_core.server_addr = running_core.server_addr.clone();
+                }
+            }
+            let plan = inspect_reload_configs(
+                &running_core,
+                &new_core,
+                running_core.device_mode.has_device(),
+                runtime_policy_mode,
+            );
+            Ok(serde_json::to_string(&plan)?)
+        })();
+        match result {
+            Ok(value) => env
+                .new_string(value)
+                .map(|value| value.into_raw())
+                .unwrap_or_default(),
+            Err(error) => {
+                let _ = env.throw(format!("Failed to inspect reload: {error:#}"));
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// 触发运行中实例的本地配置热重载：通过 ReloadHandle 唤醒阻塞中的 nextEvent 线程，
+/// 由事件循环按影响分级原地热更新、重建 VPN 接口或进程内重建组网实例。
+///
+/// `force_vpn_rebuild` 用于宿主侧参数（如 Android VPN DNS / 路由模式）要求强制重建
+/// TUN 接口的场景。返回 `ReloadReport` JSON。
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_vnt_VntNetwork_nativeReload<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    config_json: JString<'local>,
+    force_vpn_rebuild: jboolean,
+) -> jstring {
+    jni_guard!(env, std::ptr::null_mut(), {
+        let result: anyhow::Result<String> = (|| {
+            let config_str: String = env.get_string(&config_json)?.into();
+            let (reload_handle, runtime, is_managed) = {
+                let global_state = GLOBAL_STATE.lock();
+                let state = global_state.as_ref().context("VNT not initialized")?;
+                let reload_handle = state
+                    .reload_handles
+                    .get(&handle)
+                    .context("Invalid handle")?
+                    .clone();
+                let is_managed = state.managed_handles.contains(&handle);
+                (reload_handle, state.runtime.clone(), is_managed)
+            };
+            let config = parse_config_from_json(&config_str, is_managed)?;
+            let report = runtime.block_on(
+                reload_handle.reload_with_device_restart(config, force_vpn_rebuild != 0),
+            )?;
+            Ok(serde_json::to_string(&report)?)
+        })();
+        match result {
+            Ok(value) => env
+                .new_string(value)
+                .map(|value| value.into_raw())
+                .unwrap_or_default(),
+            Err(error) => {
+                let _ = env.throw(format!("Failed to reload config: {error:#}"));
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// 宿主在准备新 VPN 接口或路由计划阶段失败时调用，立即向等待中的 nativeReload 回执错误，
+/// 避免重载调用方阻塞并保持当前运行中实例不受影响。
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_vnt_VntNetwork_nativeAbortPendingReload<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    reason: JString<'local>,
+) {
+    jni_guard!(env, (), {
+        let message = env
+            .get_string(&reason)
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "宿主未能完成重载准备".to_string());
+        let pending = {
+            let mut global_state = GLOBAL_STATE.lock();
+            if let Some(state) = global_state.as_mut() {
+                state.pending_changes.remove(&handle);
+                state.pending_reloads.remove(&handle)
+            } else {
+                None
+            }
+        };
+        if let Some(pending) = pending {
+            pending.responder.respond(Err(anyhow::anyhow!(message)));
+        }
     })
 }
 
@@ -785,8 +1075,15 @@ pub extern "system" fn Java_com_vnt_VntNetwork_nativeStop(
                 if let Some(shutdown) = state.shutdown_tokens.remove(&handle) {
                     shutdown.cancel();
                 }
+                state.reload_handles.remove(&handle);
+                state.managed_handles.remove(&handle);
                 state.vnt_apis.remove(&handle);
                 state.pending_changes.remove(&handle);
+                if let Some(pending) = state.pending_reloads.remove(&handle) {
+                    pending
+                        .responder
+                        .respond(Err(anyhow::anyhow!("组网实例已停止")));
+                }
                 state.logs.remove(&handle.to_string());
                 (manager, state.runtime.clone())
             };

@@ -10,9 +10,10 @@ const fakeDependencies = {
     export const api = {};
     export const getConfig = (...args) => api.getConfig(...args);
     export const getLanOptions = async () => ({ interfaces: [], devices: [] });
-    export const getInstanceInfo = async () => null;
+    export const getInstanceInfo = (...args) => api.getInstanceInfo ? api.getInstanceInfo(...args) : Promise.resolve(null);
     export const getPeers = async () => [];
     export const previewSubscription = (...args) => api.previewSubscription(...args);
+    export const reloadVntApi = (...args) => api.reloadVntApi ? api.reloadVntApi(...args) : Promise.resolve({ mode: "hot_reloaded", message: "热重载成功" });
     export const saveConfig = (...args) => api.saveConfig(...args);
   `,
   "virtual:editor-ui": `
@@ -181,4 +182,26 @@ test("a save finishing after a switch does not close the new editor", async (t) 
   assert.deepEqual(events, ["saved"]);
   assert.equal(state.formData.value.network_code, "b");
   assert.equal(state.canEdit.value, true);
+});
+
+test("save and reload calls reloadVntApi when the instance is running", async (t) => {
+  const reloads = [];
+  api.getInstanceInfo = async () => ({ status: "running", ip: "10.10.0.2", prefix_len: 24 });
+  api.reloadVntApi = async (name) => {
+    reloads.push(name);
+    return { mode: "hot_reloaded", message: "热重载成功" };
+  };
+  t.after(() => {
+    api.getInstanceInfo = null;
+    api.reloadVntApi = null;
+  });
+  const { state, reads, writes, events } = openEditor(t);
+  reads[0].resolve(config("a"));
+  await nextTick();
+  await nextTick();
+  assert.equal(state.isInstanceRunning.value, true);
+  await state.handleSave(true);
+  assert.deepEqual(writes, [["a.toml", config("a")]]);
+  assert.deepEqual(reloads, ["a.toml"]);
+  assert.deepEqual(events, ["close", "saved"]);
 });

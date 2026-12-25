@@ -29,6 +29,7 @@ use crate::context::config::Config;
 #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
 use crate::context::config::DeviceMode;
 use crate::context::{NetworkAddr, NetworkRoute};
+use crate::dns_router::RoutePolicyMode;
 use crate::event_script::EventScriptType;
 use crate::network_info::RuntimeChange;
 use crate::runtime_config::RuntimePolicy;
@@ -39,18 +40,131 @@ use crate::tunnel_core::server::connection_manager::{
 };
 use crate::tunnel_core::server::transport::config::ProtocolAddress;
 use anyhow::{Context, bail};
+use serde::{Deserialize, Serialize};
+
+/// 配置重载影响级别（按对现有连接的最小影响自动分级）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReloadImpact {
+    #[default]
+    None,
+    /// 原地热加载：不断开服务端连接、不中断 P2P、不重建虚拟网卡
+    Hot,
+    /// 仅重启虚拟网卡任务：服务端与 P2P 进程保持不断
+    DeviceRestart,
+    /// 需要进程内重建组网实例（会重新建立 VNT 连接，但不退出进程）
+    Reconnect,
+}
+
+/// 一次本地配置重载的预判结果。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadPlan {
+    pub impact: ReloadImpact,
+    /// 当 `impact == ReloadImpact::Reconnect` 时，列出触发重建连接的具体配置字段名
+    pub reconnect_fields: Vec<String>,
+    /// 本次涉及的变更类别（`routes` / `dns` / `policy` / `server` / `device` / `instance`）
+    pub changed_categories: Vec<String>,
+}
+
+/// 比较当前运行配置与目标配置，给出最小代价的重载计划。
+pub fn inspect_reload_configs(
+    current: &Config,
+    target: &Config,
+    has_device: bool,
+    runtime_policy_mode: Option<RoutePolicyMode>,
+) -> ReloadPlan {
+    let reconnect_fields = instance_rebuild_fields(current, target);
+    if !reconnect_fields.is_empty() {
+        return ReloadPlan {
+            impact: ReloadImpact::Reconnect,
+            reconnect_fields,
+            changed_categories: vec!["instance".to_string()],
+        };
+    }
+
+    let mut changed_categories = Vec::new();
+    let route_mode_diverged = has_device && runtime_policy_mode != target.route_policy;
+    if current.input != target.input
+        || current.direct_route != target.direct_route
+        || current.route_policy != target.route_policy
+        || route_mode_diverged
+        || current.lan_policies != target.lan_policies
+        || current.lan_proxy_ifaces != target.lan_proxy_ifaces
+        || current.geoip_url != target.geoip_url
+        || current.geoip_update_interval_hours != target.geoip_update_interval_hours
+    {
+        changed_categories.push("routes".to_string());
+    }
+    if current.dns != target.dns
+        || current.domestic_dns != target.domestic_dns
+        || current.overseas_dns != target.overseas_dns
+        || current.dns_listen != target.dns_listen
+        || current.direct_domains != target.direct_domains
+        || current.overseas_domains != target.overseas_domains
+    {
+        changed_categories.push("dns".to_string());
+    }
+    if non_lan_policy_fields_differ(current, target) {
+        changed_categories.push("policy".to_string());
+    }
+    if server_fields_differ(current, target) {
+        changed_categories.push("server".to_string());
+    }
+    if current.ip != target.ip
+        || current.mtu != target.mtu
+        || current.tun_name != target.tun_name
+    {
+        changed_categories.push("device".to_string());
+    }
+
+    let device_restart = needs_device_restart_configs(current, target, has_device);
+    let impact = if device_restart {
+        ReloadImpact::DeviceRestart
+    } else if !changed_categories.is_empty() {
+        ReloadImpact::Hot
+    } else {
+        ReloadImpact::None
+    };
+
+    ReloadPlan {
+        impact,
+        reconnect_fields: Vec::new(),
+        changed_categories,
+    }
+}
 
 impl NetworkManager {
+    /// 预判将目标配置应用到当前实例所需的重载级别与涉及字段。
+    pub fn inspect_reload(&self, target: &Config) -> ReloadPlan {
+        inspect_reload_configs(
+            &self.config,
+            target,
+            self.device_mode().has_device(),
+            self.current_policy_mode(),
+        )
+    }
+
+    /// 预演应用 `target` 配置后收敛出的完整有效入站路由表（不修改当前运行态）。
+    pub fn preview_routes(&self, target: &Config) -> Vec<crate::nat::NetInput> {
+        self.app_state
+            .subnet_route
+            .preview_routes(&target.input, target.auto_sync_subnet)
+    }
+
     /// 判断一次运行期快照是否包含需要改动网络的字段：虚拟 IP/网段
     /// （`config.ip`）相对当前注册地址变化，配置的入站路由表（`input`）
     /// 变化，或入站路由快照相对已应用路由变化。仅身份等非路由字段变化
     /// 时返回 false，调用方可以整体跳过应用。
     pub fn needs_network_change(&self, change: &RuntimeChange) -> bool {
         let (_, address) = self.runtime_address(change.config.ip);
+        let route_mode_diverged = self.device_mode().has_device()
+            && self.route_controller.current_policy_mode() != change.config.route_policy;
         let structural_change = address.is_some()
+            || self.routes_dirty_from_policy
             || change.config.input != self.config.input
             || change.config.direct_route != self.config.direct_route
             || change.config.route_policy != self.config.route_policy
+            || route_mode_diverged
             || change.config.domestic_dns != self.config.domestic_dns
             || change.config.overseas_dns != self.config.overseas_dns
             || change.config.dns_listen != self.config.dns_listen
@@ -122,26 +236,7 @@ impl NetworkManager {
     /// [`NetworkManager::restart_device`]——其内部会按快照重新应用虚拟
     /// 地址与路由，覆盖 apply_network_change 的结果。
     pub fn needs_device_restart(&self, change: &RuntimeChange) -> bool {
-        // 需要重建虚拟网卡任务的字段随平台热更新能力变化：
-        // - Windows/Linux/FreeBSD：MTU 与网卡名均可热变更，仅“恢复默认
-        //   名”（tun_name 置空）无法热应用，需要重建；
-        // - macOS 等桌面平台：不支持热改名，网卡名变化需要重建；
-        // - 移动平台：MTU 与网卡名都由宿主 VPN 接口决定，都需重建
-        #[cfg(any(windows, target_os = "linux", target_os = "freebsd"))]
-        {
-            change.config.tun_name.is_none() && self.config.tun_name.is_some()
-        }
-        #[cfg(all(
-            not(any(windows, target_os = "linux", target_os = "freebsd")),
-            not(any(target_os = "android", target_os = "ios", target_os = "tvos"))
-        ))]
-        {
-            self.config.tun_name != change.config.tun_name
-        }
-        #[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
-        {
-            device_restart_fields_differ(&self.config, &change.config)
-        }
+        needs_device_restart_configs(&self.config, &change.config, self.device_mode().has_device())
     }
 
     /// 热应用策略类配置：turn/punch_model/peer_address/compress/rtx/fec/
@@ -180,6 +275,7 @@ impl NetworkManager {
             relay_subnets.clone(),
             relay_subnets,
         );
+        let auto_sync_turned_off = self.config.auto_sync_subnet && !change.config.auto_sync_subnet;
         self.runtime_policy.store(policy);
         self.config.turn = change.config.turn.clone();
         self.config.punch_model = change.config.punch_model.clone();
@@ -198,6 +294,13 @@ impl NetworkManager {
         self.config.allow_wireguard = change.config.allow_wireguard;
         self.config.udp_stun = change.config.udp_stun.clone();
         self.config.tcp_stun = change.config.tcp_stun.clone();
+        if auto_sync_turned_off {
+            self.app_state
+                .subnet_route
+                .set_automatic_routes(Vec::new());
+            self.app_state.subnet_route.set_gossip_routes(Vec::new());
+            self.routes_dirty_from_policy = true;
+        }
         true
     }
 
@@ -259,7 +362,7 @@ impl NetworkManager {
         if change.config.tun_name != self.config.tun_name {
             self.config.tun_name = change.config.tun_name.clone();
         }
-        self.commit_runtime_snapshot(change);
+        let effective_routes = self.commit_runtime_snapshot(change);
         if let Some(address) = desired {
             // 网关是注册时确定的虚拟网络属性，不随快照重算，沿用当前注册值
             let gateway = previous.and_then(|network| network.gateway);
@@ -282,7 +385,7 @@ impl NetworkManager {
             let virtual_network = self.app_state.network.network();
             self.route_controller
                 .apply_snapshot(crate::core::route_controller::RouteApplyConfig {
-                    tunnel_routes: change.routes.clone(),
+                    tunnel_routes: effective_routes,
                     direct_rules: change.config.direct_route.clone(),
                     dns_servers: change.config.dns.clone(),
                     route_policy: change.config.route_policy,
@@ -620,7 +723,7 @@ impl NetworkManager {
         }
         let (_, address) = self.runtime_address(change.config.ip);
         address.is_some()
-            || (change.config.mtu.is_some() && change.config.mtu != self.config.mtu)
+            || change.config.mtu.unwrap_or(DEFAULT_MTU) != self.config.mtu.unwrap_or(DEFAULT_MTU)
             || change.config.tun_name != self.config.tun_name
             || change.config.dns != self.config.dns
             || normalized_routes(self.app_state.subnet_route.applied_routes())
@@ -655,18 +758,25 @@ impl NetworkManager {
         (desired, address)
     }
 
-    /// 提交路由与 DNS 快照，供桌面和移动平台共用。
-    fn commit_runtime_snapshot(&mut self, change: &RuntimeChange) {
-        self.app_state
-            .subnet_route
-            .apply_routes(change.routes.clone());
-        if change.config.ip != self.config.ip || change.config.input != self.config.input {
+    /// 提交路由与 DNS 快照，供桌面和移动平台共用，并返回同步收敛后的完整路由集合。
+    fn commit_runtime_snapshot(&mut self, change: &RuntimeChange) -> Vec<crate::nat::NetInput> {
+        let input_changed = change.config.input != self.config.input;
+        if change.config.ip != self.config.ip || input_changed {
             self.config.ip = change.config.ip;
             self.config.input = change.config.input.clone();
             self.app_state
                 .subnet_route
                 .set_route_table(change.config.input.clone());
         }
+        let routes_dirty = std::mem::take(&mut self.routes_dirty_from_policy);
+        let effective_routes = if input_changed || routes_dirty {
+            self.app_state.subnet_route.all_route()
+        } else {
+            change.routes.clone()
+        };
+        self.app_state
+            .subnet_route
+            .apply_routes(effective_routes.clone());
         self.config.dns = change.config.dns.clone();
         self.config.route_policy = change.config.route_policy;
         self.config.domestic_dns = change.config.domestic_dns.clone();
@@ -679,6 +789,7 @@ impl NetworkManager {
         self.config.direct_route = change.config.direct_route.clone();
         self.config.geoip_url = change.config.geoip_url.clone();
         self.config.geoip_update_interval_hours = change.config.geoip_update_interval_hours;
+        effective_routes
     }
 
     pub(crate) fn publish_runtime_config(&self) {
@@ -704,10 +815,9 @@ fn server_fields_differ(current: &Config, target: &Config) -> bool {
     current.server_addr != target.server_addr
 }
 
-/// 策略类字段差分：可通过 apply_policy_change 热应用的字段集合。
-fn policy_fields_differ(current: &Config, target: &Config) -> bool {
-    current.lan_policies != target.lan_policies
-        || current.turn != target.turn
+/// 策略类字段差分（不含 lan_policies）。
+fn non_lan_policy_fields_differ(current: &Config, target: &Config) -> bool {
+    current.turn != target.turn
         || current.punch_model != target.punch_model
         || current.peer_address != target.peer_address
         || current.compress != target.compress
@@ -720,28 +830,96 @@ fn policy_fields_differ(current: &Config, target: &Config) -> bool {
         || current.auto_sync_subnet != target.auto_sync_subnet
         || current.allow_port_mapping != target.allow_port_mapping
         || current.allow_reverse_proxy != target.allow_reverse_proxy
-        || current.allow_ikev2 != target.allow_ikev2
-        || current.allow_wireguard != target.allow_wireguard
         || current.udp_stun != target.udp_stun
         || current.tcp_stun != target.tcp_stun
 }
 
-/// 重建实例字段差分：没有运行期应用路径、必须重建 NetworkManager 的字段集合。
+/// 策略类字段差分：可通过 apply_policy_change 热应用的字段集合。
+fn policy_fields_differ(current: &Config, target: &Config) -> bool {
+    current.lan_policies != target.lan_policies || non_lan_policy_fields_differ(current, target)
+}
+
+/// 列出必须重建 NetworkManager（重连）才能完整生效的变更字段名。
+fn instance_rebuild_fields(current: &Config, target: &Config) -> Vec<String> {
+    let mut fields = Vec::new();
+    if current.password != target.password {
+        fields.push("password".to_string());
+    }
+    if current.cert_mode != target.cert_mode {
+        fields.push("cert_mode".to_string());
+    }
+    if current.network_code != target.network_code {
+        fields.push("network_code".to_string());
+    }
+    if current.device_id != target.device_id {
+        fields.push("device_id".to_string());
+    }
+    if current.device_name != target.device_name {
+        fields.push("device_name".to_string());
+    }
+    if current.managed != target.managed {
+        fields.push("subscription".to_string());
+    }
+    if current.outbound_interface != target.outbound_interface {
+        fields.push("outbound_interface".to_string());
+    }
+    if current.tunnel_addr != target.tunnel_addr {
+        fields.push("tunnel_addr".to_string());
+    }
+    if current.tunnel_port != target.tunnel_port {
+        fields.push("tunnel_port".to_string());
+    }
+    if current.device_mode != target.device_mode {
+        fields.push("device_mode".to_string());
+    }
+    if current.port_mapping != target.port_mapping {
+        fields.push("port_mapping".to_string());
+    }
+    if current.subnet_mapping != target.subnet_mapping {
+        fields.push("subnet_mapping".to_string());
+    }
+    if current.output != target.output {
+        fields.push("output".to_string());
+    }
+    if current.event_script != target.event_script {
+        fields.push("event_script".to_string());
+    }
+    if current.allow_ikev2 != target.allow_ikev2 {
+        fields.push("allow_ikev2".to_string());
+    }
+    if current.allow_wireguard != target.allow_wireguard {
+        fields.push("allow_wireguard".to_string());
+    }
+    fields
+}
+
+/// 重建实例字段差分：没有运行期完整热应用路径、必须重建 NetworkManager 的字段集合。
 fn instance_rebuild_fields_differ(current: &Config, target: &Config) -> bool {
-    current.password != target.password
-        || current.cert_mode != target.cert_mode
-        || current.network_code != target.network_code
-        || current.device_id != target.device_id
-        || current.device_name != target.device_name
-        || current.managed != target.managed
-        || current.outbound_interface != target.outbound_interface
-        || current.tunnel_addr != target.tunnel_addr
-        || current.tunnel_port != target.tunnel_port
-        || current.device_mode != target.device_mode
-        || current.port_mapping != target.port_mapping
-        || current.subnet_mapping != target.subnet_mapping
-        || current.output != target.output
-        || current.event_script != target.event_script
+    !instance_rebuild_fields(current, target).is_empty()
+}
+
+/// 判断是否需要重启虚拟网卡任务（按平台热更新能力区分）。
+fn needs_device_restart_configs(current: &Config, target: &Config, has_device: bool) -> bool {
+    if !has_device {
+        return false;
+    }
+    #[cfg(any(windows, target_os = "linux", target_os = "freebsd"))]
+    {
+        target.tun_name.is_none() && current.tun_name.is_some()
+    }
+    #[cfg(all(
+        not(any(windows, target_os = "linux", target_os = "freebsd")),
+        not(any(target_os = "android", target_os = "ios", target_os = "tvos"))
+    ))]
+    {
+        current.tun_name != target.tun_name
+    }
+    #[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
+    {
+        device_restart_fields_differ(current, target)
+            || current.ip != target.ip
+            || current.input != target.input
+    }
 }
 
 /// 设备重建字段差分：重启虚拟网卡任务（或宿主重建 fd 接口）才能生效的
@@ -909,5 +1087,141 @@ mod tests {
         let mut target = current.clone();
         target.no_punch = true;
         assert!(!device_restart_fields_differ(&current, &target));
+    }
+
+    #[test]
+    fn reload_plan_classifies_hot_vs_reconnect_fields() {
+        let base = Config {
+            network_code: "net".into(),
+            device_id: "dev".into(),
+            ip: Some("10.26.0.2/24".parse().unwrap()),
+            ..Config::default()
+        };
+
+        // 路由与定向策略变更走无感热更新
+        let mut route_target = base.clone();
+        route_target
+            .input
+            .push("192.168.10.0/24,10.26.0.3".parse().unwrap());
+        route_target
+            .lan_policies
+            .push("192.168.1.0/24 smart 10.26.0.3".into());
+        let plan = inspect_reload_configs(&base, &route_target, true, None);
+        assert_eq!(plan.impact, ReloadImpact::Hot);
+        assert!(plan.reconnect_fields.is_empty());
+        assert!(plan.changed_categories.contains(&"routes".to_string()));
+
+        // 运行期手动切换过策略模式，即使配置文本相同也会识别出路由差异
+        let plan = inspect_reload_configs(
+            &base,
+            &base,
+            true,
+            Some(crate::dns_router::RoutePolicyMode::Lan),
+        );
+        assert_eq!(plan.impact, ReloadImpact::Hot);
+        assert!(plan.changed_categories.contains(&"routes".to_string()));
+
+        // allow_ikev2 / allow_wireguard / password 变更归入重建连接并列出字段名
+        let mut reconnect_target = base.clone();
+        reconnect_target.allow_ikev2 = true;
+        reconnect_target.password = Some("secret".into());
+        let plan = inspect_reload_configs(&base, &reconnect_target, true, None);
+        assert_eq!(plan.impact, ReloadImpact::Reconnect);
+        assert!(plan.reconnect_fields.contains(&"allow_ikev2".to_string()));
+        assert!(plan.reconnect_fields.contains(&"password".to_string()));
+    }
+
+    #[tokio::test]
+    async fn input_route_hot_reload_commits_synchronously_in_one_pass() {
+        let owner = crate::utils::task_control::TaskGroupManager::new();
+        let (group, _guard) = owner.create_task().unwrap();
+        let (routes, _receiver) = tokio::sync::watch::channel(Vec::new());
+        let mut manager = NetworkManager::create_network(
+            Box::new(Config {
+                network_code: "sync-input-reload".into(),
+                device_id: "sync-input-reload".into(),
+                device_mode: crate::context::config::DeviceMode::No,
+                ip: Some("10.26.0.2/24".parse().unwrap()),
+                tunnel_addr: vec!["127.0.0.1:0".parse().unwrap()],
+                no_punch: true,
+                ..Config::default()
+            }),
+            group,
+            std::sync::Arc::new(crate::log_manager::InstanceLog::new("sync-input-reload")),
+            routes,
+        )
+        .await
+        .unwrap();
+
+        let new_route: crate::nat::NetInput = "192.168.50.0/24,10.26.0.10".parse().unwrap();
+        let mut next = (*manager.config).clone();
+        next.input.push(new_route.clone());
+        // 模拟调用方传入变更前的旧 routes 快照
+        let change = RuntimeChange {
+            config: next,
+            routes: Vec::new(),
+        };
+        manager.apply_network_change(&change).await.unwrap();
+        // 必须一步同步生效，不等第二次异步事件
+        assert_eq!(manager.app_state.subnet_route.applied_routes(), vec![new_route]);
+        assert_eq!(
+            manager
+                .app_state
+                .subnet_route
+                .route(&"192.168.50.1".parse().unwrap()),
+            Some("10.26.0.10".parse().unwrap())
+        );
+        manager.stop().await;
+    }
+
+    #[tokio::test]
+    async fn disabling_auto_sync_subnet_clears_learned_routes() {
+        let owner = crate::utils::task_control::TaskGroupManager::new();
+        let (group, _guard) = owner.create_task().unwrap();
+        let (routes, _receiver) = tokio::sync::watch::channel(Vec::new());
+        let mut manager = NetworkManager::create_network(
+            Box::new(Config {
+                network_code: "auto-sync-off-reload".into(),
+                device_id: "auto-sync-off-reload".into(),
+                device_mode: crate::context::config::DeviceMode::No,
+                ip: Some("10.26.0.2/24".parse().unwrap()),
+                tunnel_addr: vec!["127.0.0.1:0".parse().unwrap()],
+                no_punch: true,
+                auto_sync_subnet: true,
+                ..Config::default()
+            }),
+            group,
+            std::sync::Arc::new(crate::log_manager::InstanceLog::new("auto-sync-off-reload")),
+            routes,
+        )
+        .await
+        .unwrap();
+
+        let learned: crate::nat::NetInput = "172.16.8.0/24,10.26.0.9".parse().unwrap();
+        manager
+            .app_state
+            .subnet_route
+            .set_automatic_routes(vec![learned.clone()]);
+        manager
+            .app_state
+            .subnet_route
+            .apply_routes(vec![learned.clone()]);
+        assert_eq!(
+            manager.app_state.subnet_route.applied_routes(),
+            vec![learned.clone()]
+        );
+
+        let mut next = (*manager.config).clone();
+        next.auto_sync_subnet = false;
+        let change = RuntimeChange {
+            config: next,
+            routes: vec![learned],
+        };
+        assert!(manager.apply_policy_change(&change));
+        assert!(manager.needs_network_change(&change));
+        manager.apply_network_change(&change).await.unwrap();
+        assert!(manager.app_state.subnet_route.applied_routes().is_empty());
+        assert!(manager.app_state.subnet_route.automatic_routes().is_empty());
+        manager.stop().await;
     }
 }

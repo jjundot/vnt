@@ -129,6 +129,31 @@ impl SubnetExternalRoute {
     pub fn all_route(&self) -> Vec<NetInput> {
         self.route_table.lock().effective_routes.clone()
     }
+    /// 纯读预演：计算替换为新 `static_routes` 且按 `auto_sync_subnet` 保留或清空
+    /// 自动学习路由后的完整有效路由表，不修改当前运行态。
+    pub fn preview_routes(
+        &self,
+        static_routes: &[NetInput],
+        auto_sync_subnet: bool,
+    ) -> Vec<NetInput> {
+        let tables = self.route_table.lock();
+        let mut temp = SubnetRouteTables {
+            static_routes: static_routes.to_vec(),
+            automatic_routes: if auto_sync_subnet {
+                tables.automatic_routes.clone()
+            } else {
+                Vec::new()
+            },
+            gossip_routes: if auto_sync_subnet {
+                tables.gossip_routes.clone()
+            } else {
+                Vec::new()
+            },
+            effective_routes: Vec::new(),
+        };
+        rebuild_routes(&mut temp);
+        temp.effective_routes
+    }
     /// 当前已应用到转发面的完整路由快照（`apply_routes` 提交的值）。
     pub fn applied_routes(&self) -> Vec<NetInput> {
         self.applied_routes.load_full().as_ref().clone()

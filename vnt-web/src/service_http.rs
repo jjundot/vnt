@@ -32,12 +32,16 @@ use vnt_core::api::VntApi;
 use vnt_core::context::config::{
     Config as CoreConfig, DeviceMode, PeerAddress, PunchRule, TurnRule, VirtualIp,
 };
-use vnt_core::core::{DEFAULT_MTU, RouteControlStatus};
+use vnt_core::core::{
+    DEFAULT_MTU, ReloadImpact, RouteControlStatus, inspect_reload_configs,
+};
 use vnt_core::geoip::GeoIpStatus;
 use vnt_core::log_manager::{LogEntry, LogManager};
 use vnt_core::managed_config::Subscription;
 use vnt_core::nat::{DirectRouteRule, NetInput, SubnetMapping};
-use vnt_core::network_info::{ChangeOutcome, RuntimeChangeManager, RuntimeEvent};
+use vnt_core::network_info::{
+    ChangeOutcome, ReloadHandle, ReloadMode, RuntimeChangeManager, RuntimeEvent,
+};
 use vnt_core::port_mapping::PortMapping;
 use vnt_core::tls::verifier::CertValidationMode;
 use vnt_core::tunnel_core::server::transport::config::ProtocolAddress;
@@ -100,6 +104,7 @@ struct InstanceState {
     config_text: Option<String>,
     managed_identity: Option<(String, String)>,
     reverse_proxy_control: Option<tokio::sync::watch::Sender<bool>>,
+    reload_handle: Option<ReloadHandle>,
     saved_reverse_proxy: Option<bool>,
 }
 
@@ -132,6 +137,7 @@ impl HttpAppState {
             control.send_replace(allowed);
         }
         instance.reverse_proxy_control = Some(control);
+        instance.reload_handle = Some(manager.reload_handle());
         instance.managed_identity = manager.managed_identity();
         inner.runtime_managers.insert(
             file_name.to_string(),
@@ -198,6 +204,7 @@ impl HttpAppState {
         inst.stopping_startup = false;
         inst.config_text = None;
         inst.reverse_proxy_control = None;
+        inst.reload_handle = None;
         inst.saved_reverse_proxy = None;
         inst.start_config = None;
         inst.local_config = None;
@@ -221,6 +228,7 @@ impl HttpAppState {
         inst.status = VntStatus::Stopped;
         inst.config_text = None;
         inst.reverse_proxy_control = None;
+        inst.reload_handle = None;
         inst.saved_reverse_proxy = None;
         inst.runtime_stopped.cancel();
         inst.start_config = None;
@@ -958,6 +966,10 @@ struct HttpAppInfo {
     route_control: RouteControlStatus,
     /// 启动后配置文件是否发生过变化(与启动时的配置快照对比)
     config_changed: bool,
+    /// 预判本次配置重载的影响级别（`none` / `hot` / `device_restart` / `reconnect`）
+    reload_impact: ReloadImpact,
+    /// 若需要重建连接，列出触发重连的配置字段名
+    reconnect_fields: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -1279,6 +1291,7 @@ fn api_router(state: HttpAppState, runtime: ServiceRuntime) -> Router {
         .route("/api/start", post(start_vnt_handler))
         .route("/api/stop", post(stop_vnt_handler))
         .route("/api/restart", post(restart_vnt_handler))
+        .route("/api/reload", post(reload_vnt_handler))
         .route("/api/config/list", get(list_configs))
         .route("/api/config/lan-options", get(lan_options))
         .route(
@@ -1985,6 +1998,35 @@ async fn start_vnt_network(context: StartNetworkContext) -> anyhow::Result<()> {
             };
             match event {
                 Ok(RuntimeEvent::InstanceStopped) => break,
+                Ok(RuntimeEvent::Reload(request)) => {
+                    let (new_config, responder) = request.into_parts();
+                    let (result, instance_alive) = {
+                        let mut guard = manager.lock().await;
+                        let res = guard.apply_reload(new_config).await;
+                        if cancellation.is_cancelled() {
+                            responder.respond(Err(anyhow!("实例正在停止")));
+                            break;
+                        }
+                        state.publish_runtime_api(&file_name_for_wait, generation, &guard);
+                        let alive = guard.api().is_some();
+                        (res, alive)
+                    };
+                    match &result {
+                        Ok(report) => state.record_log(&file_name_for_wait, &report.message),
+                        Err(error) => {
+                            log::warn!("重载配置失败: {error:#}");
+                            state.record_log(
+                                &file_name_for_wait,
+                                format!("重载配置失败: {error:#}"),
+                            );
+                        }
+                    }
+                    responder.respond(result);
+                    if !instance_alive {
+                        // 重建失败且已无存活实例，退出循环以进入 Stopped 状态
+                        break;
+                    }
+                }
                 Ok(RuntimeEvent::Changed(change)) => {
                     let outcome = {
                         let mut guard = manager.lock().await;
@@ -2161,6 +2203,259 @@ async fn restart_vnt_handler(
     Json(ApiResponse::success(()))
 }
 
+#[derive(Serialize)]
+struct ReloadResponse {
+    mode: ReloadMode,
+    reconnect_fields: Vec<String>,
+    changed_categories: Vec<String>,
+    route_count: usize,
+    message: String,
+}
+
+fn parse_start_config_for_reload(content: &str) -> anyhow::Result<(toml::Value, StartConfig)> {
+    let local_toml: toml::Value = toml::from_str(content).context("本地配置 TOML 无效")?;
+    let table = local_toml
+        .as_table()
+        .context("本地配置 TOML 根节点必须是表")?;
+    let start_config = if table.contains_key("subscription") && !table.contains_key("network_code")
+    {
+        let mut patched = local_toml.clone();
+        if let Some(t) = patched.as_table_mut() {
+            t.insert(
+                "network_code".to_string(),
+                toml::Value::String(String::new()),
+            );
+        }
+        patched.try_into::<StartConfig>()?
+    } else {
+        toml::from_str::<StartConfig>(content)?
+    };
+    Ok((local_toml, start_config))
+}
+
+fn compute_reload_preview(
+    file_content: Option<&str>,
+    config_changed: bool,
+    running_start_config: Option<&StartConfig>,
+    running_api: &VntApi,
+) -> (ReloadImpact, Vec<String>) {
+    let Some(running_core) = running_api.get_config() else {
+        return (ReloadImpact::None, Vec::new());
+    };
+    let runtime_policy_mode = running_api.runtime_policy_mode();
+    let Some(content) = file_content else {
+        return (ReloadImpact::None, Vec::new());
+    };
+    let Ok((_, new_start)) = parse_start_config_for_reload(content) else {
+        return (ReloadImpact::None, Vec::new());
+    };
+    let prev_sub = running_start_config.and_then(|c| c.subscription.as_deref());
+    if new_start.subscription.as_deref() != prev_sub {
+        return (ReloadImpact::Reconnect, vec!["subscription".to_string()]);
+    }
+    if new_start.subscription.is_some() {
+        if !config_changed {
+            return (ReloadImpact::None, Vec::new());
+        }
+        let Ok(mut new_core) = convert_config(new_start.clone()) else {
+            return (ReloadImpact::None, Vec::new());
+        };
+        let _ = new_core.normalize();
+        // 订阅模式下身份与托管凭据沿用运行态，仅检查本地覆盖项变更
+        new_core.network_code = running_core.network_code.clone();
+        new_core.device_id = running_core.device_id.clone();
+        new_core.device_name = running_core.device_name.clone();
+        new_core.ip = running_core.ip;
+        new_core.managed = running_core.managed.clone();
+        if new_core.server_addr.is_empty() {
+            new_core.server_addr = running_core.server_addr.clone();
+        }
+        let plan = inspect_reload_configs(
+            &running_core,
+            &new_core,
+            running_core.device_mode.has_device(),
+            runtime_policy_mode,
+        );
+        return if plan.impact == ReloadImpact::None {
+            (ReloadImpact::Hot, Vec::new())
+        } else {
+            (plan.impact, plan.reconnect_fields)
+        };
+    }
+
+    let Ok(mut new_core) = convert_config(new_start.clone()) else {
+        return (ReloadImpact::None, Vec::new());
+    };
+    let _ = new_core.normalize();
+    let plan = inspect_reload_configs(
+        &running_core,
+        &new_core,
+        running_core.device_mode.has_device(),
+        runtime_policy_mode,
+    );
+    if plan.impact == ReloadImpact::None && config_changed {
+        // 仅修改了 config_name 等元信息
+        return (ReloadImpact::Hot, Vec::new());
+    }
+    (plan.impact, plan.reconnect_fields)
+}
+
+async fn reload_vnt_handler(
+    State(state): State<HttpAppState>,
+    Json(req): Json<FileReq>,
+) -> Json<ApiResponse<ReloadResponse>> {
+    if !is_valid_file_name(&req.file_name) {
+        return Json(ApiResponse::error("Invalid file name"));
+    }
+    let path = Path::new(CONFIG_DIR).join(&req.file_name);
+    if !path.exists() {
+        return Json(ApiResponse::error("Config file not found"));
+    }
+
+    let apply_lock = state.config_apply_lock(&req.file_name);
+    let _apply_guard = if let Some(lock) = &apply_lock {
+        Some(lock.lock().await)
+    } else {
+        None
+    };
+
+    let (reload_handle, previous_subscription, previous_config_name) = {
+        let lock = state.inner.lock();
+        let Some(inst) = lock.instances.get(&req.file_name) else {
+            return Json(ApiResponse::error("实例未运行，请先启动"));
+        };
+        if inst.status != VntStatus::Running {
+            return Json(ApiResponse::error("实例尚未进入运行状态，无法重载"));
+        }
+        let Some(handle) = inst.reload_handle.clone() else {
+            return Json(ApiResponse::error("当前实例重载句柄不可用"));
+        };
+        let prev_sub = inst
+            .vnt
+            .as_ref()
+            .and_then(|v| v.start_config.subscription.clone())
+            .or_else(|| inst.start_config.as_ref().and_then(|c| c.subscription.clone()));
+        let prev_name = inst
+            .vnt
+            .as_ref()
+            .map(|v| v.config_name.clone())
+            .unwrap_or_else(|| inst.config_name.clone());
+        (handle, prev_sub, prev_name)
+    };
+
+    let content = match fs::read_to_string(&path).await {
+        Ok(content) => content,
+        Err(error) => return Json(ApiResponse::error(format!("读取配置文件失败: {error}"))),
+    };
+    let (local_toml, new_start_config) = match parse_start_config_for_reload(&content) {
+        Ok(parsed) => parsed,
+        Err(error) => return Json(ApiResponse::error(format!("配置格式无效: {error:#}"))),
+    };
+    let validate_result = if new_start_config.subscription.is_some() {
+        new_start_config.validate_local()
+    } else {
+        new_start_config.validate()
+    };
+    if let Err(error) = validate_result {
+        return Json(ApiResponse::error(format!("配置校验失败: {error:#}")));
+    }
+
+    // 多实例冲突检测（排除自身）
+    {
+        let inner = state.inner.lock();
+        let running: Vec<&StartConfig> = inner
+            .instances
+            .iter()
+            .filter(|(name, inst)| {
+                name.as_str() != req.file_name && inst.status != VntStatus::Stopped
+            })
+            .filter_map(|(_, inst)| {
+                inst.vnt
+                    .as_ref()
+                    .map(|v| &v.start_config)
+                    .or(inst.start_config.as_ref())
+            })
+            .collect();
+        if let Err(msg) = check_config_conflict(&new_start_config, &running) {
+            return Json(ApiResponse::error(msg));
+        }
+    }
+
+    let new_core_config = match convert_config(new_start_config.clone()) {
+        Ok(cfg) => cfg,
+        Err(error) => return Json(ApiResponse::error(format!("配置转换失败: {error:#}"))),
+    };
+
+    // 若 subscription 订阅链接本身发生了增删改，无缝降级为完整重启该实例
+    if new_start_config.subscription != previous_subscription {
+        if let Some(stopped) = state.request_stop(&req.file_name, None)
+            && let Err(error) = wait_for_runtime_cleanup(stopped).await
+        {
+            return Json(ApiResponse::error(format!("停止旧实例失败: {error:#}")));
+        }
+        if let Err(error) = start_vnt_internal(&state, req.file_name.clone(), path).await {
+            return Json(ApiResponse::error(format!(
+                "切换订阅重启实例失败: {error:#}"
+            )));
+        }
+        return Json(ApiResponse::success(ReloadResponse {
+            mode: ReloadMode::InstanceRebuilt,
+            reconnect_fields: vec!["subscription".to_string()],
+            changed_categories: vec!["instance".to_string()],
+            route_count: state
+                .api(&req.file_name)
+                .map(|api| api.route_control_status().tunnel_route_count)
+                .unwrap_or(0),
+            message: "重载成功（因修改 subscription，已重建连接）".to_string(),
+        }));
+    }
+
+    let report = match tokio::time::timeout(
+        Duration::from_secs(65),
+        reload_handle.reload(new_core_config),
+    )
+    .await
+    {
+        Ok(Ok(report)) => report,
+        Ok(Err(error)) => return Json(ApiResponse::error(format!("重载失败: {error:#}"))),
+        Err(_) => return Json(ApiResponse::error("重载配置超时（65s）")),
+    };
+
+    let new_display_name = new_start_config
+        .config_name
+        .clone()
+        .unwrap_or_else(|| req.file_name.clone());
+    let name_changed = new_display_name != previous_config_name;
+    {
+        let mut lock = state.inner.lock();
+        if let Some(inst) = lock.instances.get_mut(&req.file_name) {
+            inst.local_config = Some(local_toml);
+            inst.start_config = Some(new_start_config.clone());
+            inst.config_name = new_display_name.clone();
+            if let Some(vnt) = inst.vnt.as_mut() {
+                vnt.config_name = new_display_name;
+                vnt.start_config = new_start_config;
+            }
+        }
+    }
+
+    let (mode, message) = if report.mode == ReloadMode::NoChange && name_changed {
+        (
+            ReloadMode::HotReloaded,
+            "热重载成功（未中断连接）：已更新配置名称".to_string(),
+        )
+    } else {
+        (report.mode, report.message)
+    };
+    Json(ApiResponse::success(ReloadResponse {
+        mode,
+        reconnect_fields: report.reconnect_fields,
+        changed_categories: report.changed_categories,
+        route_count: report.route_count,
+        message,
+    }))
+}
+
 /// 客户端版本号,与组网状态无关,任何时刻都可获取
 async fn get_version() -> Json<ApiResponse<String>> {
     Json(ApiResponse::success(env!("CARGO_PKG_VERSION").to_string()))
@@ -2171,11 +2466,13 @@ async fn get_info(
     Query(req): Query<FileReq>,
 ) -> Json<ApiResponse<HttpAppInfo>> {
     // 先读当前配置文件(异步),避免持锁跨 await
-    let current_config: Option<toml::Value> =
-        match fs::read_to_string(Path::new(CONFIG_DIR).join(&req.file_name)).await {
-            Ok(content) => toml::from_str(&content).ok(),
-            Err(_) => None,
-        };
+    let current_file_content: Option<String> =
+        fs::read_to_string(Path::new(CONFIG_DIR).join(&req.file_name))
+            .await
+            .ok();
+    let current_config: Option<toml::Value> = current_file_content
+        .as_deref()
+        .and_then(|content| toml::from_str(content).ok());
 
     let lock = state.inner.lock();
     let Some(inst) = lock.instances.get(&req.file_name) else {
@@ -2191,6 +2488,11 @@ async fn get_info(
             (None, _) => false,
         };
 
+    let running_start_config = inst
+        .vnt
+        .as_ref()
+        .map(|v| v.start_config.clone())
+        .or_else(|| inst.start_config.clone());
     let runtime = inst.vnt.as_ref().and_then(|handler| {
         Some((
             handler.api.clone()?,
@@ -2200,6 +2502,12 @@ async fn get_info(
     });
     drop(lock);
     let info = if let Some((api, config_name, config_file_name)) = runtime {
+        let (reload_impact, reconnect_fields) = compute_reload_preview(
+            current_file_content.as_deref(),
+            config_changed,
+            running_start_config.as_ref(),
+            &api,
+        );
         let config = api.get_config();
         let ips = api.client_ips();
         let server_node_list = api.server_node_list();
@@ -2288,6 +2596,8 @@ async fn get_info(
             automatic_input: api.automatic_subnet_routes(),
             route_control: api.route_control_status(),
             config_changed,
+            reload_impact,
+            reconnect_fields,
         }
     } else {
         HttpAppInfo {
@@ -4526,5 +4836,140 @@ subscription = "vnt2://join/2/eyJ2IjoyfQ"
         let json = serde_json::to_string(&state).unwrap();
         assert!(!json.contains("credential"));
         assert!(!json.contains("subscription"));
+    }
+
+    #[tokio::test]
+    async fn test_reload_hot_and_reconnect_flow() {
+        let _ = fs::create_dir_all(CONFIG_DIR).await;
+        let unique = format!(
+            "test_reload_{}_{}.toml",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let path = Path::new(CONFIG_DIR).join(&unique);
+        let cleanup_path = path.clone();
+        let _cleanup = defer(move || {
+            let _ = std::fs::remove_file(&cleanup_path);
+        });
+
+        let initial_toml = r#"
+config_name = "热重载测试"
+network_code = "web-reload-test"
+device_id = "web-reload-dev"
+ip = "10.26.0.2/24"
+device_mode = "no"
+no_punch = true
+tunnel_addr = ["127.0.0.1:0"]
+"#;
+        fs::write(&path, initial_toml).await.unwrap();
+
+        let state = new_test_state();
+        start_vnt_internal(&state, unique.clone(), path.clone())
+            .await
+            .unwrap();
+
+        // 1. 仅修改路由表与定向策略 -> 预判 Hot，执行热重载不断连
+        let hot_toml = r#"
+config_name = "热重载测试-已改名"
+network_code = "web-reload-test"
+device_id = "web-reload-dev"
+ip = "10.26.0.2/24"
+device_mode = "no"
+no_punch = true
+tunnel_addr = ["127.0.0.1:0"]
+input = ["192.168.77.0/24,10.26.0.9"]
+lan_policies = ["192.168.1.0/24 smart 10.26.0.9"]
+"#;
+        fs::write(&path, hot_toml).await.unwrap();
+
+        let Json(info_before) = get_info(
+            State(state.clone()),
+            Query(FileReq {
+                file_name: unique.clone(),
+            }),
+        )
+        .await;
+        let info_data = info_before.data.unwrap();
+        assert!(info_data.config_changed);
+        assert_eq!(info_data.reload_impact, ReloadImpact::Hot);
+        assert!(info_data.reconnect_fields.is_empty());
+
+        let Json(reload_res) = reload_vnt_handler(
+            State(state.clone()),
+            Json(FileReq {
+                file_name: unique.clone(),
+            }),
+        )
+        .await;
+        assert_eq!(reload_res.code, 0, "reload failed: {}", reload_res.msg);
+        let report = reload_res.data.unwrap();
+        assert_eq!(report.mode, ReloadMode::HotReloaded);
+        assert_eq!(report.route_count, 1);
+
+        let Json(info_after) = get_info(
+            State(state.clone()),
+            Query(FileReq {
+                file_name: unique.clone(),
+            }),
+        )
+        .await;
+        let info_data = info_after.data.unwrap();
+        assert!(!info_data.config_changed);
+        assert_eq!(info_data.reload_impact, ReloadImpact::None);
+        assert_eq!(info_data.input.len(), 1);
+        assert_eq!(
+            info_data.current_config_name.as_deref(),
+            Some("热重载测试-已改名")
+        );
+
+        // 2. 修改底层加密密码 -> 预判 Reconnect 并给出字段名，自动进程内重建
+        let reconnect_toml = r#"
+config_name = "热重载测试-已改名"
+network_code = "web-reload-test"
+device_id = "web-reload-dev"
+ip = "10.26.0.2/24"
+device_mode = "no"
+no_punch = true
+tunnel_addr = ["127.0.0.1:0"]
+password = "new-password"
+input = ["192.168.77.0/24,10.26.0.9"]
+lan_policies = ["192.168.1.0/24 smart 10.26.0.9"]
+"#;
+        fs::write(&path, reconnect_toml).await.unwrap();
+        let Json(info_reconnect) = get_info(
+            State(state.clone()),
+            Query(FileReq {
+                file_name: unique.clone(),
+            }),
+        )
+        .await;
+        let info_data = info_reconnect.data.unwrap();
+        assert!(info_data.config_changed);
+        assert_eq!(info_data.reload_impact, ReloadImpact::Reconnect);
+        assert!(info_data.reconnect_fields.contains(&"password".to_string()));
+
+        let Json(reload_res2) = reload_vnt_handler(
+            State(state.clone()),
+            Json(FileReq {
+                file_name: unique.clone(),
+            }),
+        )
+        .await;
+        assert_eq!(reload_res2.code, 0, "reload2 failed: {}", reload_res2.msg);
+        let report2 = reload_res2.data.unwrap();
+        assert_eq!(report2.mode, ReloadMode::InstanceRebuilt);
+        assert!(report2.reconnect_fields.contains(&"password".to_string()));
+
+        let Json(stop_res) = stop_vnt_handler(
+            State(state),
+            Json(FileReq {
+                file_name: unique.clone(),
+            }),
+        )
+        .await;
+        assert_eq!(stop_res.code, 0);
     }
 }

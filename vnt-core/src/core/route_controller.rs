@@ -100,6 +100,7 @@ struct RouteControllerInner {
     physical_interface: Option<LocalInterface>,
     task_group: TaskGroup,
     state: AsyncMutex<RouteSnapshot>,
+    current_policy_mode: SyncMutex<Option<RoutePolicyMode>>,
     #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     dns_runtime: SyncMutex<Option<SplitDnsRuntime>>,
     gateway_overrides: DnsGatewayOverrides,
@@ -136,6 +137,7 @@ impl RouteController {
                     enabled: true,
                     ..Default::default()
                 }),
+                current_policy_mode: SyncMutex::new(None),
                 #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
                 dns_runtime: SyncMutex::new(None),
                 gateway_overrides,
@@ -207,6 +209,10 @@ impl RouteController {
     #[cfg_attr(any(target_os = "android", target_os = "ios", target_os = "tvos"), allow(dead_code))]
     pub(crate) fn geoip(&self) -> &GeoIpManager {
         &self.inner.geoip
+    }
+
+    pub(crate) fn current_policy_mode(&self) -> Option<RoutePolicyMode> {
+        *self.inner.current_policy_mode.lock()
     }
 
     pub(crate) fn status(&self) -> RouteControlStatus {
@@ -408,10 +414,13 @@ impl RouteController {
             .await;
         let protected_server_ips = extract_literal_ipv4s(&cfg.server_addrs);
         let mut state = self.inner.state.lock().await;
+        let domains_changed = state.direct_domains != cfg.direct_domains
+            || state.overseas_domains != cfg.overseas_domains;
         state.tunnel_routes = cfg.tunnel_routes;
         state.direct_rules = cfg.direct_rules;
         state.dns_servers = cfg.dns_servers;
         state.policy_mode = cfg.route_policy;
+        *self.inner.current_policy_mode.lock() = cfg.route_policy;
         state.domestic_dns = cfg.domestic_dns;
         state.overseas_dns = cfg.overseas_dns;
         state.dns_listen = cfg.dns_listen;
@@ -424,6 +433,12 @@ impl RouteController {
         state.virtual_network = cfg.virtual_network;
         state.protected_server_ips = protected_server_ips;
         self.apply_locked(&state).await;
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+        if domains_changed
+            && let Some(runtime) = self.inner.dns_runtime.lock().as_ref()
+        {
+            runtime.clear_cache();
+        }
     }
 
     /// Instant runtime one-click switch between `direct`, `smart`, `full`, and `lan` modes
@@ -433,6 +448,7 @@ impl RouteController {
             let mut state = self.inner.state.lock().await;
             state.enabled = true;
             state.policy_mode = Some(mode);
+            *self.inner.current_policy_mode.lock() = Some(mode);
             if state.preset_gateway.is_none()
                 && !Self::effective_wants_geoip(Some(mode), &state.direct_rules)
                 && let Some(cancel) = state.geoip_updater_cancel.take()

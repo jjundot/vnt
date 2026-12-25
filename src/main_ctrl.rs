@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
-use vnt_ipc::message::{GeoIpUpdateCmd, RouteControlCmd, RouteStatusCmd, StopCmd};
 use vnt_ipc::message::ipc_request::IpcCmd;
+use vnt_ipc::message::{GeoIpUpdateCmd, ReloadCmd, RouteControlCmd, RouteStatusCmd, StopCmd};
 
 /// 操作vnt进程
 #[derive(Parser, Debug)]
@@ -38,6 +38,8 @@ enum Commands {
     RouteClean,
     /// 立即更新 geoip:cn 动态数据库并热刷新分流路由
     GeoipUpdate,
+    /// 热重载配置文件（路由/策略等原地生效不断连，底层参数变更自动重建连接）
+    Reload,
     /// 正常停止 CLI 实例，需要在两端设置 VNT_IPC_STOP_TOKEN
     Stop,
 }
@@ -46,7 +48,7 @@ enum Commands {
 pub async fn main() {
     let args = Args::parse();
     let port = args.port;
-    let stopping = matches!(args.command, Commands::Stop);
+    let exit_on_error = matches!(args.command, Commands::Stop | Commands::Reload);
     let cmd = match args.command {
         Commands::Info => IpcCmd::AppInfo(Default::default()),
 
@@ -91,6 +93,7 @@ pub async fn main() {
             return;
         }
         Commands::GeoipUpdate => IpcCmd::GeoipUpdate(GeoIpUpdateCmd {}),
+        Commands::Reload => IpcCmd::Reload(ReloadCmd {}),
         Commands::Stop => {
             let token = match vnt_ipc::stop_token() {
                 Ok(Some(token)) => token,
@@ -108,7 +111,7 @@ pub async fn main() {
     };
     if let Err(e) = vnt_ipc::client::run_client(cmd, port).await {
         eprintln!("{:?}", e);
-        if stopping {
+        if exit_on_error {
             std::process::exit(1);
         }
     }

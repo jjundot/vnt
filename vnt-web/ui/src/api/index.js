@@ -124,6 +124,9 @@ export const stopVntApi = (fileName) => postAction("/api/stop", fileName);
 // POST /api/restart
 export const restartVntApi = (fileName) => postAction("/api/restart", fileName);
 
+// POST /api/reload
+export const reloadVntApi = (fileName) => postAction("/api/reload", fileName);
+
 // GET /api/config/list
 export const getConfigList = () => request("/api/config/list");
 export const getLanOptions = () => request("/api/config/lan-options");

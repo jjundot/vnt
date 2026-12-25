@@ -7,7 +7,7 @@ import { useUiStore } from "../stores/ui";
 import GatewayPicker from "../components/GatewayPicker.vue";
 import LanPolicyEditor from "../components/LanPolicyEditor.vue";
 import { formatPolicy, gatewayError, interfaceError, parsePolicy, policyErrors } from "../utils/lanPolicies";
-import { getConfig, getInstanceInfo, getLanOptions, getPeers, previewSubscription, saveConfig } from "../api";
+import { getConfig, getInstanceInfo, getLanOptions, getPeers, previewSubscription, reloadVntApi, saveConfig } from "../api";
 import {
   DEFAULT_DOMESTIC_DNS,
   DEFAULT_OVERSEAS_DNS,
@@ -83,6 +83,7 @@ const policyRows = ref([]);
 const submitted = ref(false);
 const peerList = ref([]);
 const runningIp = ref("");
+const isInstanceRunning = ref(false);
 const localIp = computed(() => formData.value.ip.trim() || runningIp.value);
 const nodes = computed(() => peerList.value.filter((peer) => !gatewayError(peer.ip, localIp.value)));
 const errors = computed(() => policyErrors(policyRows.value, localIp.value));
@@ -185,6 +186,7 @@ watch(
     sourceToml.value = "";
     peerList.value = [];
     runningIp.value = "";
+    isInstanceRunning.value = false;
     formData.value = emptyFormData();
     resetSections(formData.value);
     subscriptionPreview.value = null;
@@ -194,6 +196,7 @@ watch(
       // Peers are optional. A stopped instance must still be editable.
       getInstanceInfo(fileName).then(async (info) => {
         if (!isCurrentSession(session)) return;
+        isInstanceRunning.value = info?.status === "running";
         if (info?.ip && info.prefix_len != null) runningIp.value = info.ip + "/" + info.prefix_len;
         const list = await getPeers(fileName);
         if (isCurrentSession(session) && Array.isArray(list)) peerList.value = list;
@@ -291,7 +294,8 @@ const testSubscription = async () => {
   }
 };
 
-const handleSave = async () => {
+const handleSave = async (andReload = false) => {
+  const shouldReload = andReload === true && Boolean(editorFileName.value) && isInstanceRunning.value;
   if (!canEdit.value || saving.value) return;
   const session = editorSession.value;
   try {
@@ -337,6 +341,21 @@ const handleSave = async () => {
 
     saving.value = true;
     await saveConfig(session.fileName || null, configContent);
+    if (shouldReload) {
+      try {
+        const report = await reloadVntApi(session.fileName);
+        if (isCurrentSession(session)) {
+          ui.toast.success(report?.message || "配置已保存并重载");
+          emit("close");
+        }
+      } catch (reloadErr) {
+        if (isCurrentSession(session)) {
+          ui.toast.error("配置已保存，但重载失败: " + reloadErr.message);
+        }
+      }
+      emit("saved");
+      return;
+    }
     if (isCurrentSession(session)) {
       ui.toast.success("配置已保存");
       emit("close");
@@ -1749,7 +1768,22 @@ const sectionChevronClass = (expanded) =>
         <span v-else>* 请使用标准 TOML 格式</span>
       </div>
       <button class="btn-ghost" @click="emit('close')">取消</button>
-      <button class="btn-primary" :disabled="!canEdit || saving" @click="handleSave">保存配置</button>
+      <button
+        :class="isInstanceRunning ? 'btn-ghost' : 'btn-primary'"
+        :disabled="!canEdit || saving"
+        @click="handleSave(false)"
+      >
+        保存配置
+      </button>
+      <button
+        v-if="isInstanceRunning"
+        class="btn-primary"
+        :disabled="!canEdit || saving"
+        title="保存并自动热重载（路由/策略不断连，底层参数变更自动重建连接）"
+        @click="handleSave(true)"
+      >
+        保存并重载
+      </button>
     </template>
   </AppModal>
 </template>

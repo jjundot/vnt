@@ -61,10 +61,46 @@ const confirmStop = async () => {
 
 const confirmRestart = async () => {
   const ok = await ui.confirm({
-    title: "重启组网",
-    message: `确定要重启 ${displayName.value} 吗?`,
+    title: "强制重启组网",
+    message: `确定要断开并重新启动 ${displayName.value} 吗？（若只需应用配置变更，建议优先使用“重载”）`,
   });
   if (ok) app.restartVnt(props.inst.file_name);
+};
+
+const reloadBadgeText = computed(() => {
+  if (!info.value.config_changed) return "";
+  if (info.value.reload_impact === "reconnect") return "配置变更 · 需重连";
+  if (info.value.reload_impact === "device_restart") return "配置变更 · 重建网卡";
+  return "配置变更 · 可热重载";
+});
+
+const reloadBadgeTitle = computed(() => {
+  if (!info.value.config_changed) return "";
+  if (info.value.reload_impact === "reconnect") {
+    const fields = (info.value.reconnect_fields || []).join("、");
+    return fields
+      ? `修改了底层参数（${fields}），点击重载将自动重建连接`
+      : "修改了底层参数，点击重载将自动重建连接";
+  }
+  if (info.value.reload_impact === "device_restart") {
+    return "点击重载将重启虚拟网卡，不会断开服务端连接";
+  }
+  return "配置文件已修改，点击重载即可原地热生效，无需断开连接";
+});
+
+const handleReload = async () => {
+  if (info.value.reload_impact === "reconnect") {
+    const fields = (info.value.reconnect_fields || []).join("、");
+    const ok = await ui.confirm({
+      title: "重载并重建连接",
+      message: fields
+        ? `检测到修改了 ${fields}，重载将自动在进程内重建 ${displayName.value} 的连接。确定继续吗？`
+        : `检测到底层参数变化，重载将自动重建 ${displayName.value} 的连接。确定继续吗？`,
+      confirmText: "继续重载",
+    });
+    if (!ok) return;
+  }
+  app.reloadVnt(props.inst.file_name);
 };
 
 const confirmDismiss = async () => {
@@ -97,10 +133,10 @@ const confirmDismiss = async () => {
         <button class="btn-ghost btn-sm" title="编辑对应配置" @click.stop="editConfig">编辑</button>
         <span
           v-if="info.config_changed"
-          class="badge-yellow"
-          title="配置文件在启动后被修改，重启实例后生效"
+          :class="info.reload_impact === 'reconnect' ? 'badge-yellow' : 'badge-blue'"
+          :title="reloadBadgeTitle"
         >
-          配置发生变化
+          {{ reloadBadgeText }}
         </span>
         <span :class="[statusBadgeClass(inst.status), stopping ? 'animate-pulse' : '']">{{
           statusText(inst.status)
@@ -150,8 +186,18 @@ const confirmDismiss = async () => {
           日志
         </button>
         <button
+          v-if="inst.status === 'running'"
+          :class="info.config_changed ? 'btn-primary btn-sm' : 'btn-ghost btn-sm'"
+          :disabled="loading"
+          :title="reloadBadgeTitle || '从磁盘热加载最新配置（自动选择不断连热更新）'"
+          @click.stop="handleReload"
+        >
+          <span v-if="loading" class="animate-spin">⟳</span>
+          {{ info.config_changed && info.reload_impact === "reconnect" ? "应用重连" : "重载" }}
+        </button>
+        <button
           v-if="inst.status === 'running' || inst.status === 'stopped'"
-          class="btn-primary btn-sm"
+          :class="inst.status === 'running' && info.config_changed ? 'btn-ghost btn-sm' : 'btn-primary btn-sm'"
           :disabled="loading"
           @click.stop="confirmRestart"
         >

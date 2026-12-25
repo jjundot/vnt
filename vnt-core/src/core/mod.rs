@@ -46,6 +46,7 @@ pub mod route_controller;
 #[cfg(any(target_os = "android", test))]
 pub mod android_route;
 
+pub use change_runtime::{ReloadImpact, ReloadPlan, inspect_reload_configs};
 pub use route_controller::RouteControlStatus;
 
 use ip_update::IpUpdateContext;
@@ -139,6 +140,8 @@ pub struct NetworkManager {
     registration_status: tokio::sync::watch::Receiver<RegistrationStatus>,
     /// 运行期策略存储：apply_policy_change 通过 store() 热更新策略字段
     runtime_policy: RuntimePolicyStore,
+    /// `auto_sync_subnet` 热关闭后标记路由表需要同步刷新
+    routes_dirty_from_policy: bool,
     /// FEC 编码句柄：保留它使 `fec` 开关可以在运行期双向切换
     /// （policy 中是否引用该句柄决定编码是否生效）
     #[cfg(feature = "fec")]
@@ -611,6 +614,7 @@ impl NetworkManager {
             tun_receiver,
             registration_status: registration_status_rx,
             runtime_policy: runtime_policy.clone(),
+            routes_dirty_from_policy: false,
             #[cfg(feature = "fec")]
             fec_encoder: shared_fec_encoder,
             instance_lock,
@@ -797,6 +801,11 @@ impl NetworkManager {
         }
 
         Ok(RegisterResponse::Registered)
+    }
+
+    /// 获取当前分流路由控制器生效的策略模式（可能被运行期一键切换过）
+    pub(crate) fn current_policy_mode(&self) -> Option<crate::dns_router::RoutePolicyMode> {
+        self.route_controller.current_policy_mode()
     }
 
     pub fn device_mode(&self) -> DeviceMode {

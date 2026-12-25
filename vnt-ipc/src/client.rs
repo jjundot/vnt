@@ -43,6 +43,25 @@ pub async fn run_client(cmd: IpcCmd, port: Option<u16>) -> anyhow::Result<()> {
         ResponsePayload::RouteStatus(status) => {
             print_route_status(status);
         }
+        ResponsePayload::Reload(result) => {
+            if result.ok {
+                let badge = match result.mode.as_str() {
+                    "no_change" => style("[NO CHANGE]").dim().to_string(),
+                    "hot_reloaded" => style("[HOT RELOAD]").green().bright().bold().to_string(),
+                    "device_restarted" => {
+                        style("[DEVICE RESTART]").yellow().bright().bold().to_string()
+                    }
+                    "instance_rebuilt" => style("[RECONNECT]").yellow().bright().bold().to_string(),
+                    other => style(format!("[{other}]")).cyan().to_string(),
+                };
+                println!("{badge} {}", result.message);
+                if result.mode != "no_change" {
+                    println!("  当前生效入站路由数: {}", result.route_count);
+                }
+            } else {
+                anyhow::bail!("重载失败: {}", result.message);
+            }
+        }
     }
     Ok(())
 }
@@ -75,10 +94,10 @@ async fn request(cmd: IpcCmd, port: Option<u16>) -> anyhow::Result<ResponsePaylo
 
     let mut framed = Framed::new(stream, LengthDelimitedCodec::new());
 
-    let timeout = if matches!(cmd, IpcCmd::GeoipUpdate(_) | IpcCmd::RouteControl(_)) {
-        Duration::from_secs(30)
-    } else {
-        Duration::from_secs(5)
+    let timeout = match cmd {
+        IpcCmd::Reload(_) => Duration::from_secs(65),
+        IpcCmd::GeoipUpdate(_) | IpcCmd::RouteControl(_) => Duration::from_secs(30),
+        _ => Duration::from_secs(5),
     };
 
     framed

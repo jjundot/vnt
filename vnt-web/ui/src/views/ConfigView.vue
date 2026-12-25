@@ -88,6 +88,7 @@ watch(
 
 const onSaved = async () => {
   await app.fetchConfigList();
+  await app.fetchInstances();
   await refreshSubscriptionStatuses();
 };
 

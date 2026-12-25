@@ -12,6 +12,7 @@ message IpcRequest{
     RouteStatusCMD route_status = 6;
     RouteControlCMD route_control = 7;
     GeoIpUpdateCMD geoip_update = 8;
+    ReloadCMD reload = 9;
   }
 }
 message AppInfoCMD{
@@ -47,6 +48,18 @@ message RouteControlCMD {
 
 message GeoIpUpdateCMD {
 
+}
+
+message ReloadCMD {
+
+}
+
+message ReloadResult {
+  bool ok = 1;
+  string mode = 2;
+  string message = 3;
+  repeated string reconnect_fields = 4;
+  uint32 route_count = 5;
 }
 
 message GeoIpStatusInfo {
@@ -102,6 +115,7 @@ message IpcResponse{
     ClientRouteList all_route = 4;
     StopResult stop = 5;
     RouteStatus route_status = 6;
+    ReloadResult reload = 7;
   }
 }
 
