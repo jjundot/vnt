@@ -1193,6 +1193,11 @@ impl HybridOutbound {
         let mut dest = ipv4.get_destination();
         let len = data.len() as u64;
         let dest_is_overlay = net.network().contains(&dest);
+        let dns_override = if !dest_is_overlay && self.external_route.specific_route(&dest).is_none() {
+            self.dns_gateway_override(net, &ipv4)
+        } else {
+            None
+        };
         #[cfg(target_os = "android")]
         let tagged_gateway = self.android_tagged_gateway(net, &ipv4);
         #[cfg(not(target_os = "android"))]
@@ -1207,11 +1212,6 @@ impl HybridOutbound {
             data
         } else {
             data
-        };
-        let dns_override = if !dest_is_overlay && self.external_route.specific_route(&dest).is_none() {
-            self.dns_gateway_override(net, &ipv4)
-        } else {
-            None
         };
         if !dest_is_overlay {
             if let Some(v) = tagged_gateway
