@@ -246,6 +246,13 @@ fn parse_dynamic_txt(txt: &str) -> (ProtocolType, &str) {
     }
 }
 impl ConnectConfig {
+    pub(crate) fn data_transport(&self) -> crate::context::config::P2pTransport {
+        crate::context::config::P2pTransport::from_endpoint(
+            self.protocol_type != ProtocolType::Quic, self.server_addr,
+        )
+    }
+
+
     pub fn server_addr(&self) -> SocketAddr {
         self.server_addr
     }

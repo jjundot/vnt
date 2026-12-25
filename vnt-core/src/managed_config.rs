@@ -503,7 +503,15 @@ fn parse_envelope_config(update: &SubscriptionConfigEnvelope) -> EnvelopeConfig 
         log::warn!("订阅信封配置不是合法 TOML，仅使用其中的身份与 IP 字段: {error}");
         toml::Table::new()
     });
-    let present: HashSet<String> = table.keys().cloned().collect();
+    let mut present: HashSet<String> = table.keys().cloned().collect();
+    let p2p_transports = parse_optional_value(&table, "p2p_transports");
+    let p2p_connection_modes = parse_optional_value(&table, "p2p_connection_modes");
+    if p2p_transports.is_none() {
+        present.remove("p2p_transports");
+    }
+    if p2p_connection_modes.is_none() {
+        present.remove("p2p_connection_modes");
+    }
     let config = Config {
         network_code: update.network_code.clone(),
         device_id: update.device_id.clone(),
@@ -541,6 +549,8 @@ fn parse_envelope_config(update: &SubscriptionConfigEnvelope) -> EnvelopeConfig 
         peer_address: parse_typed_list(&table, "peer_address"),
         turn: parse_typed_list(&table, "turn"),
         punch_model: parse_typed_list(&table, "punch_model"),
+        p2p_transports,
+        p2p_connection_modes,
         udp_stun: parse_envelope_string_list(&table, "udp_stun"),
         tcp_stun: parse_envelope_string_list(&table, "tcp_stun"),
         input: parse_typed_list(&table, "input"),
@@ -562,6 +572,23 @@ fn parse_envelope_config(update: &SubscriptionConfigEnvelope) -> EnvelopeConfig 
         ..Config::default()
     };
     EnvelopeConfig { config, present }
+}
+
+/// Deserialize an optional policy value without treating an empty list as absent.
+fn parse_optional_value<T: serde::de::DeserializeOwned>(
+    table: &toml::Table,
+    key: &str,
+) -> Option<T> {
+    table
+        .get(key)
+        .cloned()
+        .and_then(|value| match value.try_into() {
+            Ok(value) => Some(value),
+            Err(error) => {
+                log::warn!("订阅信封中的 {key} 无效: {error}");
+                None
+            }
+        })
 }
 
 /// 解析信封中的单个枚举/地址类字段，缺失或非法时返回 None。

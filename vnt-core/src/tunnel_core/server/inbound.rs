@@ -1,6 +1,8 @@
 #[cfg(test)]
 use crate::context::SharedNetworkAddr;
-use crate::context::config::{allow_punch, punch_model_for};
+use crate::context::config::{
+    P2pTransport, allow_punch, punch_model_for, restrict_punch_model,
+};
 use crate::context::nat::{MyNatInfo, PunchBackoff};
 use crate::context::{NetworkAddr, NetworkRoute, PeerInfoMap, ServerInfoCollection};
 use crate::crypto::PacketCrypto;
@@ -121,9 +123,13 @@ impl ServerTurnInboundHandler {
         }
     }
     fn get_punch_info(&self, target: Ipv4Addr) -> Option<PunchInfo> {
+        let policy = self.policy.load();
         self.nat_info.get().map(|info| PunchInfo {
             nat_info: self.network_route.network.filter_punch_candidates(info),
-            punch_model: punch_model_for(&self.policy.load().punch_model, &target),
+            punch_model: restrict_punch_model(
+                punch_model_for(&policy.punch_model, &target),
+                policy.p2p_transports.as_deref(),
+            ),
         })
     }
     fn update_peer_nat_info(&self, ip: Ipv4Addr, nat_info: NatInfo) {
@@ -541,7 +547,13 @@ impl ServerTurnInboundHandler {
         }
         Ok(())
     }
-    pub fn handle_connected(&self) {
+    pub(crate) fn allows_relay_data(&self, transport: Option<P2pTransport>) -> bool {
+        self.policy.load().allows_server_relay(transport)
+    }
+
+    pub fn handle_connected(&self, transport: Option<P2pTransport>) {
+        self.server_info
+            .set_server_data_transport(self.server_id, transport);
         self.server_info.set_server_connected(self.server_id, true);
         self.server_info
             .set_last_connected_time(self.server_id, Some(crate::utils::time::now_ts_ms()));

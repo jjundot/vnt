@@ -279,6 +279,8 @@ impl NetworkManager {
         self.runtime_policy.store(policy);
         self.config.turn = change.config.turn.clone();
         self.config.punch_model = change.config.punch_model.clone();
+        self.config.p2p_transports = change.config.p2p_transports.clone();
+        self.config.p2p_connection_modes = change.config.p2p_connection_modes.clone();
         self.config.peer_address = change.config.peer_address.clone();
         self.config.compress = change.config.compress;
         self.config.rtx = change.config.rtx;
@@ -552,6 +554,7 @@ impl NetworkManager {
                         links.identity.clone(),
                         links.client_instance_id.clone(),
                         links.network.clone(),
+                        self.runtime_policy.clone(),
                     );
                     (server_id, address, link)
                 })
@@ -819,6 +822,8 @@ fn server_fields_differ(current: &Config, target: &Config) -> bool {
 fn non_lan_policy_fields_differ(current: &Config, target: &Config) -> bool {
     current.turn != target.turn
         || current.punch_model != target.punch_model
+        || current.p2p_transports != target.p2p_transports
+        || current.p2p_connection_modes != target.p2p_connection_modes
         || current.peer_address != target.peer_address
         || current.compress != target.compress
         || current.rtx != target.rtx

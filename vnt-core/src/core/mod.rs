@@ -332,6 +332,7 @@ impl NetworkManager {
             default_interface.clone(),
             node_identity.clone(),
             client_instance_id.clone(),
+            runtime_policy.clone(),
         );
         app_state
             .server_info_collection

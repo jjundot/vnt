@@ -3,6 +3,7 @@ import { computed, nextTick, ref, shallowRef, watch } from "vue";
 import AppModal from "../components/AppModal.vue";
 import AppSelect from "../components/AppSelect.vue";
 import ConfigHelp from "../components/ConfigHelp.vue";
+import P2pPathOptions from "../components/P2pPathOptions.vue";
 import { useUiStore } from "../stores/ui";
 import GatewayPicker from "../components/GatewayPicker.vue";
 import LanPolicyEditor from "../components/LanPolicyEditor.vue";
@@ -742,6 +743,10 @@ const sectionChevronClass = (expanded) =>
                 </div>
                 <p class="mt-2 text-xs text-slate-400">命中目标不参与 P2P 打洞；中转节点已直连时优先经其转发，填写网关 IP 时强制走服务器。</p>
               </div>
+              <P2pPathOptions
+                v-model:transports="formData.p2p_transports"
+                v-model:modes="formData.p2p_connection_modes"
+              />
               <div class="mt-4">
                 <label class="mb-2 flex flex-wrap items-center text-sm font-medium text-slate-600 dark:text-slate-300">
                   打洞方式规则
@@ -1693,6 +1698,10 @@ const sectionChevronClass = (expanded) =>
               <input v-model="formData.config_name" type="text" placeholder="例如: 我的VPN配置" class="input" />
             </div>
 
+            <P2pPathOptions
+              v-model:transports="formData.p2p_transports"
+              v-model:modes="formData.p2p_connection_modes"
+            />
             <div class="mb-5">
               <label :class="toggleLabelClass">
               <div class="flex-1">

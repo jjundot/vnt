@@ -3,6 +3,9 @@ import { parseTOML } from "toml-eslint-parser";
 export const DEFAULT_DOMESTIC_DNS = ["223.5.5.5", "119.29.29.29", "114.114.114.114"];
 export const DEFAULT_OVERSEAS_DNS = ["1.1.1.1", "8.8.8.8", "208.67.222.222"];
 
+export const P2P_TRANSPORTS = ["tcp6", "udp6", "tcp4", "udp4"];
+export const P2P_CONNECTION_MODES = ["direct", "client_relay", "server_relay"];
+
 export const emptyFormData = () => ({
   config_name: "",
   subscription: "",
@@ -11,6 +14,8 @@ export const emptyFormData = () => ({
   peer_address: [],
   turn: [],
   punch_model: [],
+  p2p_transports: [...P2P_TRANSPORTS],
+  p2p_connection_modes: [...P2P_CONNECTION_MODES],
   ip: "",
   mtu: null,
   dns: [],
@@ -134,6 +139,12 @@ const formValue = (key, form) => {
   if (key === "cert_mode" && value === "finger") return `finger:${form.fingerprint}`;
   if (Array.isArray(value)) {
     const items = value.map((item) => item.trim()).filter(Boolean);
+    if (key === "p2p_transports" || key === "p2p_connection_modes") {
+      const defaults = key === "p2p_transports" ? P2P_TRANSPORTS : P2P_CONNECTION_MODES;
+      return items.length === defaults.length && defaults.every((item) => items.includes(item))
+        ? undefined
+        : items;
+    }
     if (key === "domestic_dns" || key === "overseas_dns") {
       if (items.length === 0) return undefined;
       const defaults = key === "domestic_dns" ? DEFAULT_DOMESTIC_DNS : DEFAULT_OVERSEAS_DNS;

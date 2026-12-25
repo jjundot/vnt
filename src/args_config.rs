@@ -34,6 +34,8 @@ pub struct FileConfig {
     pub peer_address: Option<Vec<String>>,
     pub turn: Option<Vec<String>>,
     pub punch_model: Option<Vec<String>>,
+    pub p2p_transports: Option<Vec<vnt_core::context::config::P2pTransport>>,
+    pub p2p_connection_modes: Option<Vec<vnt_core::context::config::P2pConnectionMode>>,
     pub network_code: Option<String>,
     pub ip: Option<VirtualIp>,
     pub no_punch: Option<bool>,
@@ -134,6 +136,8 @@ impl FileConfig {
             peer_address,
             turn,
             punch_model,
+            p2p_transports,
+            p2p_connection_modes,
             network_code,
             ip,
             no_punch,
@@ -536,6 +540,8 @@ fn build_from_args_and_file(args: Args, file: FileConfig) -> anyhow::Result<(Con
         peer_address,
         turn,
         punch_model,
+        p2p_transports: file.p2p_transports,
+        p2p_connection_modes: file.p2p_connection_modes,
         network_code,
         ip: args.ip.or(file.ip),
         no_punch: args.no_punch || file.no_punch.unwrap_or(false),
@@ -725,6 +731,8 @@ fn build_from_file_only(file: FileConfig) -> anyhow::Result<(Config, CtrlConfig)
         peer_address,
         turn,
         punch_model,
+        p2p_transports: file.p2p_transports,
+        p2p_connection_modes: file.p2p_connection_modes,
         network_code: file
             .network_code
             .ok_or_else(|| anyhow!("network_code is required"))?,
@@ -882,6 +890,8 @@ server = ["{example_protocol}://1.2.3.4:29872"]
 # 指定目标虚拟 IP 或网段允许的 P2P 打洞方式，同一目标的多条规则会合并
 # 可选模式：IPv4Tcp、IPv4Udp、IPv6Tcp、IPv6Udp
 # punch_model = ["10.26.0.2,IPv4Udp", "10.26.1.0/24,IPv4Tcp,IPv4Udp"]
+# p2p_transports = ["tcp6", "udp6", "tcp4", "udp4"]
+# p2p_connection_modes = ["direct", "client_relay", "server_relay"]
 
 # ===简单使用以下参数可以不动===
 

@@ -1,5 +1,7 @@
 use crate::compression::PacketCompression;
-use crate::context::config::{Config, PeerAddress, PunchRule, TurnRule};
+use crate::context::config::{
+    Config, P2pConnectionMode, P2pTransport, PeerAddress, PunchRule, TurnRule,
+};
 #[cfg(feature = "fec")]
 use crate::fec::FecEncoder;
 use crate::nat::{AllowSubnetExternalRoute, SubnetMappingTable};
@@ -13,6 +15,8 @@ pub(crate) struct RuntimePolicy {
     pub lan_policies: crate::context::lan_trie::LanTrie,
     pub turn: Arc<Vec<TurnRule>>,
     pub punch_model: Arc<Vec<PunchRule>>,
+    pub p2p_transports: Option<Vec<P2pTransport>>,
+    pub p2p_connection_modes: Option<Vec<P2pConnectionMode>>,
     pub peer_address: Arc<Vec<PeerAddress>>,
     pub packet_compression: PacketCompression,
     pub subnet_mapping: SubnetMappingTable,
@@ -36,6 +40,37 @@ pub(crate) struct RuntimePolicy {
 }
 
 impl RuntimePolicy {
+    pub fn allows_route(&self, route: &crate::tunnel_core::p2p::route_table::Route) -> bool {
+        let mode = if route.is_direct() {
+            P2pConnectionMode::Direct
+        } else {
+            P2pConnectionMode::ClientRelay
+        };
+        self.allows_mode(mode) && self.allows_hop(route.route_key())
+    }
+
+    pub fn allows_hop(&self, key: rustp2p_core::route_table::RouteKey) -> bool {
+        self.allows_transport(P2pTransport::from_endpoint(key.protocol().is_tcp(), key.peer_addr()))
+    }
+
+    pub fn allows_transport(&self, transport: P2pTransport) -> bool {
+        self.p2p_transports
+            .as_ref()
+            .is_none_or(|list| list.contains(&transport))
+    }
+
+    pub fn allows_server_relay(&self, transport: Option<P2pTransport>) -> bool {
+        self.allows_mode(P2pConnectionMode::ServerRelay)
+            && (self.p2p_transports.is_none()
+                || transport.is_some_and(|value| self.allows_transport(value)))
+    }
+
+    pub fn allows_mode(&self, mode: P2pConnectionMode) -> bool {
+        self.p2p_connection_modes
+            .as_ref()
+            .is_none_or(|list| list.contains(&mode))
+    }
+
     pub fn from_config_with_handles(
         config: &Config,
         #[cfg(feature = "fec")] fec_encoder: Option<FecEncoder>,
@@ -52,6 +87,8 @@ impl RuntimePolicy {
             .into(),
             turn: Arc::new(config.turn.clone()),
             punch_model: Arc::new(config.punch_model.clone()),
+            p2p_transports: config.p2p_transports.clone(),
+            p2p_connection_modes: config.p2p_connection_modes.clone(),
             peer_address: Arc::new(config.peer_address.clone()),
             packet_compression: PacketCompression::new(config.compress),
             subnet_mapping,
@@ -133,7 +170,10 @@ impl RuntimePolicyStore {
         let peer_changed = current.peer_address != policy.peer_address;
         let stun_changed =
             current.udp_stun != policy.udp_stun || current.tcp_stun != policy.tcp_stun;
-        let punch_changed = current.no_punch != policy.no_punch;
+        let paths_changed = current.p2p_transports != policy.p2p_transports
+            || current.p2p_connection_modes != policy.p2p_connection_modes;
+        let peer_changed = peer_changed || paths_changed;
+        let punch_changed = current.no_punch != policy.no_punch || paths_changed;
         drop(current);
         let allow_reverse_proxy = policy.allow_reverse_proxy;
         self.policy.store(Arc::new(policy));

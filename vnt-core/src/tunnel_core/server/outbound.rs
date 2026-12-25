@@ -3,6 +3,7 @@ use crate::crypto::PacketCrypto;
 use crate::protocol::control_message::SelectiveBroadcast;
 use crate::protocol::ip_packet_protocol::{HEAD_LENGTH, MsgType, NetPacket};
 use crate::protocol::transmission::TransmissionBytes;
+use crate::runtime_config::{RuntimePolicy, RuntimePolicyStore};
 use anyhow::{Context, bail};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -18,6 +19,7 @@ use tokio::sync::mpsc::Sender;
 #[derive(Clone)]
 pub(crate) struct ServerOutbound {
     inner: Arc<ArcSwap<ServerOutboundInner>>,
+    policy: RuntimePolicyStore,
 }
 
 struct ServerOutboundInner {
@@ -31,9 +33,11 @@ impl ServerOutbound {
         sender: Arc<HashMap<u32, Sender<(Bytes, Instant)>>>,
         server_info_collection: ServerInfoCollection,
         packet_crypto: PacketCrypto,
+        policy: RuntimePolicyStore,
     ) -> Self {
         let server_id_list = Arc::new(sender.keys().copied().collect());
         Self {
+            policy,
             inner: Arc::new(ArcSwap::from_pointee(ServerOutboundInner {
                 server_id_list,
                 sender,
@@ -43,12 +47,29 @@ impl ServerOutbound {
         }
     }
 
+    fn permits_server(inner: &ServerOutboundInner, policy: &RuntimePolicy, id: u32) -> bool {
+        if policy.p2p_transports.is_none() {
+            return policy.allows_server_relay(None);
+        }
+        policy.allows_server_relay(inner.server_info_collection.server_data_transport(id))
+    }
+
     pub fn exists_route(&self, dest: &Ipv4Addr) -> bool {
         let inner = self.inner.load();
         inner
             .server_info_collection
             .find_ip_to_server(&inner.server_id_list, dest)
             .is_some()
+    }
+
+    pub fn exists_data_route(&self, dest: &Ipv4Addr) -> bool {
+        let inner = self.inner.load();
+        let policy = self.policy.load();
+        inner
+            .server_info_collection
+            .servers_for_ip_by_latency(&inner.server_id_list, dest)
+            .into_iter()
+            .any(|id| Self::permits_server(&inner, &policy, id))
     }
 
     /// 用新的发送通道表整体替换当前表（运行期服务端增删后发布）。
@@ -84,10 +105,11 @@ impl ServerOutbound {
     }
 
     pub fn broadcast_coverage(&self) -> HashMap<u32, (Vec<Ipv4Addr>, u32)> {
-        self.inner
-            .load()
-            .server_info_collection
-            .server_client_ip_map()
+        let inner = self.inner.load();
+        let policy = self.policy.load();
+        let mut coverage = inner.server_info_collection.server_client_ip_map();
+        coverage.retain(|id, _| Self::permits_server(&inner, &policy, *id));
+        coverage
     }
     pub fn encrypt_reserve(&self) -> usize {
         self.inner.load().packet_crypto.encrypt_reserve()
@@ -227,9 +249,13 @@ impl ServerOutbound {
 
     pub async fn send_raw(&self, dest_ip: Ipv4Addr, buf: NetPacket<Bytes>) -> anyhow::Result<()> {
         let inner = self.inner.load();
-        let server_ids = inner
+        let mut server_ids = inner
             .server_info_collection
             .servers_for_ip_by_latency(&inner.server_id_list, &dest_ip);
+        if buf.msg_type().is_ok_and(MsgType::is_overlay_data) {
+            let policy = self.policy.load();
+            server_ids.retain(|id| Self::permits_server(&inner, &policy, *id));
+        }
         if server_ids.is_empty() {
             bail!("not found ip route: {dest_ip}")
         }
@@ -242,9 +268,13 @@ impl ServerOutbound {
     }
     pub async fn send_default_raw(&self, buf: NetPacket<Bytes>) -> anyhow::Result<()> {
         let inner = self.inner.load();
-        let server_ids = inner
+        let mut server_ids = inner
             .server_info_collection
             .connected_servers_by_latency(&inner.server_id_list);
+        if buf.msg_type().is_ok_and(MsgType::is_overlay_data) {
+            let policy = self.policy.load();
+            server_ids.retain(|id| Self::permits_server(&inner, &policy, *id));
+        }
         if server_ids.is_empty() {
             bail!("not found default route")
         }

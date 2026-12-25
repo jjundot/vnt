@@ -1791,6 +1791,8 @@ fn parse_config_from_json(json_str: &str, managed: bool) -> anyhow::Result<Confi
         turn: Vec<String>,
         #[serde(default)]
         punch_model: Vec<String>,
+        p2p_transports: Option<Vec<vnt_core::context::config::P2pTransport>>,
+        p2p_connection_modes: Option<Vec<vnt_core::context::config::P2pConnectionMode>>,
         #[serde(default)]
         network_code: String,
         #[serde(default)]
@@ -2022,6 +2024,8 @@ fn parse_config_from_json(json_str: &str, managed: bool) -> anyhow::Result<Confi
         peer_address,
         turn,
         punch_model,
+        p2p_transports: cfg.p2p_transports,
+        p2p_connection_modes: cfg.p2p_connection_modes,
         network_code: cfg.network_code,
         ip: cfg.ip,
         no_punch: cfg.no_punch,

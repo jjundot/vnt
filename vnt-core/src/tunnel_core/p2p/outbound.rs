@@ -113,31 +113,8 @@ impl P2pOutbound {
         }
         Ok(())
     }
-    pub fn get_route_by_id_excluding(
-        &self,
-        id: &Ipv4Addr,
-        exclude: Option<&RouteKey>,
-    ) -> Option<Route> {
-        self.route_table.get_route_by_id_excluding(id, exclude)
-    }
-    pub fn get_direct_route_to_peer(
-        &self,
-        destination: Ipv4Addr,
-        peer: Ipv4Addr,
-        exclude: Option<&RouteKey>,
-    ) -> Option<Route> {
-        self.route_table
-            .get_direct_route_to_peer(destination, peer, exclude)
-    }
-    pub fn exists_route_by_id(&self, id: &Ipv4Addr) -> bool {
-        self.route_table.get_route_by_id(id).is_ok()
-    }
-    pub fn direct_candidate(
-        &self,
-        destination: Ipv4Addr,
-        exclude: Option<&RouteKey>,
-    ) -> Option<(Ipv4Addr, Route)> {
-        self.route_table.direct_candidate(destination, exclude)
+    pub(crate) fn routes(&self) -> &RouteTable {
+        &self.route_table
     }
 
     pub fn broadcast_routes(&self) -> Vec<(Ipv4Addr, Vec<(Ipv4Addr, Route)>)> {

@@ -1,4 +1,4 @@
-use crate::context::config::{TurnRule, is_turn_ip, turn_ip_for};
+use crate::context::config::{P2pConnectionMode, TurnRule, is_turn_ip, turn_ip_for};
 use crate::context::{NetworkAddr, ServerInfoCollection, SharedNetworkAddr, TrafficStats};
 use crate::crypto::PacketCrypto;
 use crate::nat::SubnetExternalRoute;
@@ -155,19 +155,35 @@ impl BasicOutbound {
         exclude: Option<&RouteKey>,
     ) -> anyhow::Result<bool> {
         let policy = self.policy.load();
+        let is_data = packet.msg_type().is_ok_and(MsgType::is_overlay_data);
+        let allows_relay = !is_data || policy.allows_mode(P2pConnectionMode::ClientRelay);
+        let server_route = || {
+            if is_data {
+                self.server_outbound.exists_data_route(&dest)
+            } else {
+                self.server_outbound.exists_route(&dest)
+            }
+        };
         let preferred = preferred_turn(net, &policy.turn, &dest);
         let selected_p2p = self.p2p_outbound.as_ref().and_then(|p2p| match preferred {
-            Some(PreferredTurn::Peer(turn_ip)) => {
-                p2p.get_direct_route_to_peer(dest, turn_ip, exclude)
-            }
+            Some(PreferredTurn::Peer(turn_ip)) => allows_relay
+                .then(|| {
+                    p2p.routes()
+                        .select_relay(dest, Some(turn_ip), exclude, |route| {
+                            !is_data || policy.allows_hop(route.route_key())
+                        })
+                })
+                .flatten(),
             Some(PreferredTurn::Server) => None,
-            None => p2p.get_route_by_id_excluding(&dest, exclude),
+            None => p2p.routes().select_route(dest, exclude, |route| {
+                !is_data || policy.allows_route(route)
+            }),
         });
 
         let packet = packet.into_bytes();
         if let Some(p2p) = self.p2p_outbound.as_ref() {
             if preferred == Some(PreferredTurn::Server) {
-                if self.server_outbound.exists_route(&dest) {
+                if server_route() {
                     self.server_outbound.send_raw(dest, packet).await?;
                     return Ok(true);
                 }
@@ -186,12 +202,15 @@ impl BasicOutbound {
                 }
             }
         }
-        if self.server_outbound.exists_route(&dest) {
+        if server_route() {
             self.server_outbound.send_raw(dest, packet).await?;
             return Ok(true);
         }
         if let Some(p2p) = self.p2p_outbound.as_ref()
-            && let Some((_peer, route)) = p2p.direct_candidate(dest, exclude)
+            && allows_relay
+            && let Some(route) = p2p.routes().select_relay(dest, None, exclude, |route| {
+                !is_data || policy.allows_hop(route.route_key())
+            })
         {
             match p2p.try_send_raw_to(packet, &route.route_key()) {
                 Ok(()) => return Ok(true),
@@ -228,12 +247,23 @@ impl BasicOutbound {
 
     /// 检查是否存在到目标的路由
     pub fn exists_route(&self, dest: &Ipv4Addr) -> bool {
+        let policy = self.policy.load();
         if let Some(p2p) = self.p2p_outbound.as_ref()
-            && (p2p.exists_route_by_id(dest) || p2p.direct_candidate(*dest, None).is_some())
+            && (p2p
+                .routes()
+                .select_route(*dest, None, |route| policy.allows_route(route))
+                .is_some()
+                || policy.allows_mode(P2pConnectionMode::ClientRelay)
+                    && p2p
+                        .routes()
+                        .select_relay(*dest, None, None, |route| {
+                            policy.allows_hop(route.route_key())
+                        })
+                        .is_some())
         {
             return true;
         }
-        self.server_outbound.exists_route(dest)
+        self.server_outbound.exists_data_route(dest)
     }
 
     /// Floods an already encrypted graph-control packet over all direct
@@ -337,12 +367,16 @@ impl BasicOutbound {
             .as_ref()
             .map(P2pOutbound::broadcast_routes)
             .unwrap_or_default();
+        let policy = self.policy.load();
         let mut paths = HashMap::<Ipv4Addr, Vec<BroadcastPath>>::new();
         for (target, routes) in route_snapshot {
             let candidates = routes
                 .into_iter()
-                .filter(|(owner, _)| {
-                    *owner != source && Some(*owner) != ingress_peer && *owner != net.ip
+                .filter(|(owner, route)| {
+                    *owner != source
+                        && Some(*owner) != ingress_peer
+                        && *owner != net.ip
+                        && policy.allows_route(route)
                 })
                 .map(|(owner, route)| BroadcastPath { owner, route })
                 .collect::<Vec<_>>();
@@ -372,7 +406,15 @@ impl BasicOutbound {
                 if Some(*target) == ingress_peer || *target == source {
                     continue;
                 }
-                if let Some(route) = p2p.best_direct_route(*target) {
+                let route = if policy.p2p_transports.is_none() {
+                    p2p.best_direct_route(*target)
+                        .filter(|route| policy.allows_route(route))
+                } else {
+                    p2p.routes().select_route(*target, None, |route| {
+                        route.is_direct() && policy.allows_route(route)
+                    })
+                };
+                if let Some(route) = route {
                     direct.insert(*target, route);
                 }
             }

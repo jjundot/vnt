@@ -305,6 +305,9 @@ impl P2pInboundHandler {
     ) -> anyhow::Result<()> {
         let mut net_packet = NetPacket::new(buf)?;
         let msg_type = net_packet.msg_type()?;
+        if msg_type.is_overlay_data() && !self.policy.load().allows_hop(route_key) {
+            return Ok(());
+        }
         let src_ip = Ipv4Addr::from(net_packet.src_id());
         let dest_ip = Ipv4Addr::from(net_packet.dest_id());
         if src_ip == dest_ip {
@@ -454,6 +457,9 @@ impl P2pInboundHandler {
         net_packet: NetPacket<TransmissionBytes>,
     ) -> anyhow::Result<()> {
         let msg_type = net_packet.msg_type()?;
+        if msg_type.is_overlay_data() && !self.policy.load().allows_hop(route_key) {
+            return Ok(());
+        }
         let src_ip = Ipv4Addr::from(net_packet.src_id());
         let dest_ip = Ipv4Addr::from(net_packet.dest_id());
 

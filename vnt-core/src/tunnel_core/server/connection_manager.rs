@@ -58,6 +58,8 @@ pub struct ServerTurnManager {
     event_script: EventScript,
     subnet_sync_supported: bool,
     reverse_proxy_config: Option<ConnectConfig>,
+    data_transport: Option<crate::context::config::P2pTransport>,
+    policy: RuntimePolicyStore,
     subscription_verified: Arc<AtomicBool>,
 }
 pub(crate) fn create_server_tunnel(
@@ -67,6 +69,7 @@ pub(crate) fn create_server_tunnel(
     default_interface: Option<rustp2p_core::socket::LocalInterface>,
     identity: SharedNodeIdentity,
     client_instance_id: Arc<Vec<u8>>,
+    policy: RuntimePolicyStore,
 ) -> (Vec<ServerTurnManager>, ServerOutbound, ServerRPC) {
     let mut rpc_notifier: HashMap<u32, RpcNotifier> = HashMap::new();
     let mut sender_map: HashMap<u32, Sender<(Bytes, Instant)>> = HashMap::new();
@@ -94,6 +97,7 @@ pub(crate) fn create_server_tunnel(
             r,
             notifier.clone(),
             EventScript::new(config.event_script.clone()),
+            policy.clone(),
         );
         subscription_verified_map.insert(server_id, manager.subscription_verified.clone());
         rpc_notifier.insert(server_id, notifier);
@@ -101,8 +105,12 @@ pub(crate) fn create_server_tunnel(
         server_manager_list.push(manager);
     }
     let server_info_collection = app_state.server_info_collection.clone();
-    let tunnel_to_server =
-        ServerOutbound::new(Arc::new(sender_map), server_info_collection, packet_crypto);
+    let tunnel_to_server = ServerOutbound::new(
+        Arc::new(sender_map),
+        server_info_collection,
+        packet_crypto,
+        policy,
+    );
 
     let server_rpc = ServerRPC::new(
         tunnel_to_server.clone(),
@@ -145,6 +153,7 @@ pub(crate) fn create_server_manager(
     identity: SharedNodeIdentity,
     client_instance_id: Arc<Vec<u8>>,
     network: crate::context::SharedNetworkAddr,
+    policy: RuntimePolicyStore,
 ) -> NewServerLink {
     let connect_reg_config =
         config.to_connect_config(0, default_interface, network, identity, client_instance_id);
@@ -156,6 +165,7 @@ pub(crate) fn create_server_manager(
         receiver,
         notifier.clone(),
         EventScript::new(config.event_script.clone()),
+        policy,
     );
     NewServerLink {
         subscription_verified: manager.subscription_verified.clone(),
@@ -302,6 +312,7 @@ impl ServerTurnManager {
         receiver: Receiver<(Bytes, Instant)>,
         notifier: RpcNotifier,
         event_script: EventScript,
+        policy: RuntimePolicyStore,
     ) -> Self {
         let connector = TransportClient::new();
         Self {
@@ -313,12 +324,15 @@ impl ServerTurnManager {
             event_script,
             subnet_sync_supported: false,
             reverse_proxy_config: None,
+            data_transport: None,
+            policy,
             subscription_verified: Arc::new(AtomicBool::new(false)),
         }
     }
     pub fn disconnect(&mut self) {
         self.transport_client.disconnect();
         self.reverse_proxy_config = None;
+        self.data_transport = None;
     }
 
     pub async fn connect_and_reg(
@@ -328,7 +342,15 @@ impl ServerTurnManager {
         // 域名/动态发现可能解析出多个候选地址，逐个尝试直到有能连上的。
         // 连接成功不代表地址可用，注册请求/响应也纳入本次尝试，
         // 任何一步失败都切换下一个地址
-        let connect_configs = self.config.to_connect_config().await?;
+        let mut connect_configs = self.config.to_connect_config().await?;
+        {
+            let policy = self.policy.load();
+            if policy.p2p_transports.is_some()
+                && policy.allows_mode(crate::context::config::P2pConnectionMode::ServerRelay)
+            {
+                connect_configs.sort_by_key(|candidate| !policy.allows_transport(candidate.data_transport()));
+            }
+        }
         let mut last_error: Option<anyhow::Error> = None;
         for connect_config in &connect_configs {
             match self.try_connect_and_reg(connect_config, mode).await {
@@ -374,6 +396,7 @@ impl ServerTurnManager {
             .next_timeout(Duration::from_secs(10))
             .await?;
         let response = ResponseMessage::from_slice(&buf)?;
+        self.data_transport = Some(connect_config.data_transport());
         self.reverse_proxy_config = matches!(
             &response,
             ResponseMessage::Reg(reg) if reg.reverse_proxy_supported
@@ -535,7 +558,7 @@ impl ServerTurnManager {
                         .await;
                 }
                 log::info!("已连接服务器:{}", self.config.server_addr);
-                data_handler.handle_connected();
+                data_handler.handle_connected(self.data_transport);
                 has_connected_once = true;
 
                 if let Err(e) = self.data_handle_loop(&mut receiver, &data_handler).await {
@@ -572,6 +595,7 @@ impl ServerTurnManager {
         reverse_proxy
             .sync(&mut self.transport_client, data_handler.network_addr())
             .await?;
+        let mut path_changes = self.policy.subscribe_peer();
         let mut time = crate::utils::time::now_ts_ms();
         let mut ping_interval = tokio::time::interval(Duration::from_secs(5));
         let mut subnet_sync_interval = tokio::time::interval_at(
@@ -585,11 +609,23 @@ impl ServerTurnManager {
                     if expired < Instant::now(){
                         continue;
                     }
+                    if let Ok(packet) = NetPacket::new(&buf)
+                        && packet.msg_type().is_ok_and(MsgType::is_overlay_data)
+                        && !data_handler.allows_relay_data(self.data_transport)
+                    {
+                        continue;
+                    }
                     self.transport_client.send(buf).await?;
                 }
                 rs = self.transport_client.next() => {
                     time = crate::utils::time::now_ts_ms();
                     let data = rs?;
+                    if let Ok(packet) = NetPacket::new(&data)
+                        && packet.msg_type().is_ok_and(MsgType::is_overlay_data)
+                        && !data_handler.allows_relay_data(self.data_transport)
+                    {
+                        continue;
+                    }
                     if let Ok(packet) = NetPacket::new(&data)
                         && matches!(packet.msg_type(), Ok(MsgType::ReverseProxy))
                     {
@@ -598,6 +634,18 @@ impl ServerTurnManager {
                     }
                     if let Err(e) = data_handler.handle(&mut self.transport_client,data, &self.notifier,time).await{
                         log::warn!("Error handling data: {:?}", e);
+                    }
+                }
+                Ok(()) = path_changes.changed() => {
+                    let policy = self.policy.load();
+                    let needs_alternate = policy.allows_mode(crate::context::config::P2pConnectionMode::ServerRelay)
+                        && !policy.allows_server_relay(self.data_transport);
+                    if needs_alternate
+                        && self.config.to_connect_config().await.is_ok_and(|candidates| {
+                            candidates.iter().any(|candidate| policy.allows_server_relay(Some(candidate.data_transport())))
+                        })
+                    {
+                        bail!("reconnecting server to use an allowed data transport");
                     }
                 }
                 _ = reverse_proxy.changed() => {

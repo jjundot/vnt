@@ -121,6 +121,22 @@ pub enum MsgType {
     SubscriptionConfigAck = 32,
     ReverseProxy = 34,
 }
+
+impl MsgType {
+    pub(crate) fn is_overlay_data(self) -> bool {
+        matches!(
+            self,
+            Self::Turn
+                | Self::Broadcast
+                | Self::ExcludeBroadcast
+                | Self::TargetBroadcast
+                | Self::Ikev2Relay
+                | Self::WireGuardRelay
+                | Self::Quic
+        )
+    }
+}
+
 impl From<MsgType> for u8 {
     fn from(val: MsgType) -> Self {
         val as u8

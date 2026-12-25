@@ -295,7 +295,8 @@ async fn direct_peer_probe_task(
             continue;
         };
         let current_identity = identity.get();
-        let configured_peers = policy.load().peer_address.clone();
+        let current_policy = policy.load();
+        let configured_peers = current_policy.peer_address.clone();
         dynamic_cache.retain(|source, _| configured_peers.contains(source));
         let mut peers = Vec::new();
         for peer in configured_peers.iter() {
@@ -339,7 +340,10 @@ async fn direct_peer_probe_task(
                 }
             };
             for (protocol, address) in resolved {
-                if route_table.has_direct_endpoint(protocol, address) {
+                if !current_policy.allows_transport(
+                    crate::context::config::P2pTransport::from_endpoint(protocol.is_tcp(), address),
+                ) || route_table.has_direct_endpoint(protocol, address)
+                {
                     continue;
                 }
                 let socket_manager = socket_manager.clone();

@@ -528,12 +528,75 @@ impl FromStr for DeviceMode {
     }
 }
 
+/// Allowed physical transport for the local hop of an overlay data path.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum P2pTransport {
+    Tcp6,
+    Udp6,
+    Tcp4,
+    Udp4,
+}
+
+impl P2pTransport {
+    pub(crate) fn from_endpoint(tcp: bool, addr: SocketAddr) -> Self {
+        let ipv4 = match addr.ip() {
+            std::net::IpAddr::V4(_) => true,
+            std::net::IpAddr::V6(ip) => ip.to_ipv4_mapped().is_some(),
+        };
+        match (tcp, ipv4) {
+            (true, false) => Self::Tcp6,
+            (false, false) => Self::Udp6,
+            (true, true) => Self::Tcp4,
+            (false, true) => Self::Udp4,
+        }
+    }
+}
+
+impl From<PunchPolicy> for P2pTransport {
+    fn from(policy: PunchPolicy) -> Self {
+        match policy {
+            PunchPolicy::IPv4Tcp => Self::Tcp4,
+            PunchPolicy::IPv4Udp => Self::Udp4,
+            PunchPolicy::IPv6Tcp => Self::Tcp6,
+            PunchPolicy::IPv6Udp => Self::Udp6,
+        }
+    }
+}
+
+pub(crate) fn restrict_punch_model(
+    model: PunchPolicySet,
+    transports: Option<&[P2pTransport]>,
+) -> PunchPolicySet {
+    let Some(transports) = transports else {
+        return model;
+    };
+    let mut allowed = PunchPolicySet::empty();
+    for policy in PUNCH_POLICIES {
+        if model.is_match(policy) && transports.contains(&policy.into()) {
+            allowed.or(policy);
+        }
+    }
+    allowed
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum P2pConnectionMode {
+    Direct,
+    ClientRelay,
+    ServerRelay,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Config {
     pub server_addr: Vec<ProtocolAddress>,
     pub peer_address: Vec<PeerAddress>,
     pub turn: Vec<TurnRule>,
     pub punch_model: Vec<PunchRule>,
+    /// Absent preserves automatic selection. An explicit empty list permits no data paths.
+    pub p2p_transports: Option<Vec<P2pTransport>>,
+    pub p2p_connection_modes: Option<Vec<P2pConnectionMode>>,
     pub cert_mode: CertValidationMode,
     pub network_code: String,
     pub device_id: String,
@@ -718,6 +781,18 @@ impl Config {
         insert_string_array(&mut table, "peer_address", &self.peer_address);
         insert_string_array(&mut table, "turn", &self.turn);
         insert_string_array(&mut table, "punch_model", &self.punch_model);
+        if let Some(values) = &self.p2p_transports {
+            table.insert(
+                "p2p_transports".into(),
+                toml::Value::try_from(values).expect("serializable P2P policy"),
+            );
+        }
+        if let Some(values) = &self.p2p_connection_modes {
+            table.insert(
+                "p2p_connection_modes".into(),
+                toml::Value::try_from(values).expect("serializable P2P policy"),
+            );
+        }
         if self.cert_mode != CertValidationMode::default() {
             table.insert("cert_mode".into(), self.cert_mode.to_string().into());
         }
@@ -1102,6 +1177,22 @@ mod tests {
             stream.write_all(response.as_bytes()).await.unwrap();
         });
         address
+    }
+
+    #[test]
+    fn p2p_allow_lists_preserve_absence_and_explicit_empty_lists() {
+        let default = Config::default().to_toml_string();
+        assert!(!default.contains("p2p_transports"));
+        assert!(!default.contains("p2p_connection_modes"));
+
+        let config = Config {
+            p2p_transports: Some(vec![P2pTransport::Tcp6, P2pTransport::Tcp4]),
+            p2p_connection_modes: Some(vec![]),
+            ..Config::default()
+        };
+        let toml = config.to_toml_string().parse::<toml::Table>().unwrap();
+        assert_eq!(toml["p2p_transports"].as_array().unwrap()[0].as_str(), Some("tcp6"));
+        assert!(toml["p2p_connection_modes"].as_array().unwrap().is_empty());
     }
 
     #[test]

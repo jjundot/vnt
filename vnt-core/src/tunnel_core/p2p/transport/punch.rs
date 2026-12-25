@@ -1,4 +1,4 @@
-use crate::context::config::{PunchRule, allow_punch, punch_model_for};
+use crate::context::config::{PunchRule, allow_punch, punch_model_for, restrict_punch_model};
 use crate::context::nat::{MyNatInfo, PunchBackoff};
 use crate::context::{ServerInfoCollection, SharedNetworkAddr};
 use crate::crypto::PacketCrypto;
@@ -119,7 +119,7 @@ pub async fn punch_task(
             .into_iter()
             .filter_map(|dest_ip| {
                 let mut punch_info = (ctx.punch_info_getter)(dest_ip)?;
-                let missing = automatic_policies(&route_table, &dest_ip, &punch_info.punch_model);
+                let missing = automatic_policies(&route_table, &dest_ip, &punch_info.punch_model, ctx.policy.load().p2p_transports.as_deref());
                 if !has_any_punch_policy(&missing) {
                     return None;
                 }
@@ -303,11 +303,18 @@ impl NatPuncher {
         dest_ip: Ipv4Addr,
         punch_info: &PunchInfo,
     ) -> Option<(PunchModel, PunchPolicySet)> {
-        if self.routes.p2p_num(&dest_ip) > 0 {
+        if self.has_allowed_direct_route(dest_ip) {
             return None;
         }
         let policy = self.policy.load();
-        effective_punch_model(&policy.punch_model, dest_ip, punch_info.punch_model.clone())
+        effective_punch_model(
+            &policy.punch_model,
+            dest_ip,
+            restrict_punch_model(
+                punch_info.punch_model.clone(),
+                policy.p2p_transports.as_deref(),
+            ),
+        )
     }
     pub(crate) fn lan_route_established(&self, peer: Ipv4Addr, endpoint: SocketAddr, lan: bool) {
         if !lan {
@@ -329,10 +336,22 @@ impl NatPuncher {
         }
     }
 
+    fn has_allowed_direct_route(&self, dest: Ipv4Addr) -> bool {
+        let policy = self.policy.load();
+        if policy.p2p_transports.is_none() {
+            return self.routes.p2p_num(&dest) > 0;
+        }
+        self.routes
+            .select_route(dest, None, |route| {
+                route.is_direct() && policy.allows_hop(route.route_key())
+            })
+            .is_some()
+    }
+
     fn stopped(&self, src: Ipv4Addr, dest: Ipv4Addr) -> bool {
         self.policy.load().no_punch
             || self.network.ip() != Some(src)
-            || self.routes.p2p_num(&dest) > 0
+            || self.has_allowed_direct_route(dest)
     }
 
     fn spawn_punch(
@@ -390,8 +409,19 @@ fn automatic_policies(
     routes: &RouteTable,
     ip: &Ipv4Addr,
     configured: &PunchPolicySet,
+    transports: Option<&[crate::context::config::P2pTransport]>,
 ) -> PunchPolicySet {
-    if routes.p2p_num(ip) > 0 {
+    let has_direct = if let Some(transports) = transports {
+        routes.select_route(*ip, None, |route| {
+            let key = route.route_key();
+            route.is_direct() && transports.contains(&crate::context::config::P2pTransport::from_endpoint(
+                key.protocol().is_tcp(), key.peer_addr(),
+            ))
+        }).is_some()
+    } else {
+        routes.p2p_num(ip) > 0
+    };
+    if has_direct {
         return PunchPolicySet::empty();
     }
     routes.missing_punch_policies(ip, configured)
@@ -853,7 +883,7 @@ pub async fn gossip_punch_task(
             let Some(mut self_info) = (ctx.punch_info_getter)(dest_ip) else {
                 continue;
             };
-            let missing = automatic_policies(&route_table, &dest_ip, &self_info.punch_model);
+            let missing = automatic_policies(&route_table, &dest_ip, &self_info.punch_model, ctx.policy.load().p2p_transports.as_deref());
             if !has_any_punch_policy(&missing) {
                 continue;
             }
@@ -1096,16 +1126,16 @@ mod tests {
         assert!(!has_any_punch_policy(&automatic_policies(
             &routes,
             &peer,
-            &configured
+            &configured, None
         )));
         routes.remove_oldest_route(cutoff, &backoff);
         assert!(backoff.should_punch(peer));
         assert_eq!(routes.get_route_by_id(&peer).unwrap().route_key(), v4);
-        let next = automatic_policies(&routes, &peer, &configured);
+        let next = automatic_policies(&routes, &peer, &configured, None);
         assert!(!has_any_punch_policy(&next));
         assert!(!next.is_match(PunchPolicy::IPv4Udp));
         routes.remove_route_key(&v4);
-        assert!(automatic_policies(&routes, &peer, &configured).is_match(PunchPolicy::IPv4Udp));
+        assert!(automatic_policies(&routes, &peer, &configured, None).is_match(PunchPolicy::IPv4Udp));
     }
 
     #[test]

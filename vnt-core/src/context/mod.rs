@@ -1,4 +1,4 @@
-use crate::context::config::{Config, punch_model_for};
+use crate::context::config::{Config, punch_model_for, restrict_punch_model};
 use crate::context::nat::{MyNatInfo, PunchBackoff};
 use crate::nat::SubnetExternalRoute;
 use crate::protocol::client_message::PunchInfo;
@@ -456,6 +456,7 @@ pub struct ServerNodeInfo {
     pub server_id: u32,
     pub server_addr: ProtocolAddress,
     pub connected: bool,
+    pub(crate) data_transport: Option<crate::context::config::P2pTransport>,
     pub rtt: Option<u32>,
     pub data_version: u64,
     pub client_map: HashMap<Ipv4Addr, ClientSimpleInfo>,
@@ -685,12 +686,32 @@ impl ServerInfoCollection {
         *guard = client_simple_map.into_values().collect();
         changed
     }
+    pub(crate) fn set_server_data_transport(
+        &self,
+        server_id: u32,
+        transport: Option<crate::context::config::P2pTransport>,
+    ) {
+        self.server_node_map
+            .write()
+            .entry(server_id)
+            .or_default()
+            .data_transport = transport;
+    }
+
+    pub(crate) fn server_data_transport(
+        &self,
+        server_id: u32,
+    ) -> Option<crate::context::config::P2pTransport> {
+        self.server_node_map.read().get(&server_id)?.data_transport
+    }
+
     pub fn set_server_connected(&self, server_id: u32, val: bool) -> bool {
         let mut mutex_guard = self.server_node_map.write();
         let server_node = mutex_guard.entry(server_id).or_default();
         let old = server_node.connected;
         server_node.connected = val;
         if !val {
+            server_node.data_transport = None;
             // Keep historical entries for device lists, but never reactivate
             // them merely because the transport reconnects. Version zero asks
             // the server for a fresh snapshot after registration.
@@ -1348,7 +1369,12 @@ impl AppState {
             .config
             .lock()
             .as_ref()
-            .map(|config| punch_model_for(&config.punch_model, &target))
+            .map(|config| {
+                restrict_punch_model(
+                    punch_model_for(&config.punch_model, &target),
+                    config.p2p_transports.as_deref(),
+                )
+            })
             .unwrap_or_else(rustp2p_core::punch::PunchPolicySet::all);
         self.nat_info.get().map(|info| PunchInfo {
             nat_info: self.network.filter_punch_candidates(info),

@@ -170,27 +170,35 @@ impl RouteTable {
     /// 获取指定 ID 的最优路由
     pub fn get_route_by_id(&self, id: &Ipv4Addr) -> anyhow::Result<Route> {
         self.inner
-            .get_by_id(id, None)
+            .get_by_id(id, None, |_| true)
             .ok_or_else(|| anyhow::anyhow!("route not found for {}", id))
     }
 
-    /// Gets the best usable route while excluding the physical ingress route
-    /// and every RouteKey owned by the same upstream node.
-    pub fn get_route_by_id_excluding(
-        &self,
-        id: &Ipv4Addr,
-        exclude: Option<&RouteKey>,
-    ) -> Option<Route> {
-        self.inner.get_by_id(id, exclude)
-    }
-
-    pub fn get_direct_route_to_peer(
+    pub(crate) fn select_route(
         &self,
         destination: Ipv4Addr,
-        peer: Ipv4Addr,
         exclude: Option<&RouteKey>,
+        allowed: impl Fn(&Route) -> bool,
     ) -> Option<Route> {
-        self.inner.direct_route_to_peer(destination, peer, exclude)
+        self.inner.get_by_id(&destination, exclude, allowed)
+    }
+
+    pub(crate) fn select_relay(
+        &self,
+        destination: Ipv4Addr,
+        peer: Option<Ipv4Addr>,
+        exclude: Option<&RouteKey>,
+        allowed: impl Fn(&Route) -> bool,
+    ) -> Option<Route> {
+        match peer {
+            Some(peer) => self
+                .inner
+                .direct_route_to_peer(destination, peer, exclude, allowed),
+            None => self
+                .inner
+                .direct_candidate(destination, exclude, allowed)
+                .map(|(_, route)| route),
+        }
     }
 
     /// 检查是否存在到指定 ID 的路由
@@ -327,12 +335,13 @@ impl RouteTable {
     /// Returns the deterministic opportunity-forwarding candidate for a
     /// destination. Candidates are grouped by direct peer identity and the
     /// best physical RouteKey of that peer is selected.
+    #[cfg(test)]
     pub fn direct_candidate(
         &self,
         destination: Ipv4Addr,
         exclude: Option<&RouteKey>,
     ) -> Option<(Ipv4Addr, Route)> {
-        self.inner.direct_candidate(destination, exclude)
+        self.inner.direct_candidate(destination, exclude, |_| true)
     }
 
     pub fn route_owner(&self, route_key: &RouteKey) -> Option<Ipv4Addr> {
@@ -490,14 +499,19 @@ impl RouteTable {
 }
 
 impl RouteTableInner {
-    fn get_by_id(&self, id: &Ipv4Addr, exclude: Option<&RouteKey>) -> Option<Route> {
+    fn get_by_id(
+        &self,
+        id: &Ipv4Addr,
+        exclude: Option<&RouteKey>,
+        allowed: impl Fn(&Route) -> bool,
+    ) -> Option<Route> {
         let now = Instant::now();
         let state = self.state.read();
         let excluded_owner = exclude.and_then(|key| state.route_key_owner.get(key).copied());
         let list = state.route_table.get(id)?;
         let usable = |route: &&Route| {
             let key = route.route_key();
-            if exclude == Some(&key) {
+            if !allowed(route) || exclude == Some(&key) {
                 return false;
             }
             let owner = state.route_key_owner.get(&key).copied();
@@ -523,6 +537,7 @@ impl RouteTableInner {
         destination: Ipv4Addr,
         peer: Ipv4Addr,
         exclude: Option<&RouteKey>,
+        allowed: impl Fn(&Route) -> bool,
     ) -> Option<Route> {
         let now = Instant::now();
         let state = self.state.read();
@@ -534,6 +549,7 @@ impl RouteTableInner {
         }
         let routes = state.route_table.get(&peer)?.iter().filter(|route| {
             route.is_direct()
+                && allowed(route)
                 && exclude != Some(&route.route_key())
                 && state.route_key_owner.get(&route.route_key()).copied() == Some(peer)
         });
@@ -551,6 +567,7 @@ impl RouteTableInner {
         &self,
         destination: Ipv4Addr,
         exclude: Option<&RouteKey>,
+        allowed: impl Fn(&Route) -> bool,
     ) -> Option<(Ipv4Addr, Route)> {
         let now = Instant::now();
         let state = self.state.read();
@@ -565,6 +582,7 @@ impl RouteTableInner {
                 .iter()
                 .filter(|route| {
                     route.is_direct()
+                        && allowed(route)
                         && exclude != Some(&route.route_key())
                         && state.route_key_owner.get(&route.route_key()).copied() == Some(*peer)
                 })
@@ -927,6 +945,24 @@ mod tests {
     use crate::tunnel_core::p2p::node_info::{NodeInfo, NodeInfoMap};
 
     /// rtt 极大（>39s）时分母不能 u32 溢出（debug 构建下溢出会 panic）
+    #[test]
+    fn transport_filter_uses_an_allowed_alternate_and_relay_hop() {
+        let table = RouteTable::new();
+        let peer = Ipv4Addr::new(10, 26, 0, 2);
+        let target = Ipv4Addr::new(10, 26, 0, 3);
+        let udp = RouteKey::new(Protocol::UDP, "[::1]:2101".parse().unwrap(), "[::1]:3101".parse().unwrap());
+        let tcp = RouteKey::new(Protocol::TCP, "127.0.0.1:2102".parse().unwrap(), "127.0.0.1:3102".parse().unwrap());
+        table.add_owner_route(peer, udp);
+        table.add_owner_route(peer, tcp);
+        table.add_probe_route(peer, Route::from(udp, 1, 1), false);
+        table.add_probe_route(peer, Route::from(tcp, 1, 100), false);
+        let transport_allowed = |route: &Route| route.route_key().protocol().is_tcp();
+        assert_eq!(table.select_route(peer, None, transport_allowed).unwrap().route_key(), tcp);
+        assert_eq!(table.select_relay(target, Some(peer), None, transport_allowed).unwrap().route_key(), tcp);
+        assert!(table.select_relay(target, None, Some(&udp), transport_allowed).is_none());
+        assert!(table.select_route(peer, None, |_| false).is_none());
+    }
+
     #[test]
     fn test_get_channel_score_large_rtt_no_overflow() {
         let score = get_channel_score(u32::MAX, 0, false, false);

@@ -67,6 +67,8 @@ pub fn merge_present_config(
     overlay!("peer_address", peer_address);
     overlay!("turn", turn);
     overlay!("punch_model", punch_model);
+    overlay!("p2p_transports", p2p_transports);
+    overlay!("p2p_connection_modes", p2p_connection_modes);
     overlay!("compress", compress);
     overlay!("rtx", rtx);
     overlay!("fec", fec);
