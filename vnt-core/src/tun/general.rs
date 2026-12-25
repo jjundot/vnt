@@ -853,6 +853,10 @@ async fn out_device_loop(
             }
         } else {
             #[cfg(target_os = "android")]
+            if enhanced_outbound.try_handle_android_tun_outbound(bytes_mut.as_ref()) {
+                continue;
+            }
+            #[cfg(target_os = "android")]
             let bytes_mut = {
                 let mut bytes_mut = bytes_mut;
                 if !tcp_nat.lock().unwrap().outbound(

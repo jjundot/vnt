@@ -1,4 +1,5 @@
 use crate::context::config::{Config, LanMode, LanPolicy, VirtualIp, parse_lan_policies};
+use crate::core::android_tun_dns::ANDROID_TUN_DNS_IP;
 #[cfg(target_os = "android")]
 use crate::dns_router::{DnsRouterMode, effective_domestic_dns};
 use crate::dns_router::{RoutePolicyMode, effective_overseas_dns};
@@ -18,6 +19,8 @@ pub struct AndroidRoutePlan {
     gateway_tags: std::collections::BTreeMap<Ipv4Addr, u8>,
     overseas_dns: Vec<Ipv4Addr>,
     dns_port: Option<u16>,
+    tun_dns_ip: Option<Ipv4Addr>,
+    block_ipv6: bool,
     split_dns: bool,
 }
 
@@ -64,10 +67,13 @@ impl AndroidRoutePlan {
             );
         }
         let overseas_dns = effective_overseas_dns(&config.overseas_dns, &config.dns);
+        let tun_dns_ip = (split_dns && !hotspot).then_some(ANDROID_TUN_DNS_IP);
+        let block_ipv6 = !hotspot && mode == Some(RoutePolicyMode::Full);
         let force = lan
             .iter()
             .copied()
-            .chain(overseas_dns.iter().map(|ip| Ipv4Net::new_assert(*ip, 32)));
+            .chain(overseas_dns.iter().map(|ip| Ipv4Net::new_assert(*ip, 32)))
+            .chain(tun_dns_ip.map(|ip| Ipv4Net::new_assert(ip, 32)));
         let direct = cidr_set::reserved_non_routable_cidrs()
             .into_iter()
             .chain(local.iter().copied())
@@ -108,6 +114,8 @@ impl AndroidRoutePlan {
             gateway_tags: Default::default(),
             overseas_dns,
             dns_port: None,
+            tun_dns_ip,
+            block_ipv6,
             split_dns,
         })
     }
@@ -149,6 +157,12 @@ impl super::NetworkManager {
             &geoip.cidrs(),
         )?;
         if start_dns {
+            geoip.update_config(
+                config.geoip_url.clone(),
+                config.geoip_update_interval_hours,
+            );
+            self.android_tun_dns
+                .set_reject_external_ipv6(plan.block_ipv6);
             if hotspot && kernel_nat {
                 for policy in &plan.policies {
                     if policy.mode != LanMode::Direct && let Some(gateway) = policy.gateway {
@@ -157,23 +171,38 @@ impl super::NetworkManager {
                 }
             }
             if plan.split_dns {
-                plan.dns_port = Some(
-                    controller
-                        .start_android_dns(
-                            config,
-                            virtual_ip.ip(),
-                            if mode == Some(RoutePolicyMode::Smart) {
-                                DnsRouterMode::SmartSplit
-                            } else {
-                                DnsRouterMode::Direct
-                            },
-                            effective_domestic_dns(&config.domestic_dns),
-                            plan.overseas_dns.clone(),
-                            plan.policies.clone(),
-                        )
-                        .await?,
-                );
+                let dns_mode = if mode == Some(RoutePolicyMode::Smart) {
+                    DnsRouterMode::SmartSplit
+                } else {
+                    DnsRouterMode::Direct
+                };
+                if hotspot {
+                    self.android_tun_dns.set_dns_handler(None);
+                    plan.dns_port = Some(
+                        controller
+                            .start_android_dns(
+                                config,
+                                virtual_ip.ip(),
+                                dns_mode,
+                                effective_domestic_dns(&config.domestic_dns),
+                                plan.overseas_dns.clone(),
+                                plan.policies.clone(),
+                            )
+                            .await?,
+                    );
+                } else {
+                    controller.start_android_tun_dns(
+                        config,
+                        virtual_ip.ip(),
+                        dns_mode,
+                        effective_domestic_dns(&config.domestic_dns),
+                        plan.overseas_dns.clone(),
+                        plan.policies.clone(),
+                        self.android_tun_dns.clone(),
+                    );
+                }
             } else {
+                self.android_tun_dns.set_dns_handler(None);
                 controller.stop_split_dns();
             }
         }
@@ -223,9 +252,24 @@ mod tests {
         )
         .unwrap();
         assert!(plan.split_dns);
-        for address in ["10.26.0.2", "1.2.3.2", "1.1.1.1", "8.8.8.8"] {
+        assert_eq!(plan.tun_dns_ip, Some(ANDROID_TUN_DNS_IP));
+        assert!(!plan.block_ipv6);
+        for address in ["10.26.0.2", "1.2.3.2", "1.1.1.1", "8.8.8.8", "198.18.0.2"] {
             assert!(includes(&plan.vpn, address), "{address}");
         }
+        let full_plan = AndroidRoutePlan::build(
+            &config,
+            &routes(),
+            virtual_ip(),
+            Some(RoutePolicyMode::Full),
+            false,
+            &["192.168.8.0/24".parse().unwrap()],
+            &cn(),
+        )
+        .unwrap();
+        assert!(!full_plan.split_dns);
+        assert_eq!(full_plan.tun_dns_ip, None);
+        assert!(full_plan.block_ipv6);
         for address in ["223.5.5.5", "1.8.0.1", "192.168.8.1", "9.9.9.9"] {
             assert!(!includes(&plan.vpn, address), "{address}");
         }

@@ -80,6 +80,7 @@ const toggleSection = (key) => {
 };
 const lanOptions = ref({ interfaces: [], devices: [] });
 const policyRows = ref([]);
+const defaultExitIp = ref("");
 const submitted = ref(false);
 const peerList = ref([]);
 const runningIp = ref("");
@@ -106,9 +107,14 @@ function preparePolicies() {
   submitted.value = true;
   const invalidRule = errors.value.findIndex((e) => e.gateway || e.sources.some(Boolean));
   const invalidIface = ifaceErrors.value.findIndex(Boolean);
+  const invalidCustomDefault = (formData.value.input || []).some((item) => isDefaultInputEntry(item));
   const error = invalidRule >= 0
     ? "规则 " + (invalidRule + 1) + "：" + (errors.value[invalidRule].sources.find(Boolean) || errors.value[invalidRule].gateway)
-    : invalidIface >= 0 ? ifaceErrors.value[invalidIface] : defaultError.value || targetDirectErrors.value.find(Boolean);
+    : invalidIface >= 0
+      ? ifaceErrors.value[invalidIface]
+      : defaultError.value
+        || targetDirectErrors.value.find(Boolean)
+        || (invalidCustomDefault ? "默认出口 (0.0.0.0/0) 请在「默认策略 → 默认出口网关」中设置，无需写入自定义入栈网段" : "");
   if (error) {
     editMode.value = "form";
     sectionExpanded.value.network = true;
@@ -129,6 +135,22 @@ function preparePolicies() {
 // 打开编辑器时重置折叠状态；已有数据的分区自动展开，避免配置被藏起来
 const resetSections = (data) => {
   if (!Array.isArray(data.lan_policies)) data.lan_policies = [];
+  if (!Array.isArray(data.input)) data.input = [];
+  let extractedExit = "";
+  const customInputs = [];
+  for (const item of data.input) {
+    if (isDefaultInputEntry(item)) {
+      const entry = String(item || "");
+      const separator = entry.indexOf(",");
+      if (!extractedExit && separator >= 0) {
+        extractedExit = entry.slice(separator + 1).trim();
+      }
+    } else {
+      customInputs.push(item);
+    }
+  }
+  defaultExitIp.value = extractedExit;
+  data.input = customInputs;
   sectionExpanded.value = { ...DEFAULT_SECTIONS };
   policyRows.value = data.lan_policies.map(parsePolicy);
   submitted.value = false;
@@ -187,6 +209,7 @@ watch(
     peerList.value = [];
     runningIp.value = "";
     isInstanceRunning.value = false;
+    defaultExitIp.value = "";
     formData.value = emptyFormData();
     resetSections(formData.value);
     subscriptionPreview.value = null;
@@ -251,11 +274,20 @@ const switchToStructuredMode = (mode) => {
 const switchToFormMode = () => switchToStructuredMode("form");
 const switchToSubscriptionMode = () => switchToStructuredMode("subscription");
 
+const buildTomlPayload = () => {
+  const trimmedExit = String(defaultExitIp.value || "").trim();
+  const customInputs = (formData.value.input || []).filter((item) => !isDefaultInputEntry(item));
+  return {
+    ...formData.value,
+    input: trimmedExit ? [`0.0.0.0/0,${trimmedExit}`, ...customInputs] : customInputs,
+  };
+};
+
 const switchToTomlMode = () => {
   if (!canEdit.value || editMode.value === "toml") return;
   try {
     if (!preparePolicies()) return;
-    const merged = formToToml(formData.value, sourceToml.value);
+    const merged = formToToml(buildTomlPayload(), sourceToml.value);
     editorContent.value = merged || (!editorFileName.value ? NEW_CONFIG_TEMPLATE : "");
     editMode.value = "toml";
   } catch (error) {
@@ -336,7 +368,7 @@ const handleSave = async (andReload = false) => {
         return;
       }
       if (!preparePolicies()) return;
-      configContent = formToToml(formData.value, sourceToml.value);
+      configContent = formToToml(buildTomlPayload(), sourceToml.value);
     }
 
     saving.value = true;
@@ -448,31 +480,11 @@ const removeOverseasDomain = (index) => {
   formData.value.overseas_domains.splice(index, 1);
 };
 
-// 远端出口节点 IP：与 input 中的 "0.0.0.0/0,<IP>" 双向同步
+// 判断是否为 0.0.0.0/0 默认出口规则（由「默认出口网关」独立管理，不展示在自定义入栈网段中）
 const isDefaultInputEntry = (item) => {
   const [cidr] = String(item || "").split(",").map((s) => s.trim());
   return cidr === "0.0.0.0/0";
 };
-const defaultExitIp = computed({
-  get: () => {
-    for (const item of formData.value.input || []) {
-      const entry = String(item || "");
-      const separator = entry.indexOf(",");
-      if (separator >= 0 && isDefaultInputEntry(entry)) {
-        return entry.slice(separator + 1).trim();
-      }
-    }
-    return "";
-  },
-  set: (value) => {
-    const trimmed = String(value || "").trim();
-    const rest = (formData.value.input || []).filter((item) => !isDefaultInputEntry(item));
-    if (trimmed) {
-      rest.unshift(`0.0.0.0/0,${trimmed}`);
-    }
-    formData.value.input = rest;
-  },
-});
 
 // geoip:cn 快捷开关：在 direct_route 中增删 "geoip:cn"
 const geoipCnEnabled = computed({
@@ -904,20 +916,20 @@ const sectionChevronClass = (expanded) =>
                   </template>
                 </p>
 
-                <!-- 远端出口节点 IP（与 input 的 0.0.0.0/0,<IP> 双向同步） -->
+                <!-- 默认出口网关（独立于下方自定义入栈网段展示） -->
                 <div
                   v-if="formData.route_policy === 'smart' || formData.route_policy === 'full' || defaultError"
                   class="mt-3 rounded-lg border border-indigo-200/80 bg-indigo-50/40 p-3 dark:border-indigo-800/60 dark:bg-indigo-950/20"
                 >
                   <div class="mb-1.5 flex flex-wrap items-center justify-between gap-2">
                     <label class="flex items-center text-xs font-semibold text-slate-700 dark:text-slate-200">
-                      远端出口节点 IP（虚拟网内 IP）
+                      默认出口网关（远端 VNT 节点 IP）
                     </label>
-                    <span class="font-mono text-[11px] text-slate-400">自动同步至 input: 0.0.0.0/0,&lt;IP&gt;</span>
+                    <span class="text-[11px] text-slate-400">独立管理，不会出现在自定义路由表</span>
                   </div>
                   <GatewayPicker v-model="defaultExitIp" :nodes="nodes" :error="defaultError" optional />
                   <p v-if="defaultExitIp && !defaultError" class="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-                    已绑定默认出口 <code class="rounded bg-white px-1 font-mono dark:bg-slate-800">0.0.0.0/0,{{ defaultExitIp }}</code>（请确保远端节点配置了 <code class="rounded bg-white px-1 font-mono dark:bg-slate-800">output = ["0.0.0.0/0"]</code>）。
+                    已绑定默认出口网关 <code class="rounded bg-white px-1 font-mono dark:bg-slate-800">{{ defaultExitIp }}</code>（请确保远端节点配置了 <code class="rounded bg-white px-1 font-mono dark:bg-slate-800">output = ["0.0.0.0/0"]</code>）。
                   </p>
                   <p v-else-if="formData.auto_sync_subnet" class="mt-1.5 text-[11px] text-emerald-600 dark:text-emerald-400">
                     已开启「自动同步子网」，将自动使用远端节点上报的 0.0.0.0/0 出口；也可在此手动指定固定出口。
@@ -1283,9 +1295,9 @@ const sectionChevronClass = (expanded) =>
               <div class="space-y-4">
                 <div>
                   <label class="mb-2 flex flex-wrap items-center text-sm font-medium text-slate-600 dark:text-slate-300">
-                    入栈网段
+                    自定义入栈网段
                     <ConfigHelp :help="configHelp.input" />
-                    <span class="text-xs text-slate-500 ml-1">格式: CIDR,目标IP</span>
+                    <span class="text-xs text-slate-500 ml-1">格式: CIDR,目标IP（不含默认出口网关）</span>
                   </label>
                   <div class="space-y-2">
                     <div v-for="(item, idx) in formData.input" :key="idx" class="flex gap-2">

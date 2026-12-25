@@ -260,6 +260,7 @@ impl RouteController {
             lan_policies: policies.into(),
             default_overseas_gateway: None,
             gateway_overrides: self.inner.gateway_overrides.clone(),
+            tun_dns_bridge: None,
         };
         {
             let guard = self.inner.dns_runtime.lock();
@@ -282,6 +283,56 @@ impl RouteController {
         let port = runtime.listen_addr().port();
         *self.inner.dns_runtime.lock() = Some(runtime);
         Ok(port)
+    }
+
+    #[cfg(target_os = "android")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_android_tun_dns(
+        &self,
+        config: &crate::context::config::Config,
+        ip: Ipv4Addr,
+        mode: DnsRouterMode,
+        domestic_dns: Vec<Ipv4Addr>,
+        overseas_dns: Vec<Ipv4Addr>,
+        policies: Vec<crate::context::config::LanPolicy>,
+        bridge: Arc<crate::core::android_tun_dns::AndroidTunDnsBridge>,
+    ) {
+        self.inner.geosite.initialize_sync();
+        self.inner
+            .geosite
+            .set_custom_domains(&config.direct_domains, &config.overseas_domains);
+        let virtual_dns = crate::core::android_tun_dns::ANDROID_TUN_DNS_IP;
+        let cfg = RuntimeDnsConfig {
+            mode,
+            domestic_dns,
+            overseas_dns,
+            physical_interface: self.inner.physical_interface.clone(),
+            tunnel_local_ip: Some(ip),
+            lan_policies: policies.into(),
+            default_overseas_gateway: None,
+            gateway_overrides: self.inner.gateway_overrides.clone(),
+            tun_dns_bridge: Some(bridge.clone()),
+        };
+        {
+            let guard = self.inner.dns_runtime.lock();
+            if let Some(runtime) = guard.as_ref()
+                && runtime.listen_addr().ip() == IpAddr::V4(virtual_dns)
+            {
+                runtime.reconfigure(cfg);
+                runtime.clear_cache();
+                bridge.set_dns_handler(Some(runtime.query_handler()));
+                return;
+            }
+        }
+        self.stop_split_dns();
+        let runtime = SplitDnsRuntime::start_in_process(
+            virtual_dns,
+            cfg,
+            self.inner.geoip.clone(),
+            self.inner.geosite.clone(),
+        );
+        bridge.set_dns_handler(Some(runtime.query_handler()));
+        *self.inner.dns_runtime.lock() = Some(runtime);
     }
 
     fn effective_wants_geoip(
@@ -571,6 +622,8 @@ impl RouteController {
             lan_policies: state.lan_policies.clone().into(),
             default_overseas_gateway: state.preset_gateway,
             gateway_overrides: self.inner.gateway_overrides.clone(),
+            #[cfg(any(target_os = "android", test))]
+            tun_dns_bridge: None,
         };
 
         // Reuse existing listener if already bound on a compatible address.

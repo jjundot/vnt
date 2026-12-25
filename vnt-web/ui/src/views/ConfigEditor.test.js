@@ -205,3 +205,21 @@ test("save and reload calls reloadVntApi when the instance is running", async (t
   assert.deepEqual(reloads, ["a.toml"]);
   assert.deepEqual(events, ["close", "saved"]);
 });
+
+test("default exit gateway is separated from custom input routes in the form and merged on save", async (t) => {
+  const { state, reads, writes } = openEditor(t);
+  reads[0].resolve(
+    'network_code = "a"\nip = "10.10.0.2/24"\nroute_policy = "smart"\ninput = ["0.0.0.0/0,10.10.0.9", "192.168.2.0/24,10.10.0.3"]\n',
+  );
+  await nextTick();
+  assert.equal(state.defaultExitIp.value, "10.10.0.9");
+  assert.deepEqual(state.formData.value.input, ["192.168.2.0/24,10.10.0.3"]);
+
+  state.defaultExitIp.value = "10.10.0.8";
+  state.formData.value.input.push("192.168.3.0/24,10.10.0.4");
+  await state.handleSave();
+  assert.equal(writes.length, 1);
+  assert.match(writes[0][1], /"0\.0\.0\.0\/0,10\.10\.0\.8"/);
+  assert.match(writes[0][1], /"192\.168\.2\.0\/24,10\.10\.0\.3"/);
+  assert.match(writes[0][1], /"192\.168\.3\.0\/24,10\.10\.0\.4"/);
+});

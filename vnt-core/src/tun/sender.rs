@@ -12,6 +12,8 @@ pub struct TunDataInbound {
     allow_subnet: AllowSubnetExternalRoute,
     tun_inbound: TunInbound,
     device_mode: DeviceMode,
+    #[cfg(target_os = "android")]
+    android_tun_dns: Option<std::sync::Arc<crate::core::android_tun_dns::AndroidTunDnsBridge>>,
 }
 impl TunDataInbound {
     pub fn new(
@@ -23,6 +25,23 @@ impl TunDataInbound {
             allow_subnet,
             tun_inbound,
             device_mode,
+            #[cfg(target_os = "android")]
+            android_tun_dns: None,
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn new_with_android_dns(
+        tun_inbound: TunInbound,
+        allow_subnet: AllowSubnetExternalRoute,
+        device_mode: DeviceMode,
+        android_tun_dns: std::sync::Arc<crate::core::android_tun_dns::AndroidTunDnsBridge>,
+    ) -> Self {
+        Self {
+            allow_subnet,
+            tun_inbound,
+            device_mode,
+            android_tun_dns: Some(android_tun_dns),
         }
     }
 }
@@ -57,6 +76,14 @@ impl TunDataInbound {
             return Ok(());
         }
         if data.is_empty() || data[0] >> 4 != 4 {
+            return Ok(());
+        }
+        #[cfg(target_os = "android")]
+        if self
+            .android_tun_dns
+            .as_ref()
+            .is_some_and(|bridge| bridge.try_handle_tunnel_inbound(data.as_ref()))
+        {
             return Ok(());
         }
         let Some(ipv4) = Ipv4Packet::new(data.as_ref()) else {

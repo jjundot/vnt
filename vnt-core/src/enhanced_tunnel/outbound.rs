@@ -41,6 +41,8 @@ fn suppress_ipv4_flood(no_broadcast: bool, net_broadcast: Ipv4Addr, dest: Ipv4Ad
 #[derive(Clone)]
 pub struct EnhancedOutbound {
     inner: Arc<ArcSwap<EnhancedOutboundInner>>,
+    #[cfg(target_os = "android")]
+    android_tun_dns: Arc<std::sync::OnceLock<Arc<crate::core::android_tun_dns::AndroidTunDnsBridge>>>,
 }
 
 /// MTU-dependent outbound implementation behind the stable virtual-device
@@ -83,7 +85,24 @@ impl EnhancedOutbound {
                 subnet_packet_mapper,
                 mac_table,
             })),
+            #[cfg(target_os = "android")]
+            android_tun_dns: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn attach_android_tun_dns(
+        &self,
+        bridge: Arc<crate::core::android_tun_dns::AndroidTunDnsBridge>,
+    ) {
+        let _ = self.android_tun_dns.set(bridge);
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn try_handle_android_tun_outbound(&self, packet: &[u8]) -> bool {
+        self.android_tun_dns
+            .get()
+            .is_some_and(|bridge| bridge.try_handle_tun_outbound(packet))
     }
 
     pub async fn ipv4_outbound(&self, data: TransmissionBytes) {

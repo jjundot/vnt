@@ -33,7 +33,7 @@ enum UpstreamPath {
     Overseas,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct RuntimeDnsConfig {
     pub mode: DnsRouterMode,
     pub domestic_dns: Vec<Ipv4Addr>,
@@ -43,6 +43,20 @@ pub(crate) struct RuntimeDnsConfig {
     pub lan_policies: crate::context::lan_trie::LanTrie,
     pub default_overseas_gateway: Option<Ipv4Addr>,
     pub gateway_overrides: DnsGatewayOverrides,
+    #[cfg(any(target_os = "android", test))]
+    pub tun_dns_bridge: Option<Arc<crate::core::android_tun_dns::AndroidTunDnsBridge>>,
+}
+
+impl std::fmt::Debug for RuntimeDnsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimeDnsConfig")
+            .field("mode", &self.mode)
+            .field("domestic_dns", &self.domestic_dns)
+            .field("overseas_dns", &self.overseas_dns)
+            .field("tunnel_local_ip", &self.tunnel_local_ip)
+            .field("default_overseas_gateway", &self.default_overseas_gateway)
+            .finish()
+    }
 }
 
 #[derive(Default)]
@@ -73,10 +87,44 @@ impl QueryLogRing {
     }
 }
 
+#[cfg(any(target_os = "android", test))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) struct SplitDnsQueryHandler {
+    config: Arc<ArcSwap<RuntimeDnsConfig>>,
+    geosite: GeoSiteManager,
+    geoip: GeoIpManager,
+    cache: Arc<DnsCache>,
+    metrics: Arc<Metrics>,
+    query_logs: Arc<QueryLogRing>,
+}
+
+#[cfg(any(target_os = "android", test))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+impl SplitDnsQueryHandler {
+    pub(crate) async fn handle_packet(&self, peer_ip: IpAddr, req: &[u8]) -> Option<Vec<u8>> {
+        let cfg = self.config.load();
+        let rules = self.geosite.rules();
+        handle_dns_packet(
+            peer_ip,
+            req,
+            &cfg,
+            &rules,
+            &self.geoip,
+            &self.cache,
+            &self.metrics,
+            Some(&self.query_logs),
+        )
+        .await
+    }
+}
+
 pub(crate) struct SplitDnsRuntime {
     listen_addr: SocketAddr,
     config: Arc<ArcSwap<RuntimeDnsConfig>>,
     geosite: GeoSiteManager,
+    #[cfg(any(target_os = "android", test))]
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    geoip: GeoIpManager,
     cache: Arc<DnsCache>,
     metrics: Arc<Metrics>,
     query_logs: Arc<QueryLogRing>,
@@ -84,6 +132,38 @@ pub(crate) struct SplitDnsRuntime {
 }
 
 impl SplitDnsRuntime {
+    #[cfg(any(target_os = "android", test))]
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn start_in_process(
+        virtual_dns_ip: Ipv4Addr,
+        initial_config: RuntimeDnsConfig,
+        geoip: GeoIpManager,
+        geosite: GeoSiteManager,
+    ) -> Self {
+        Self {
+            listen_addr: SocketAddr::V4(SocketAddrV4::new(virtual_dns_ip, 53)),
+            config: Arc::new(ArcSwap::from_pointee(initial_config)),
+            geosite,
+            geoip,
+            cache: Arc::new(DnsCache::new()),
+            metrics: Arc::new(Metrics::default()),
+            query_logs: Arc::new(QueryLogRing::default()),
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn query_handler(&self) -> Arc<SplitDnsQueryHandler> {
+        Arc::new(SplitDnsQueryHandler {
+            config: self.config.clone(),
+            geosite: self.geosite.clone(),
+            geoip: self.geoip.clone(),
+            cache: self.cache.clone(),
+            metrics: self.metrics.clone(),
+            query_logs: self.query_logs.clone(),
+        })
+    }
     pub(crate) async fn start(
         preferred_bind: Option<SocketAddr>,
         virtual_ip: Option<Ipv4Addr>,
@@ -169,6 +249,8 @@ impl SplitDnsRuntime {
             listen_addr,
             config,
             geosite,
+            #[cfg(any(target_os = "android", test))]
+            geoip,
             cache,
             metrics,
             query_logs,
@@ -1152,6 +1234,16 @@ async fn query_single_upstream(
     overseas_gateway: Option<Ipv4Addr>,
 ) -> Option<(Vec<u8>, wire::ParsedResponse)> {
     let target = SocketAddr::V4(SocketAddrV4::new(server_ip, 53));
+    #[cfg(any(target_os = "android", test))]
+    if path == UpstreamPath::Overseas
+        && let Some(bridge) = cfg.tun_dns_bridge.as_ref()
+    {
+        let resp_buf = bridge
+            .query_overseas_udp(req, server_ip, overseas_gateway, &cfg.gateway_overrides)
+            .await?;
+        let parsed = wire::parse_response(&resp_buf)?;
+        return Some((resp_buf, parsed));
+    }
     let udp = bind_upstream_udp(target, cfg, path).ok()?;
     let _gw_guard = if path == UpstreamPath::Overseas {
         overseas_gateway.and_then(|gw| {
@@ -1344,6 +1436,8 @@ mod tests {
                 lan_policies: Default::default(),
                 default_overseas_gateway: None,
                 gateway_overrides: Default::default(),
+                #[cfg(any(target_os = "android", test))]
+                tun_dns_bridge: None,
             };
             let rules = crate::dns_router::rules::DomainRules::builtin();
             let cache = DnsCache::new();
@@ -1409,6 +1503,8 @@ mod tests {
                 lan_policies: Default::default(),
                 default_overseas_gateway: None,
                 gateway_overrides: Default::default(),
+                #[cfg(any(target_os = "android", test))]
+                tun_dns_bridge: None,
             };
             let rules = crate::dns_router::rules::DomainRules::builtin();
             let cache = DnsCache::new();
@@ -1440,6 +1536,8 @@ mod tests {
             ).unwrap().into(),
             default_overseas_gateway: None,
             gateway_overrides: Default::default(),
+            #[cfg(any(target_os = "android", test))]
+            tun_dns_bridge: None,
         };
         let scope = |addr: &str| client_scope(addr.parse().unwrap(), &cfg);
         assert_eq!(scope("192.168.60.10"), CacheScope::DirectOnly);
@@ -1486,6 +1584,8 @@ mod tests {
             .into(),
             default_overseas_gateway: None,
             gateway_overrides: Default::default(),
+            #[cfg(any(target_os = "android", test))]
+            tun_dns_bridge: None,
         };
         let req = wire::build_simple_query(42, "example.com", QTYPE_A).unwrap();
         let rules = crate::dns_router::rules::DomainRules::builtin();
