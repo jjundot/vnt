@@ -4,74 +4,74 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 /* ==========================================================================
-   VNT Nord Console Theme (Nord Snow Light / Nord Polar Night Dark)
-   低饱和雾灰蓝阶 · 高密度紧凑布局 · 零刺眼高饱和纯色
+   VNT Nord Console Theme (Enhanced Contrast: Nord Snow Light / Polar Night Dark)
+   清晰层级对比 · 高辨识语义色（克制不刺眼）· 紧凑布局
    ========================================================================== */
 :root {
-  --n-bg: #e9edf3;
-  --n-surface: #f9fafc;
-  --n-surface-2: #edf1f6;
-  --n-header: #eef2f7;
-  --n-list: #f2f5f9;
-  --n-border: #d6dde7;
-  --n-border-soft: #e4e9f0;
-  --n-ink: #242b38;
-  --n-sub: #5c677a;
-  --n-dim: #8a95a8;
+  --n-bg: #e8edf4;
+  --n-surface: #ffffff;
+  --n-surface-2: #eff3f8;
+  --n-header: #f3f6fa;
+  --n-list: #f6f8fb;
+  --n-border: #cdd7e4;
+  --n-border-soft: #dfe6f0;
+  --n-ink: #1a2232;
+  --n-sub: #4f5d72;
+  --n-dim: #727f93;
 
-  /* 克制语义色（低饱和 Frost / Sage / Ochre / Rose） */
-  --n-frost: #4d6d8e;
-  --n-frost-hover: #3f5d7c;
-  --n-frost-bg: rgba(77, 109, 142, 0.1);
-  --n-frost-border: rgba(77, 109, 142, 0.3);
+  /* 适中对比度且克制的语义色（钢蓝 Frost / 翡翠青 Sage / 琥珀 Ochre / 珊瑚红 Rose） */
+  --n-frost: #3167a3;
+  --n-frost-hover: #26568b;
+  --n-frost-bg: rgba(49, 103, 163, 0.1);
+  --n-frost-border: rgba(49, 103, 163, 0.32);
 
-  --n-sage: #488078;
-  --n-sage-bg: rgba(72, 128, 120, 0.11);
-  --n-sage-border: rgba(72, 128, 120, 0.28);
+  --n-sage: #1d8d6c;
+  --n-sage-bg: rgba(29, 141, 108, 0.1);
+  --n-sage-border: rgba(29, 141, 108, 0.3);
 
-  --n-ochre: #9f793c;
-  --n-ochre-bg: rgba(159, 121, 60, 0.11);
-  --n-ochre-border: rgba(159, 121, 60, 0.28);
+  --n-ochre: #b57917;
+  --n-ochre-bg: rgba(181, 121, 23, 0.11);
+  --n-ochre-border: rgba(181, 121, 23, 0.31);
 
-  --n-rose: #9e555d;
-  --n-rose-bg: rgba(158, 85, 93, 0.1);
-  --n-rose-border: rgba(158, 85, 93, 0.28);
+  --n-rose: #bd4653;
+  --n-rose-bg: rgba(189, 70, 83, 0.095);
+  --n-rose-border: rgba(189, 70, 83, 0.3);
 
-  --n-muted-bg: rgba(92, 103, 122, 0.09);
-  --n-shadow: 0 1px 2px rgba(36, 43, 56, 0.05);
+  --n-muted-bg: rgba(79, 93, 114, 0.085);
+  --n-shadow: 0 1px 2px rgba(26, 34, 50, 0.06);
 }
 
 .dark {
-  --n-bg: #171b22;
-  --n-surface: #1d222b;
-  --n-surface-2: #242a35;
-  --n-header: #14181f;
-  --n-list: #191d25;
-  --n-border: #2d3442;
-  --n-border-soft: rgba(45, 52, 66, 0.65);
-  --n-ink: #d8dee9;
-  --n-sub: #8892a4;
-  --n-dim: #626c7e;
+  --n-bg: #12161e;
+  --n-surface: #1a202c;
+  --n-surface-2: #232b39;
+  --n-header: #141923;
+  --n-list: #161b25;
+  --n-border: #303b4f;
+  --n-border-soft: #252e3f;
+  --n-ink: #e8edf4;
+  --n-sub: #9faec4;
+  --n-dim: #738299;
 
-  --n-frost: #81a1c1;
-  --n-frost-hover: #94b3d1;
-  --n-frost-bg: rgba(129, 161, 193, 0.16);
-  --n-frost-border: rgba(129, 161, 193, 0.38);
+  --n-frost: #6b9ee8;
+  --n-frost-hover: #82b0ef;
+  --n-frost-bg: rgba(107, 158, 232, 0.14);
+  --n-frost-border: rgba(107, 158, 232, 0.38);
 
-  --n-sage: #8fbcbb;
-  --n-sage-bg: rgba(143, 188, 187, 0.13);
-  --n-sage-border: rgba(143, 188, 187, 0.3);
+  --n-sage: #4bc49c;
+  --n-sage-bg: rgba(75, 196, 156, 0.13);
+  --n-sage-border: rgba(75, 196, 156, 0.34);
 
-  --n-ochre: #cbab78;
-  --n-ochre-bg: rgba(203, 171, 120, 0.13);
-  --n-ochre-border: rgba(203, 171, 120, 0.3);
+  --n-ochre: #e4b25c;
+  --n-ochre-bg: rgba(228, 178, 92, 0.13);
+  --n-ochre-border: rgba(228, 178, 92, 0.34);
 
-  --n-rose: #bf747c;
-  --n-rose-bg: rgba(191, 116, 124, 0.14);
-  --n-rose-border: rgba(191, 116, 124, 0.32);
+  --n-rose: #e07580;
+  --n-rose-bg: rgba(224, 117, 128, 0.13);
+  --n-rose-border: rgba(224, 117, 128, 0.36);
 
-  --n-muted-bg: rgba(136, 146, 164, 0.12);
-  --n-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+  --n-muted-bg: rgba(159, 174, 196, 0.12);
+  --n-shadow: 0 1px 3px rgba(0, 0, 0, 0.32);
 }
 
 @theme {
@@ -407,8 +407,8 @@ html.theme-transitioning *::after {
     background-color: var(--n-list);
   }
   .nord-seg-btn.is-active {
-    background-color: var(--n-surface);
-    color: var(--n-ink);
+    background-color: var(--n-frost-bg);
+    color: var(--n-frost);
     font-weight: 600;
   }
   .nord-seg-btn:disabled {

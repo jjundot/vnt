@@ -5,6 +5,7 @@ import { useUiStore } from "../stores/ui";
 import {
   cleanRoutes,
   getDnsLogs,
+  getPeers,
   getRoutes,
   setRoutePolicyMode,
   toggleRoutes,
@@ -16,6 +17,7 @@ import InstanceSidebar from "../components/InstanceSidebar.vue";
 const app = useAppStore();
 const ui = useUiStore();
 const routes = ref([]);
+const peerNameMap = ref({});
 const dnsLogs = ref([]);
 const dnsLogFilter = ref("");
 const routeActionBusy = ref(false);
@@ -171,16 +173,46 @@ const currentStatus = () => {
   return inst ? inst.status : null;
 };
 
+const peerName = (ip) => {
+  if (!ip) return "";
+  const hit = peerNameMap.value[ip];
+  if (hit) return hit;
+  if (app.selectedInfo?.ip === ip && app.selectedInfo?.name) {
+    return String(app.selectedInfo.name).trim();
+  }
+  return "";
+};
+
+const formatNodeLabel = (ip) => {
+  const name = peerName(ip);
+  return name ? `${name} (${ip})` : ip;
+};
+
 const fetchRoutes = async () => {
   if (!app.selectedInstance || currentStatus() !== "running") {
     routes.value = [];
+    peerNameMap.value = {};
     dnsLogs.value = [];
     return;
   }
-  try {
-    routes.value = (await getRoutes(app.selectedInstance)) || [];
-  } catch (e) {
-    console.error(e);
+  const targetInstance = app.selectedInstance;
+  const [routesRes, peersRes] = await Promise.allSettled([
+    getRoutes(targetInstance),
+    getPeers(targetInstance),
+  ]);
+  if (app.selectedInstance !== targetInstance) return;
+  if (routesRes.status === "fulfilled") {
+    routes.value = routesRes.value || [];
+  } else {
+    console.error(routesRes.reason);
+  }
+  if (peersRes.status === "fulfilled") {
+    const nextMap = {};
+    for (const peer of peersRes.value || []) {
+      const name = String(peer?.name || "").trim();
+      if (peer?.ip && name) nextMap[peer.ip] = name;
+    }
+    peerNameMap.value = nextMap;
   }
   await fetchDnsLogs();
 };
@@ -199,6 +231,7 @@ onUnmounted(() => {
 watch(
   () => app.selectedInstance,
   () => {
+    peerNameMap.value = {};
     fetchRoutes();
   },
 );
@@ -240,8 +273,12 @@ watch(currentStatus, (newStatus) => {
                 直连 CIDR <strong class="text-[var(--n-ink)]">{{ routeControl.direct_cidr_count }}</strong>
               </span>
               <span v-if="activeExitGateway" class="text-[11px]">
-                出口 <strong class="font-mono text-nord-frost">{{ activeExitGateway.ip }}</strong>
-                <span v-if="activeExitGateway.auto" class="text-[10px] text-[var(--n-dim)]">(自动)</span>
+                出口
+                <strong v-if="peerName(activeExitGateway.ip)" class="font-semibold text-[var(--n-ink)]">{{ peerName(activeExitGateway.ip) }}</strong>
+                <strong class="font-mono text-nord-frost" :class="peerName(activeExitGateway.ip) ? 'ml-1 font-normal' : ''">
+                  {{ peerName(activeExitGateway.ip) ? `(${activeExitGateway.ip})` : activeExitGateway.ip }}
+                </strong>
+                <span v-if="activeExitGateway.auto" class="ml-0.5 text-[10px] text-[var(--n-dim)]">(自动)</span>
               </span>
               <span
                 v-else-if="routeControl.policy_mode === 'smart' || routeControl.policy_mode === 'full'"
@@ -382,7 +419,7 @@ watch(currentStatus, (newStatus) => {
             <table class="table">
               <thead>
                 <tr>
-                  <th>目标节点 IP</th>
+                  <th>目标节点</th>
                   <th>下一跳 / 端点</th>
                   <th>跳数</th>
                   <th>延迟</th>
@@ -391,14 +428,22 @@ watch(currentStatus, (newStatus) => {
               <tbody>
                 <template v-for="item in routes" :key="item.ip">
                   <tr v-for="(route, rIdx) in item.routes" :key="rIdx">
-                    <td
-                      v-if="rIdx === 0"
-                      :rowspan="item.routes.length"
-                      class="font-mono font-semibold tabular-nums text-nord-frost"
-                    >
-                      {{ item.ip }}
+                    <td v-if="rIdx === 0" :rowspan="item.routes.length" class="align-middle">
+                      <template v-if="peerName(item.ip)">
+                        <span class="font-semibold text-[var(--n-ink)]">{{ peerName(item.ip) }}</span>
+                        <span class="ml-1 font-mono text-[11.5px] tabular-nums text-nord-frost">({{ item.ip }})</span>
+                      </template>
+                      <span v-else class="font-mono font-semibold tabular-nums text-nord-frost">{{ item.ip }}</span>
                     </td>
-                    <td class="font-mono tabular-nums text-[var(--n-ink)]">{{ route.addr }}</td>
+                    <td class="font-mono tabular-nums text-[var(--n-ink)]">
+                      <span>{{ route.addr }}</span>
+                      <span
+                        v-if="route.relay_next_hop"
+                        class="ml-1.5 font-sans text-[11px] text-[var(--n-sub)]"
+                      >
+                        经 {{ formatNodeLabel(route.relay_next_hop) }}
+                      </span>
+                    </td>
                     <td class="font-mono tabular-nums text-[var(--n-sub)]">{{ route.metric }}</td>
                     <td class="font-mono tabular-nums text-[var(--n-sub)]">{{ route.rtt }} ms</td>
                   </tr>

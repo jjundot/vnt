@@ -99,7 +99,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", handleKeydown));
           class="flex items-center gap-1.5 rounded-[4px] border px-2.5 py-1 text-xs font-medium transition-colors"
           :class="
             route.path === item.to
-              ? 'border-[var(--n-border)] bg-[var(--n-surface)] font-semibold text-[var(--n-ink)] shadow-[var(--n-shadow)]'
+              ? 'border-[var(--n-frost-border)] bg-[var(--n-surface)] font-semibold text-[var(--n-frost)] shadow-[var(--n-shadow)]'
               : 'border-transparent text-[var(--n-sub)] hover:bg-[var(--n-surface-2)] hover:text-[var(--n-ink)]'
           "
         >

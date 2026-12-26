@@ -86,8 +86,8 @@ const copyPreview = async () => {
         class="group flex min-w-[152px] shrink-0 flex-col border-r border-[var(--n-border-soft)] px-2.5 py-2 text-left transition-colors lg:min-w-0 lg:border-r-0 lg:border-b"
         :class="
           app.selectedInstance === inst.file_name
-            ? 'border-b-2 border-b-[var(--n-frost)] bg-[var(--n-surface)] lg:border-b-[var(--n-border-soft)] lg:border-l-2 lg:border-l-[var(--n-frost)]'
-            : 'border-l-2 border-l-transparent hover:bg-[var(--n-surface-2)]'
+            ? 'border-b-2 border-b-[var(--n-frost)] bg-[var(--n-frost-bg)] lg:border-b-[var(--n-border-soft)] lg:border-l-[3px] lg:border-l-[var(--n-frost)]'
+            : 'border-l-[3px] border-l-transparent hover:bg-[var(--n-surface-2)]'
         "
         @click="app.selectedInstance = inst.file_name"
       >

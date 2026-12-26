@@ -29,20 +29,20 @@ const draw = () => {
   const isDark = document.documentElement.classList.contains("dark");
   const colors = isDark
     ? {
-        bg: "#171b22",
-        grid: "rgba(136, 146, 164, 0.16)",
-        rx: "#81a1c1",
-        rxFill: "rgba(129, 161, 193, 0.14)",
-        tx: "#8fbcbb",
-        txFill: "rgba(143, 188, 187, 0.14)",
+        bg: "#141923",
+        grid: "rgba(148, 163, 184, 0.16)",
+        rx: "#6b9ee8",
+        rxFill: "rgba(107, 158, 232, 0.16)",
+        tx: "#4bc49c",
+        txFill: "rgba(75, 196, 156, 0.16)",
       }
     : {
-        bg: "#f2f5f9",
-        grid: "rgba(92, 103, 122, 0.16)",
-        rx: "#4d6d8e",
-        rxFill: "rgba(77, 109, 142, 0.12)",
-        tx: "#488078",
-        txFill: "rgba(72, 128, 120, 0.12)",
+        bg: "#f6f8fb",
+        grid: "rgba(79, 93, 114, 0.14)",
+        rx: "#3167a3",
+        rxFill: "rgba(49, 103, 163, 0.13)",
+        tx: "#1d8d6c",
+        txFill: "rgba(29, 141, 108, 0.13)",
       };
 
   const padTop = 6;
