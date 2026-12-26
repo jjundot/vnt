@@ -23,19 +23,19 @@ const iconPath = (type) =>
 
 <template>
   <teleport to="body">
-    <div class="pointer-events-none fixed right-3 top-13 z-[100] flex flex-col items-end gap-1.5">
+    <div class="pointer-events-none fixed right-4 top-16 z-[100] flex flex-col items-end gap-2">
       <transition-group name="toast">
         <div
           v-for="t in ui.toasts"
           :key="t.id"
-          class="pointer-events-auto flex max-w-sm items-stretch overflow-hidden rounded-[5px] border border-[var(--n-border)] bg-[var(--n-surface)] shadow-md"
+          class="pointer-events-auto flex max-w-sm items-stretch overflow-hidden rounded-xl border border-[var(--n-border)] bg-[var(--n-surface)] shadow-[var(--n-shadow-elevated)]"
         >
           <span class="w-1 shrink-0" :class="barClass(t.type)"></span>
-          <div class="flex items-center gap-2 px-3 py-2">
-            <svg class="h-3.5 w-3.5 shrink-0" :class="iconClass(t.type)" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <div class="flex items-center gap-2.5 px-3.5 py-2.5">
+            <svg class="h-4 w-4 shrink-0" :class="iconClass(t.type)" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" :d="iconPath(t.type)" />
             </svg>
-            <span class="break-all text-xs text-[var(--n-ink)]">{{ t.message }}</span>
+            <span class="break-all text-[13px] font-medium text-[var(--n-ink)]">{{ t.message }}</span>
           </div>
         </div>
       </transition-group>

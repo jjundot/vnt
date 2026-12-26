@@ -123,7 +123,7 @@ const openQr = async (fileName) => {
       errorCorrectionLevel: "M",
       width: 320,
       margin: 2,
-      color: { dark: "#171b22", light: "#ffffff" },
+      color: { dark: "#0f172a", light: "#ffffff" },
     });
   } catch (e) {
     qrError.value = e.message || "二维码生成失败";
@@ -189,27 +189,32 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="mx-auto max-w-5xl space-y-3">
+  <div class="mx-auto max-w-6xl space-y-4">
     <Teleport to="#page-actions">
-      <button class="btn-primary btn-xs" type="button" @click="openEditor(null)">
+      <button class="btn-solid btn-sm" type="button" @click="openEditor(null)">
         + 新建配置
       </button>
     </Teleport>
 
     <EmptyState v-if="app.configList.length === 0" text="暂无配置，点击右上角「+ 新建配置」开始" />
 
-    <!-- 紧凑 Nord 配置列表面板 -->
-    <div v-else class="nord-panel">
+    <!-- 配置列表面板 -->
+    <section v-else class="nord-panel">
       <div class="nord-section-bar">
-        <span>组网配置文件 ({{ app.configList.length }})</span>
-        <span class="font-mono text-[10.5px] font-normal text-[var(--n-dim)]">点击行编辑配置</span>
+        <div class="flex items-center gap-2.5">
+          <span>组网配置文件</span>
+          <span class="rounded-full bg-[var(--n-surface-2)] px-2 py-0.5 font-mono text-xs font-medium text-[var(--n-sub)]">
+            {{ app.configList.length }}
+          </span>
+        </div>
+        <span class="text-xs font-normal text-[var(--n-dim)]">点击任意行快速编辑配置</span>
       </div>
       <div class="custom-scrollbar overflow-x-auto">
         <table class="table">
           <thead>
             <tr>
               <th>配置名称</th>
-              <th>文件名</th>
+              <th>配置文件</th>
               <th>运行状态</th>
               <th>来源</th>
               <th class="text-right">操作</th>
@@ -225,7 +230,7 @@ onMounted(async () => {
               <td class="font-semibold text-[var(--n-ink)]">
                 {{ cfg.config_name || "Unnamed" }}
               </td>
-              <td class="font-mono text-[11.5px] text-[var(--n-sub)]">
+              <td class="font-mono text-xs text-[var(--n-sub)]">
                 {{ cfg.file_name }}
               </td>
               <td>
@@ -248,10 +253,10 @@ onMounted(async () => {
                 >
                   订阅托管
                 </button>
-                <span v-else class="text-[11px] text-[var(--n-dim)]">本地</span>
+                <span v-else class="text-xs text-[var(--n-dim)]">本地配置</span>
               </td>
               <td class="text-right" @click.stop>
-                <div class="inline-flex items-center justify-end gap-1.5">
+                <div class="inline-flex items-center justify-end gap-2">
                   <button
                     v-if="!instStatus(cfg.file_name)"
                     type="button"
@@ -289,7 +294,7 @@ onMounted(async () => {
           </tbody>
         </table>
       </div>
-    </div>
+    </section>
 
     <ConfigEditor
       :show="showEditor"
@@ -302,39 +307,39 @@ onMounted(async () => {
       <template #header>
         <div>
           <h2 class="text-sm font-semibold text-[var(--n-ink)]">{{ qrSubscription ? "扫码订阅配置" : "扫码加入网络" }}</h2>
-          <p class="mt-0.5 text-[11px] text-[var(--n-dim)]">{{ qrSubscription ? "使用 VNT 安卓客户端扫描接入" : "使用 VNT 安卓客户端扫描" }}</p>
+          <p class="mt-0.5 text-xs text-[var(--n-dim)]">{{ qrSubscription ? "使用 VNT 安卓客户端扫描接入" : "使用 VNT 安卓客户端扫描" }}</p>
         </div>
         <button class="btn-ghost btn-xs" type="button" @click="showQr = false">关闭</button>
       </template>
       <template #body>
-        <div class="p-4">
+        <div class="p-5">
           <div v-if="qrLoading" class="py-14 text-center text-xs text-[var(--n-dim)]">正在生成二维码…</div>
-          <div v-else-if="qrError" class="rounded-[5px] border border-[var(--n-rose-border)] bg-[var(--n-rose-bg)] p-3 text-xs text-nord-rose">
+          <div v-else-if="qrError" class="rounded-xl border border-[var(--n-rose-border)] bg-[var(--n-rose-bg)] p-3.5 text-xs text-nord-rose">
             {{ qrError }}
           </div>
-          <div v-else-if="qrConfig" class="space-y-3.5">
-            <div class="mx-auto w-fit rounded-[6px] border border-[var(--n-border)] bg-white p-2.5">
+          <div v-else-if="qrConfig" class="space-y-4">
+            <div class="mx-auto w-fit rounded-xl border border-[var(--n-border)] bg-white p-3 shadow-sm">
               <img :src="qrImage" class="h-auto w-full max-w-[260px]" alt="VNT 加入网络二维码" />
             </div>
-            <dl class="space-y-1.5 rounded-[5px] border border-[var(--n-border)] bg-[var(--n-list)] p-3 text-xs">
+            <dl class="space-y-2 rounded-xl border border-[var(--n-border)] bg-[var(--n-list)] p-3.5 text-xs">
               <div class="flex gap-3"><dt class="w-16 shrink-0 text-[var(--n-dim)]">组网编号</dt><dd class="min-w-0 break-all font-mono text-[var(--n-ink)]">{{ qrConfig.network_code }}</dd></div>
               <div class="flex gap-3"><dt class="w-16 shrink-0 text-[var(--n-dim)]">服务器</dt><dd class="min-w-0 break-all font-mono text-[var(--n-ink)]">{{ qrConfig.server.join(", ") }}</dd></div>
               <div class="flex gap-3"><dt class="w-16 shrink-0 text-[var(--n-dim)]">MTU</dt><dd class="font-mono text-[var(--n-ink)]">{{ qrConfig.mtu }}</dd></div>
               <div class="flex gap-3"><dt class="w-16 shrink-0 text-[var(--n-dim)]">加密密码</dt><dd class="text-[var(--n-ink)]">{{ qrConfig.password ? "已包含" : "未设置" }}</dd></div>
             </dl>
-            <p class="text-[11px] text-nord-ochre">二维码包含组网凭据，请仅分享给可信设备。</p>
+            <p class="text-center text-xs text-nord-ochre">二维码包含组网凭据，请仅分享给可信设备。</p>
           </div>
-          <div v-else-if="qrSubscription" class="space-y-3.5">
-            <div class="mx-auto w-fit rounded-[6px] border border-[var(--n-border)] bg-white p-2.5">
+          <div v-else-if="qrSubscription" class="space-y-4">
+            <div class="mx-auto w-fit rounded-xl border border-[var(--n-border)] bg-white p-3 shadow-sm">
               <img :src="qrImage" class="h-auto w-full max-w-[260px]" alt="VNT 订阅配置二维码" />
             </div>
-            <div class="rounded-[5px] border border-[var(--n-border)] bg-[var(--n-list)] p-3 text-xs">
+            <div class="rounded-xl border border-[var(--n-border)] bg-[var(--n-list)] p-3.5 text-xs">
               <p class="break-all font-mono text-[var(--n-ink)]">{{ qrSubscription }}</p>
             </div>
             <div class="flex justify-center">
-              <button class="btn-ghost btn-xs" type="button" @click="copySubscription">复制订阅链接</button>
+              <button class="btn-primary btn-sm" type="button" @click="copySubscription">复制订阅链接</button>
             </div>
-            <p class="text-[11px] text-nord-ochre">二维码包含接入凭据，请仅分享给可信设备。</p>
+            <p class="text-center text-xs text-nord-ochre">二维码包含接入凭据，请仅分享给可信设备。</p>
           </div>
         </div>
       </template>
@@ -344,17 +349,17 @@ onMounted(async () => {
       <template #header>
         <div>
           <h2 class="text-sm font-semibold text-[var(--n-ink)]">当前生效配置</h2>
-          <p class="mt-0.5 font-mono text-[11px] text-[var(--n-dim)]">{{ configTextName }}</p>
+          <p class="mt-0.5 font-mono text-xs text-[var(--n-dim)]">{{ configTextName }}</p>
         </div>
-        <div class="flex gap-1.5">
+        <div class="flex gap-2">
           <button class="btn-ghost btn-xs" type="button" :disabled="!configText" @click="copyConfigText">复制</button>
           <button class="btn-ghost btn-xs" type="button" @click="showConfigText = false">关闭</button>
         </div>
       </template>
       <template #body>
-        <div class="p-3.5">
+        <div class="p-4">
           <div v-if="configTextLoading" class="py-12 text-center text-xs text-[var(--n-dim)]">正在读取…</div>
-          <pre v-else class="max-h-[60vh] overflow-auto rounded-[5px] border border-[var(--n-border)] bg-[var(--n-bg)] p-3 font-mono text-xs leading-5 text-[var(--n-ink)]">{{ configText }}</pre>
+          <pre v-else class="max-h-[60vh] overflow-auto rounded-xl border border-[var(--n-border)] bg-[var(--n-bg)] p-4 font-mono text-xs leading-5 text-[var(--n-ink)]">{{ configText }}</pre>
         </div>
       </template>
     </AppModal>
@@ -363,13 +368,13 @@ onMounted(async () => {
       <template #header>
         <div>
           <h2 class="text-sm font-semibold text-[var(--n-ink)]">服务端管理</h2>
-          <p class="mt-0.5 text-[11px] text-[var(--n-dim)]">字段来源与同步状态</p>
+          <p class="mt-0.5 text-xs text-[var(--n-dim)]">字段来源与同步状态</p>
         </div>
         <button class="btn-ghost btn-xs" @click="managedDetail = null">关闭</button>
       </template>
       <template #body>
-        <div v-if="managedDetail" class="space-y-3 p-4 text-xs">
-          <dl class="grid grid-cols-[7rem_1fr] gap-2 rounded-[5px] border border-[var(--n-border)] bg-[var(--n-list)] p-3">
+        <div v-if="managedDetail" class="space-y-4 p-5 text-xs">
+          <dl class="grid grid-cols-[7.5rem_1fr] gap-2.5 rounded-xl border border-[var(--n-border)] bg-[var(--n-list)] p-4">
             <dt class="text-[var(--n-dim)]">设备</dt><dd class="font-mono text-[var(--n-ink)]">{{ managedDetail.device_id }}</dd>
             <dt class="text-[var(--n-dim)]">已接收版本</dt><dd class="font-mono">{{ managedDetail.acknowledged_revision }} / {{ managedDetail.target_revision }}</dd>
             <dt class="text-[var(--n-dim)]">最近处理版本</dt><dd class="font-mono">{{ managedDetail.applied_revision }}</dd>

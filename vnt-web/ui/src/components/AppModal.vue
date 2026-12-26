@@ -34,16 +34,16 @@ const onMaskClick = () => {
     <transition name="modal">
       <div
         v-if="show"
-        class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 backdrop-blur-[2px]"
+        class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs"
         @click.self="onMaskClick"
       >
         <div
-          class="modal-panel flex max-h-[90vh] flex-col overflow-hidden rounded-[6px] border border-[var(--n-border)] bg-[var(--n-surface)] text-[var(--n-ink)] shadow-xl"
+          class="modal-panel flex max-h-[90vh] flex-col overflow-hidden rounded-2xl border border-[var(--n-border)] bg-[var(--n-surface)] text-[var(--n-ink)] shadow-[var(--n-shadow-elevated)]"
           :class="panelClass"
         >
           <div
             v-if="$slots.header"
-            class="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--n-border)] bg-[var(--n-header)] px-4 py-2.5"
+            class="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--n-border-soft)] bg-[var(--n-list)] px-5 py-3.5"
           >
             <slot name="header" />
           </div>
@@ -52,7 +52,7 @@ const onMaskClick = () => {
           </div>
           <div
             v-if="$slots.footer"
-            class="flex shrink-0 items-center justify-end gap-2 border-t border-[var(--n-border)] bg-[var(--n-list)] px-4 py-2.5"
+            class="flex shrink-0 items-center justify-end gap-2.5 border-t border-[var(--n-border-soft)] bg-[var(--n-list)] px-5 py-3.5"
           >
             <slot name="footer" />
           </div>

@@ -4,74 +4,80 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 /* ==========================================================================
-   VNT Nord Console Theme (Enhanced Contrast: Nord Snow Light / Polar Night Dark)
-   清晰层级对比 · 高辨识语义色（克制不刺眼）· 紧凑布局
+   VNT Console Theme — Refined Flagship Network Console (Light & Dark)
+   通透大气 · 清晰层级 · 高辨识语义色 · 舒适留白
    ========================================================================== */
 :root {
-  --n-bg: #e8edf4;
+  --n-bg: #eef2f7;
+  --n-bg-glow: radial-gradient(ellipse 80% 45% at 50% -10%, rgba(37, 99, 235, 0.08), transparent 70%);
   --n-surface: #ffffff;
-  --n-surface-2: #eff3f8;
-  --n-header: #f3f6fa;
-  --n-list: #f6f8fb;
-  --n-border: #cdd7e4;
-  --n-border-soft: #dfe6f0;
-  --n-ink: #1a2232;
-  --n-sub: #4f5d72;
-  --n-dim: #727f93;
+  --n-surface-2: #f4f7fb;
+  --n-header: rgba(255, 255, 255, 0.86);
+  --n-list: #f8fafc;
+  --n-border: #dbe3ee;
+  --n-border-soft: #e8eef5;
+  --n-ink: #0f172a;
+  --n-sub: #475569;
+  --n-dim: #64748b;
 
-  /* 适中对比度且克制的语义色（钢蓝 Frost / 翡翠青 Sage / 琥珀 Ochre / 珊瑚红 Rose） */
-  --n-frost: #3167a3;
-  --n-frost-hover: #26568b;
-  --n-frost-bg: rgba(49, 103, 163, 0.1);
-  --n-frost-border: rgba(49, 103, 163, 0.32);
+  /* 语义色：睿智蓝 / 翡翠绿 / 琥珀金 / 玫瑰红 */
+  --n-frost: #2563eb;
+  --n-frost-hover: #1d4ed8;
+  --n-frost-bg: rgba(37, 99, 235, 0.09);
+  --n-frost-border: rgba(37, 99, 235, 0.26);
 
-  --n-sage: #1d8d6c;
-  --n-sage-bg: rgba(29, 141, 108, 0.1);
-  --n-sage-border: rgba(29, 141, 108, 0.3);
+  --n-sage: #059669;
+  --n-sage-bg: rgba(5, 150, 105, 0.1);
+  --n-sage-border: rgba(5, 150, 105, 0.26);
 
-  --n-ochre: #b57917;
-  --n-ochre-bg: rgba(181, 121, 23, 0.11);
-  --n-ochre-border: rgba(181, 121, 23, 0.31);
+  --n-ochre: #c27803;
+  --n-ochre-bg: rgba(217, 119, 6, 0.1);
+  --n-ochre-border: rgba(217, 119, 6, 0.28);
 
-  --n-rose: #bd4653;
-  --n-rose-bg: rgba(189, 70, 83, 0.095);
-  --n-rose-border: rgba(189, 70, 83, 0.3);
+  --n-rose: #dc2626;
+  --n-rose-bg: rgba(220, 38, 38, 0.085);
+  --n-rose-border: rgba(220, 38, 38, 0.26);
 
-  --n-muted-bg: rgba(79, 93, 114, 0.085);
-  --n-shadow: 0 1px 2px rgba(26, 34, 50, 0.06);
+  --n-muted-bg: rgba(100, 116, 139, 0.08);
+  --n-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --n-shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 24px -12px rgba(15, 23, 42, 0.08);
+  --n-shadow-elevated: 0 12px 32px -8px rgba(15, 23, 42, 0.16), 0 2px 6px rgba(15, 23, 42, 0.06);
 }
 
 .dark {
-  --n-bg: #12161e;
-  --n-surface: #1a202c;
-  --n-surface-2: #232b39;
-  --n-header: #141923;
-  --n-list: #161b25;
-  --n-border: #303b4f;
-  --n-border-soft: #252e3f;
-  --n-ink: #e8edf4;
-  --n-sub: #9faec4;
-  --n-dim: #738299;
+  --n-bg: #0b111c;
+  --n-bg-glow: radial-gradient(ellipse 80% 45% at 50% -10%, rgba(59, 130, 246, 0.14), transparent 70%);
+  --n-surface: #111927;
+  --n-surface-2: #182234;
+  --n-header: rgba(15, 23, 37, 0.86);
+  --n-list: #141d2d;
+  --n-border: #243247;
+  --n-border-soft: #1b273a;
+  --n-ink: #f1f5f9;
+  --n-sub: #94a3b8;
+  --n-dim: #64748b;
 
-  --n-frost: #6b9ee8;
-  --n-frost-hover: #82b0ef;
-  --n-frost-bg: rgba(107, 158, 232, 0.14);
-  --n-frost-border: rgba(107, 158, 232, 0.38);
+  --n-frost: #60a5fa;
+  --n-frost-hover: #93c5fd;
+  --n-frost-bg: rgba(96, 165, 250, 0.13);
+  --n-frost-border: rgba(96, 165, 250, 0.32);
 
-  --n-sage: #4bc49c;
-  --n-sage-bg: rgba(75, 196, 156, 0.13);
-  --n-sage-border: rgba(75, 196, 156, 0.34);
+  --n-sage: #34d399;
+  --n-sage-bg: rgba(52, 211, 153, 0.12);
+  --n-sage-border: rgba(52, 211, 153, 0.3);
 
-  --n-ochre: #e4b25c;
-  --n-ochre-bg: rgba(228, 178, 92, 0.13);
-  --n-ochre-border: rgba(228, 178, 92, 0.34);
+  --n-ochre: #fbbf24;
+  --n-ochre-bg: rgba(251, 191, 36, 0.12);
+  --n-ochre-border: rgba(251, 191, 36, 0.3);
 
-  --n-rose: #e07580;
-  --n-rose-bg: rgba(224, 117, 128, 0.13);
-  --n-rose-border: rgba(224, 117, 128, 0.36);
+  --n-rose: #fb7185;
+  --n-rose-bg: rgba(251, 113, 133, 0.12);
+  --n-rose-border: rgba(251, 113, 133, 0.32);
 
-  --n-muted-bg: rgba(159, 174, 196, 0.12);
+  --n-muted-bg: rgba(148, 163, 184, 0.1);
   --n-shadow: 0 1px 3px rgba(0, 0, 0, 0.32);
+  --n-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.3), 0 12px 28px -14px rgba(0, 0, 0, 0.52);
+  --n-shadow-elevated: 0 20px 44px -12px rgba(0, 0, 0, 0.65), 0 2px 8px rgba(0, 0, 0, 0.35);
 }
 
 @theme {
@@ -87,11 +93,14 @@
 
 body {
   background-color: var(--n-bg);
+  background-image: var(--n-bg-glow);
+  background-attachment: fixed;
   color: var(--n-ink);
   font-family: var(--font-sans);
-  font-size: 13px;
-  line-height: 1.45;
+  font-size: 13.5px;
+  line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 html,
@@ -106,8 +115,8 @@ html.theme-transitioning,
 html.theme-transitioning *,
 html.theme-transitioning *::before,
 html.theme-transitioning *::after {
-  transition-property: background-color, border-color, color !important;
-  transition-duration: 140ms !important;
+  transition-property: background-color, border-color, color, box-shadow !important;
+  transition-duration: 160ms !important;
 }
 
 .scrollbar-hide::-webkit-scrollbar {
@@ -127,7 +136,7 @@ html.theme-transitioning *::after {
   background: transparent;
 }
 .custom-scrollbar::-webkit-scrollbar-thumb {
-  border-radius: 3px;
+  border-radius: 9999px;
   background-color: var(--n-border);
 }
 .custom-scrollbar::-webkit-scrollbar-thumb:hover {
@@ -141,9 +150,12 @@ html.theme-transitioning *::after {
 /* 路由与浮层动画 */
 .fade-enter-active,
 .fade-leave-active {
-  transition: opacity 0.14s ease;
+  transition: opacity 0.16s ease, transform 0.16s ease;
 }
-.fade-enter-from,
+.fade-enter-from {
+  opacity: 0;
+  transform: translateY(3px);
+}
 .fade-leave-to {
   opacity: 0;
 }
@@ -160,11 +172,11 @@ html.theme-transitioning *::after {
 
 .modal-enter-active,
 .modal-leave-active {
-  transition: opacity 0.16s ease;
+  transition: opacity 0.18s ease;
 }
 .modal-enter-active .modal-panel,
 .modal-leave-active .modal-panel {
-  transition: transform 0.16s ease, opacity 0.16s ease;
+  transition: transform 0.18s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.18s ease;
 }
 .modal-enter-from,
 .modal-leave-to {
@@ -172,30 +184,30 @@ html.theme-transitioning *::after {
 }
 .modal-enter-from .modal-panel,
 .modal-leave-to .modal-panel {
-  transform: scale(0.97);
+  transform: scale(0.96) translateY(4px);
   opacity: 0;
 }
 
 .toast-enter-active,
 .toast-leave-active {
-  transition: opacity 0.2s ease, transform 0.2s ease;
+  transition: opacity 0.22s ease, transform 0.22s cubic-bezier(0.16, 1, 0.3, 1);
 }
 .toast-enter-from {
   opacity: 0;
-  transform: translateY(-8px);
+  transform: translateY(-10px) scale(0.97);
 }
 .toast-leave-to {
   opacity: 0;
-  transform: translateX(16px);
+  transform: translateX(18px);
 }
 
 .drawer-enter-active,
 .drawer-leave-active {
-  transition: opacity 0.18s ease;
+  transition: opacity 0.2s ease;
 }
 .drawer-enter-active .drawer-panel,
 .drawer-leave-active .drawer-panel {
-  transition: transform 0.18s ease;
+  transition: transform 0.22s cubic-bezier(0.16, 1, 0.3, 1);
 }
 .drawer-enter-from,
 .drawer-leave-to {
@@ -207,21 +219,27 @@ html.theme-transitioning *::after {
 }
 
 /* ==========================================================================
-   紧凑按钮、输入、面板、分段器与低饱和语义徽章
+   按钮、输入、面板、分段器与语义徽章
    ========================================================================== */
 @utility btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 0.35rem;
-  padding: 0.35rem 0.72rem;
-  border-radius: 5px;
-  font-size: 12px;
+  gap: 0.4rem;
+  padding: 0.46rem 0.9rem;
+  border-radius: 8px;
+  font-size: 13px;
   font-weight: 500;
   line-height: 1.25;
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, opacity 0.14s ease;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease,
+    box-shadow 0.15s ease,
+    opacity 0.15s ease,
+    transform 0.1s ease;
   &:active {
     transform: translateY(0.5px);
   }
@@ -232,24 +250,24 @@ html.theme-transitioning *::after {
   }
   &:focus-visible {
     outline: 2px solid var(--n-frost-border);
-    outline-offset: 1px;
+    outline-offset: 2px;
   }
 }
 
 @utility badge {
   display: inline-flex;
   align-items: center;
-  gap: 0.3rem;
-  border-radius: 4px;
-  padding: 0.12rem 0.45rem;
-  font-size: 11px;
+  gap: 0.32rem;
+  border-radius: 6px;
+  padding: 0.16rem 0.54rem;
+  font-size: 11.5px;
   font-weight: 500;
-  line-height: 1.3;
+  line-height: 1.35;
   white-space: nowrap;
 }
 
 @layer components {
-  /* 主操作：柔和雾青蓝，不刺眼 */
+  /* 主操作：清透主题蓝 */
   .btn-primary {
     @apply btn;
     background-color: var(--n-frost-bg);
@@ -260,26 +278,29 @@ html.theme-transitioning *::after {
   .btn-primary:hover:not(:disabled) {
     background-color: var(--n-frost);
     border-color: var(--n-frost);
-    color: #f9fafc;
+    color: #ffffff;
+    box-shadow: 0 4px 12px -4px var(--n-frost-border);
   }
   .dark .btn-primary:hover:not(:disabled) {
-    color: #14181f;
+    color: #0b111c;
   }
 
-  /* 实心雾青蓝（仅用于表单主提交等强调按钮） */
+  /* 实心主题蓝（用于核心 CTA 提交按钮） */
   .btn-solid {
     @apply btn;
     background-color: var(--n-frost);
     border: 1px solid var(--n-frost);
-    color: #f9fafc;
+    color: #ffffff;
     font-weight: 600;
+    box-shadow: 0 2px 8px -2px var(--n-frost-border);
   }
   .dark .btn-solid {
-    color: #14181f;
+    color: #0b111c;
   }
   .btn-solid:hover:not(:disabled) {
     background-color: var(--n-frost-hover);
     border-color: var(--n-frost-hover);
+    box-shadow: 0 6px 16px -4px var(--n-frost-border);
   }
 
   /* 次级 / 幽灵按钮 */
@@ -289,51 +310,58 @@ html.theme-transitioning *::after {
     background-color: var(--n-surface);
     border: 1px solid var(--n-border);
     color: var(--n-ink);
+    box-shadow: var(--n-shadow);
   }
   .btn-ghost:hover:not(:disabled),
   .btn-secondary:hover:not(:disabled) {
     background-color: var(--n-surface-2);
     border-color: var(--n-frost-border);
+    color: var(--n-frost);
   }
 
-  /* 克制危险操作：默认低饱和雾玫瑰，绝不用刺眼大红块 */
+  /* 克制危险操作 */
   .btn-danger {
     @apply btn;
     background-color: var(--n-rose-bg);
     border: 1px solid var(--n-rose-border);
     color: var(--n-rose);
+    font-weight: 500;
   }
   .btn-danger:hover:not(:disabled) {
     background-color: var(--n-rose);
     border-color: var(--n-rose);
-    color: #f9fafc;
+    color: #ffffff;
   }
   .dark .btn-danger:hover:not(:disabled) {
-    color: #14181f;
+    color: #0b111c;
   }
 
   .btn-sm {
-    padding: 0.25rem 0.56rem;
-    font-size: 11.5px;
+    padding: 0.36rem 0.76rem;
+    font-size: 12.5px;
+    border-radius: 7px;
   }
 
   .btn-xs {
-    padding: 0.18rem 0.48rem;
-    font-size: 11px;
+    padding: 0.28rem 0.62rem;
+    font-size: 12px;
+    border-radius: 7px;
   }
 
-  /* Nord 紧凑面板与卡片 */
+  /* 卡片与主面板：通透圆角 + 柔和立体阴影 */
   .card {
-    border-radius: 6px;
+    border-radius: 12px;
     border: 1px solid var(--n-border);
     background-color: var(--n-surface);
-    padding: 0.875rem 1rem;
+    padding: 1.125rem 1.25rem;
+    box-shadow: var(--n-shadow-card);
   }
 
   .nord-panel {
-    border-radius: 6px;
+    border-radius: 12px;
     border: 1px solid var(--n-border);
     background-color: var(--n-surface);
+    box-shadow: var(--n-shadow-card);
     overflow: hidden;
   }
 
@@ -341,31 +369,44 @@ html.theme-transitioning *::after {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 0.5rem;
-    padding: 0.45rem 0.75rem;
-    border-bottom: 1px solid var(--n-border);
+    gap: 0.75rem;
+    padding: 0.75rem 1.15rem;
+    border-bottom: 1px solid var(--n-border-soft);
     background-color: var(--n-list);
-    font-size: 11.5px;
+    font-size: 13px;
     font-weight: 600;
-    color: var(--n-sub);
+    color: var(--n-ink);
+  }
+
+  .kpi-card {
+    position: relative;
+    border-radius: 12px;
+    border: 1px solid var(--n-border);
+    background-color: var(--n-surface);
+    padding: 1rem 1.15rem;
+    box-shadow: var(--n-shadow-card);
+    transition: border-color 0.16s ease, box-shadow 0.16s ease;
+  }
+  .kpi-card:hover {
+    border-color: var(--n-frost-border);
   }
 
   .page-stack {
     display: flex;
     flex-direction: column;
-    gap: 0.75rem;
+    gap: 1rem;
   }
 
-  /* 紧凑输入框 */
+  /* 输入框 */
   .input {
     width: 100%;
-    border-radius: 5px;
+    border-radius: 8px;
     border: 1px solid var(--n-border);
     background-color: var(--n-surface);
-    padding: 0.36rem 0.6rem;
-    font-size: 12.5px;
+    padding: 0.46rem 0.78rem;
+    font-size: 13px;
     color: var(--n-ink);
-    transition: border-color 0.14s ease, box-shadow 0.14s ease;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
   }
   .input::placeholder {
     color: var(--n-dim);
@@ -373,50 +414,50 @@ html.theme-transitioning *::after {
   .input:focus {
     outline: none;
     border-color: var(--n-frost);
-    box-shadow: 0 0 0 2px var(--n-frost-bg);
+    box-shadow: 0 0 0 3px var(--n-frost-bg);
   }
   .input:disabled {
     opacity: 0.5;
     cursor: not-allowed;
   }
 
-  /* 分段控制器（一体式边框，紧贴 Nord 风格） */
+  /* 分段控制器 */
   .nord-seg {
     display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    gap: 2px;
     border: 1px solid var(--n-border);
-    border-radius: 5px;
-    overflow: hidden;
+    border-radius: 8px;
     background-color: var(--n-surface-2);
   }
   .nord-seg-btn {
-    border: none;
-    border-right: 1px solid var(--n-border);
+    border: 1px solid transparent;
+    border-radius: 6px;
     background: transparent;
     color: var(--n-sub);
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 500;
-    padding: 0.24rem 0.55rem;
+    padding: 0.28rem 0.68rem;
     cursor: pointer;
-    transition: background-color 0.12s ease, color 0.12s ease;
-  }
-  .nord-seg-btn:last-child {
-    border-right: none;
+    transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease, border-color 0.14s ease;
   }
   .nord-seg-btn:hover:not(:disabled):not(.is-active) {
     color: var(--n-ink);
-    background-color: var(--n-list);
   }
   .nord-seg-btn.is-active {
-    background-color: var(--n-frost-bg);
+    background-color: var(--n-surface);
+    border-color: var(--n-frost-border);
     color: var(--n-frost);
     font-weight: 600;
+    box-shadow: var(--n-shadow);
   }
   .nord-seg-btn:disabled {
     opacity: 0.5;
     cursor: not-allowed;
   }
 
-  /* 低饱和语义徽章 */
+  /* 语义徽章 */
   .badge-green {
     @apply badge;
     background-color: var(--n-sage-bg);
@@ -464,34 +505,39 @@ html.theme-transitioning *::after {
   .dot-frost { background-color: var(--n-frost); }
   .dot-dim { background-color: var(--n-dim); }
 
-  /* 紧凑表格 */
+  /* 舒展数据表格 */
   .table {
     min-width: 100%;
     border-collapse: collapse;
-    font-size: 12px;
+    font-size: 13px;
   }
   .table thead {
     background-color: var(--n-list);
   }
   .table thead th {
-    padding: 0.4rem 0.7rem;
+    padding: 0.65rem 1rem;
     text-align: left;
-    font-size: 10.5px;
-    font-weight: 500;
-    letter-spacing: 0.03em;
+    font-size: 11.5px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
     color: var(--n-dim);
     border-bottom: 1px solid var(--n-border);
     white-space: nowrap;
   }
-  .table tbody td {
-    padding: 0.45rem 0.7rem;
-    font-size: 12px;
+  .table tbody {
     color: var(--n-ink);
+  }
+  .table tbody td {
+    padding: 0.72rem 1rem;
+    font-size: 13px;
     border-bottom: 1px solid var(--n-border-soft);
     white-space: nowrap;
   }
   .table tbody tr:last-child td {
     border-bottom: none;
+  }
+  .table tbody tr {
+    transition: background-color 0.12s ease;
   }
   .table tbody tr:hover td {
     background-color: var(--n-surface-2);
@@ -507,19 +553,19 @@ html.theme-transitioning *::after {
   .tooltip .tooltip-text {
     visibility: hidden;
     position: absolute;
-    bottom: 125%;
+    bottom: 130%;
     left: 50%;
     z-index: 20;
-    width: 8.5rem;
+    width: 9rem;
     transform: translateX(-50%);
-    border-radius: 5px;
+    border-radius: 8px;
     border: 1px solid var(--n-border);
     background-color: var(--n-surface);
-    padding: 0.3rem 0.5rem;
+    padding: 0.38rem 0.6rem;
     text-align: center;
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--n-ink);
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.14);
+    box-shadow: var(--n-shadow-elevated);
     opacity: 0;
     transition: opacity 0.16s ease;
     pointer-events: none;

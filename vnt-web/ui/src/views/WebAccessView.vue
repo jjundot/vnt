@@ -136,7 +136,7 @@ if (bridge) onMounted(load);
 </script>
 
 <template>
-  <div class="mx-auto max-w-3xl space-y-3">
+  <div class="mx-auto max-w-4xl space-y-4">
     <WebTokenSettings v-if="!bridge" />
     <div v-else-if="loading" class="card text-xs text-[var(--n-dim)]">正在读取内核设置…</div>
     <template v-else>
@@ -149,7 +149,7 @@ if (bridge) onMounted(load);
           </span>
         </div>
 
-        <div class="space-y-3.5 p-3.5">
+        <div class="space-y-4 p-5">
           <p class="text-xs text-[var(--n-sub)]">桌面端始终通过本机 HTTP 访问内置内核，Web 服务不可关闭。</p>
 
           <div class="grid gap-3 sm:grid-cols-2">
@@ -192,8 +192,8 @@ if (bridge) onMounted(load);
         <div class="nord-section-bar">
           <span>系统服务</span>
         </div>
-        <div class="space-y-3 p-3.5">
-          <div class="flex flex-wrap items-center justify-between gap-3 rounded-[5px] border border-[var(--n-border)] bg-[var(--n-list)] px-3 py-2.5">
+        <div class="space-y-4 p-5">
+          <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--n-border)] bg-[var(--n-list)] px-4 py-3">
             <div class="flex min-w-0 items-center gap-2.5">
               <span class="h-2 w-2 shrink-0 rounded-full" :class="isServiceMode ? 'dot-sage' : 'dot-dim opacity-55'"></span>
               <div>
@@ -241,8 +241,8 @@ if (bridge) onMounted(load);
           <span>Web 访问</span>
           <span class="font-mono text-[11px] font-normal text-[var(--n-dim)]">{{ status?.listenEndpoint }}</span>
         </div>
-        <div class="space-y-2.5 p-3.5">
-          <div class="rounded-[5px] border border-[var(--n-border)] bg-[var(--n-list)] px-3 py-2 font-mono text-xs text-[var(--n-ink)]">
+        <div class="space-y-3 p-5">
+          <div class="rounded-xl border border-[var(--n-border)] bg-[var(--n-list)] px-4 py-2.5 font-mono text-xs text-[var(--n-ink)]">
             <span class="block truncate">{{ status?.url }}</span>
           </div>
           <div class="flex flex-wrap gap-1.5">

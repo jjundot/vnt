@@ -31,6 +31,19 @@ const filteredPeers = computed(() => {
   );
 });
 
+const peerSummary = computed(() => {
+  let online = 0;
+  let direct = 0;
+  let relay = 0;
+  for (const p of peers.value) {
+    if (!p.online) continue;
+    online += 1;
+    if (p.route?.metric === 1) direct += 1;
+    else relay += 1;
+  }
+  return { total: peers.value.length, online, direct, relay };
+});
+
 const showIkev2Warning = computed(
   () =>
     app.selectedInfo?.allow_ikev2 === false &&
@@ -128,27 +141,31 @@ watch(currentStatus, (newStatus) => {
 
 const routeEndpoint = (route) => route?.addr?.replace(/^[a-z]+:\/\//i, "") || "";
 
-const connectionModeClass = (peer) => {
-  if (!peer.online) return "text-[var(--n-dim)]";
-  if (!peer.route) return "text-nord-ochre";
-  return peer.route.metric === 1 ? "font-medium text-nord-sage" : "text-nord-frost";
-};
-
-const connectionDotClass = (peer) => {
-  if (!peer.online) return "dot-dim opacity-50";
-  if (!peer.route) return "dot-ochre";
-  return peer.route.metric === 1 ? "dot-sage" : "dot-frost";
+const connectionBadgeClass = (peer) => {
+  if (!peer.online) return "badge-gray";
+  if (!peer.route) return "badge-yellow";
+  if (peer.route.metric !== 1) return "badge-blue";
+  return peer.route.protocol?.toLowerCase() === "tcp" ? "badge-blue" : "badge-green";
 };
 
 const connectionModeText = (peer) => {
-  if (!peer.online) return "-";
+  if (!peer.online) return "离线";
   const route = peer.route;
   if (!route) return "服务器中继";
   if (route.metric !== 1) {
-    return route.relay_next_hop ? `客户端中继 (${route.relay_next_hop})` : "客户端中继";
+    return route.relay_next_hop ? `中继 (${route.relay_next_hop})` : "客户端中继";
   }
   const endpoint = routeEndpoint(route).toLowerCase();
-  return endpoint.startsWith("[") && !endpoint.startsWith("[::ffff:") ? "P2P6 直连" : "P2P 直连";
+  const family = endpoint.startsWith("[") && !endpoint.startsWith("[::ffff:") ? "P2P6" : "P2P";
+  const proto = route.protocol ? route.protocol.toUpperCase() : "";
+  return proto ? `${family} · ${proto}` : `${family} 直连`;
+};
+
+const rttClass = (rtt) => {
+  if (rtt == null || rtt === 9999) return "text-[var(--n-dim)]";
+  if (rtt <= 50) return "text-nord-sage";
+  if (rtt <= 150) return "text-nord-ochre";
+  return "text-nord-rose";
 };
 
 const keyEqualText = (keyEqual) =>
@@ -162,198 +179,218 @@ const keyEqualText = (keyEqual) =>
 </script>
 
 <template>
-  <div class="nord-panel flex min-h-[calc(100dvh-4.5rem)] flex-col lg:flex-row">
+  <div class="flex flex-col gap-5 lg:flex-row lg:items-start">
     <InstanceSidebar :show-unstarted="false" />
 
-    <div class="flex min-w-0 flex-1 flex-col">
+    <div class="min-w-0 flex-1 space-y-4">
       <div
         v-if="!app.selectedInstance"
-        class="flex flex-1 items-center justify-center p-8 text-xs text-[var(--n-dim)]"
+        class="nord-panel flex items-center justify-center px-6 py-16 text-sm text-[var(--n-dim)]"
       >
         暂无运行中的组网实例
       </div>
 
       <template v-else>
-        <!-- 顶部筛选与计数栏 -->
-        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--n-border)] bg-[var(--n-list)] px-3 py-2">
-          <div class="flex items-center gap-2.5 text-xs">
-            <span class="font-semibold text-[var(--n-ink)]">{{ app.selectedConfigName }} · 对端设备</span>
-            <span class="font-mono text-[11px] tabular-nums text-[var(--n-sub)]">
-              在线 <strong class="text-nord-sage">{{ peers.filter((p) => p.online).length }}</strong> / {{ peers.length }}
-            </span>
+        <!-- 顶部筛选与概览栏 -->
+        <section class="nord-panel flex flex-wrap items-center justify-between gap-3 px-5 py-4">
+          <div class="flex flex-wrap items-center gap-3">
+            <div>
+              <h1 class="text-base font-bold text-[var(--n-ink)]">{{ app.selectedConfigName }} · 对端设备</h1>
+              <div class="mt-1 flex flex-wrap items-center gap-2 text-xs">
+                <span class="badge-green font-mono">在线 {{ peerSummary.online }}/{{ peerSummary.total }}</span>
+                <span class="badge-blue font-mono">P2P 直连 {{ peerSummary.direct }}</span>
+                <span v-if="peerSummary.relay > 0" class="badge-yellow font-mono">中继 {{ peerSummary.relay }}</span>
+              </div>
+            </div>
           </div>
-          <input
-            v-model="keyword"
-            type="text"
-            placeholder="筛选 IP / 设备名…"
-            class="input w-44 py-1 font-mono text-xs"
-          />
-        </div>
 
-        <!-- 协议告警条（克制低饱和赭石色） -->
+          <div class="relative w-full sm:w-64">
+            <svg
+              class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--n-dim)]"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+            >
+              <path d="M21 21l-4.35-4.35M11 18a7 7 0 1 1 0-14 7 7 0 0 1 0 14Z" stroke-linecap="round" stroke-width="1.8" />
+            </svg>
+            <input
+              v-model="keyword"
+              type="text"
+              placeholder="筛选 IP / 设备名 / 类型…"
+              class="input pl-9 font-mono text-xs"
+            />
+          </div>
+        </section>
+
+        <!-- 协议告警条 -->
         <div
           v-if="showIkev2Warning"
           role="alert"
-          class="flex items-start gap-2 border-b border-[var(--n-ochre-border)] bg-[var(--n-ochre-bg)] px-3 py-2 text-xs text-nord-ochre"
+          class="flex items-start gap-2.5 rounded-xl border border-[var(--n-ochre-border)] bg-[var(--n-ochre-bg)] px-4 py-3 text-xs text-nord-ochre"
         >
           <span>检测到在线 IKEv2 客户端，但当前未开启 <strong>allow_ikev2</strong>，无法互访。请开启并重启实例。</span>
         </div>
         <div
           v-if="showWireGuardWarning"
           role="alert"
-          class="flex items-start gap-2 border-b border-[var(--n-ochre-border)] bg-[var(--n-ochre-bg)] px-3 py-2 text-xs text-nord-ochre"
+          class="flex items-start gap-2.5 rounded-xl border border-[var(--n-ochre-border)] bg-[var(--n-ochre-bg)] px-4 py-3 text-xs text-nord-ochre"
         >
           <span>检测到在线 WireGuard 客户端，但当前未开启 <strong>allow_wireguard</strong>，无法互访。请开启并重启实例。</span>
         </div>
 
-        <!-- 设备紧凑表格 -->
-        <div class="custom-scrollbar flex-1 overflow-x-auto">
-          <table class="table">
-            <thead>
-              <tr>
-                <th>IP 地址</th>
-                <th>名称</th>
-                <th class="hidden md:table-cell">版本</th>
-                <th>状态</th>
-                <th>连接模式</th>
-                <th>延迟</th>
-                <th class="hidden md:table-cell">最后在线</th>
-                <th class="w-16 text-right">详情</th>
-              </tr>
-            </thead>
-            <tbody>
-              <template v-for="peer in filteredPeers" :key="peer.ip">
-                <tr class="cursor-pointer" @click="toggleExpand(peer.ip)">
-                  <td class="font-mono font-semibold tabular-nums text-nord-frost">
-                    <span
-                      class="cursor-help border-b border-dotted border-[var(--n-frost-border)] pb-0.5"
-                      @mouseenter="showPeerTooltip($event, peer)"
-                      @mouseleave="hidePeerTooltip"
-                    >
-                      {{ peer.ip }}
-                    </span>
-                  </td>
-                  <td>
-                    <span>{{ peer.name || "-" }}</span>
-                    <span class="ml-1.5 rounded border border-[var(--n-border)] bg-[var(--n-surface-2)] px-1 py-0.2 font-mono text-[10px] text-[var(--n-sub)]">
-                      {{ peer.client_type || "VNT" }}
-                    </span>
-                  </td>
-                  <td class="hidden font-mono text-[11px] text-[var(--n-dim)] md:table-cell">
-                    {{ peer.version || "-" }}
-                  </td>
-                  <td>
-                    <div class="flex items-center gap-1.5">
-                      <span :class="peer.online ? 'badge-green' : 'badge-gray'">
-                        {{ peer.online ? "在线" : "离线" }}
+        <!-- 设备列表卡片 -->
+        <section class="nord-panel">
+          <div class="custom-scrollbar overflow-x-auto">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>虚拟 IP</th>
+                  <th>设备名称</th>
+                  <th class="hidden md:table-cell">版本</th>
+                  <th>状态与安全</th>
+                  <th>传输路径</th>
+                  <th>延迟</th>
+                  <th class="hidden md:table-cell">最后在线</th>
+                  <th class="w-20 text-right">详情</th>
+                </tr>
+              </thead>
+              <tbody>
+                <template v-for="peer in filteredPeers" :key="peer.ip">
+                  <tr class="cursor-pointer" @click="toggleExpand(peer.ip)">
+                    <td class="font-mono font-semibold tabular-nums text-nord-frost">
+                      <span
+                        class="cursor-help border-b border-dotted border-[var(--n-frost-border)] pb-0.5"
+                        @mouseenter="showPeerTooltip($event, peer)"
+                        @mouseleave="hidePeerTooltip"
+                      >
+                        {{ peer.ip }}
                       </span>
-                      <div v-if="peer.online && peer.key_equal === 1" class="tooltip" @click.stop>
-                        <svg class="h-3.5 w-3.5 text-nord-sage" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                          <path
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                            stroke-width="2"
-                            d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"
-                          />
-                        </svg>
-                        <span class="tooltip-text">双方加密传输</span>
+                    </td>
+                    <td>
+                      <span class="font-medium text-[var(--n-ink)]">{{ peer.name || "-" }}</span>
+                      <span class="ml-2 rounded-md border border-[var(--n-border)] bg-[var(--n-surface-2)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--n-sub)]">
+                        {{ peer.client_type || "VNT" }}
+                      </span>
+                    </td>
+                    <td class="hidden font-mono text-xs text-[var(--n-dim)] md:table-cell">
+                      {{ peer.version || "-" }}
+                    </td>
+                    <td>
+                      <div class="flex items-center gap-2">
+                        <span :class="peer.online ? 'badge-green' : 'badge-gray'">
+                          {{ peer.online ? "在线" : "离线" }}
+                        </span>
+                        <div v-if="peer.online && peer.key_equal === 1" class="tooltip" @click.stop>
+                          <svg class="h-4 w-4 text-nord-sage" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path
+                              stroke-linecap="round"
+                              stroke-linejoin="round"
+                              stroke-width="2"
+                              d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"
+                            />
+                          </svg>
+                          <span class="tooltip-text">双方加密传输</span>
+                        </div>
+                        <div v-else-if="peer.online && peer.key_equal === 2" class="tooltip" @click.stop>
+                          <svg class="h-4 w-4 text-nord-ochre" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path
+                              stroke-linecap="round"
+                              stroke-linejoin="round"
+                              stroke-width="2"
+                              d="M8 11V7a4 4 0 118 0m-4 8v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2z"
+                            />
+                          </svg>
+                          <span class="tooltip-text">双方未加密</span>
+                        </div>
+                        <div v-else-if="peer.online && [3, 4, 5].includes(peer.key_equal)" class="tooltip cursor-help" @click.stop>
+                          <svg class="h-4 w-4 text-nord-rose" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path
+                              stroke-linecap="round"
+                              stroke-linejoin="round"
+                              stroke-width="2"
+                              d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
+                            />
+                          </svg>
+                          <span class="tooltip-text">{{ keyEqualText(peer.key_equal) }}</span>
+                        </div>
                       </div>
-                      <div v-else-if="peer.online && peer.key_equal === 2" class="tooltip" @click.stop>
-                        <svg class="h-3.5 w-3.5 text-nord-ochre" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                          <path
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                            stroke-width="2"
-                            d="M8 11V7a4 4 0 118 0m-4 8v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2z"
-                          />
-                        </svg>
-                        <span class="tooltip-text">双方未加密</span>
+                    </td>
+                    <td>
+                      <span :class="connectionBadgeClass(peer)" class="font-mono">
+                        {{ connectionModeText(peer) }}
+                      </span>
+                    </td>
+                    <td class="font-mono font-medium tabular-nums" :class="rttClass(peer.online ? peer.route?.rtt : null)">
+                      {{ !peer.online || peer.route?.rtt == null || peer.route.rtt === 9999 ? "-" : `${peer.route.rtt} ms` }}
+                    </td>
+                    <td class="hidden font-mono text-xs text-[var(--n-dim)] md:table-cell">
+                      {{ formatTime(peer.last_connected_time) }}
+                    </td>
+                    <td class="text-right">
+                      <button
+                        type="button"
+                        class="btn-ghost btn-xs"
+                        :aria-expanded="Boolean(expandedPeers[peer.ip])"
+                        @click.stop="toggleExpand(peer.ip)"
+                      >
+                        {{ expandedPeers[peer.ip] ? "收起" : "详情" }}
+                      </button>
+                    </td>
+                  </tr>
+
+                  <tr v-if="expandedPeers[peer.ip]">
+                    <td colspan="8" class="!bg-[var(--n-list)] !p-0">
+                      <div class="space-y-4 border-t border-[var(--n-border-soft)] px-5 py-4">
+                        <dl class="grid grid-cols-2 gap-3 text-xs sm:grid-cols-3 lg:grid-cols-6">
+                          <div class="rounded-xl border border-[var(--n-border-soft)] bg-[var(--n-surface)] p-3">
+                            <dt class="text-[11px] text-[var(--n-dim)]">连接模式</dt>
+                            <dd class="mt-1 font-mono font-semibold text-[var(--n-ink)]">{{ connectionModeText(peer) }}</dd>
+                          </div>
+                          <div
+                            v-if="peer.online && peer.route && routeEndpoint(peer.route)"
+                            class="rounded-xl border border-[var(--n-border-soft)] bg-[var(--n-surface)] p-3 sm:col-span-2"
+                          >
+                            <dt class="text-[11px] text-[var(--n-dim)]">
+                              {{ peer.route.metric === 1 ? "当前直连端点" : "当前中继端点" }}
+                            </dt>
+                            <dd class="mt-1 break-all font-mono text-xs font-medium text-[var(--n-ink)]">
+                              {{ peer.route.protocol?.toUpperCase() }} {{ routeEndpoint(peer.route) }}
+                            </dd>
+                          </div>
+                          <div class="rounded-xl border border-[var(--n-border-soft)] bg-[var(--n-surface)] p-3">
+                            <dt class="text-[11px] text-[var(--n-dim)]">延迟 / 丢包</dt>
+                            <dd class="mt-1 font-mono font-semibold tabular-nums text-[var(--n-ink)]">
+                              {{ peer.route?.rtt == null || peer.route.rtt === 9999 ? "-" : `${peer.route.rtt} ms` }}
+                              · {{ peer.packet_loss ? `${peer.packet_loss.loss_rate.toFixed(1)}%` : "-" }}
+                            </dd>
+                          </div>
+                          <div class="rounded-xl border border-[var(--n-border-soft)] bg-[var(--n-surface)] p-3">
+                            <dt class="text-[11px] text-[var(--n-dim)]">累计上传 / 速率</dt>
+                            <dd class="mt-1 font-mono font-semibold tabular-nums text-nord-sage">
+                              {{ peer.traffic ? `${formatBytes(peer.traffic.tx_bytes)} · ${formatSpeed(peer.traffic.tx_speed)}` : "-" }}
+                            </dd>
+                          </div>
+                          <div class="rounded-xl border border-[var(--n-border-soft)] bg-[var(--n-surface)] p-3">
+                            <dt class="text-[11px] text-[var(--n-dim)]">累计下载 / 速率</dt>
+                            <dd class="mt-1 font-mono font-semibold tabular-nums text-nord-frost">
+                              {{ peer.traffic ? `${formatBytes(peer.traffic.rx_bytes)} · ${formatSpeed(peer.traffic.rx_speed)}` : "-" }}
+                            </dd>
+                          </div>
+                        </dl>
+                        <SpeedChart v-if="peer.traffic" :history="speedHistoryMap[peer.ip] || { tx: [], rx: [] }" :size="60" />
                       </div>
-                      <div v-else-if="peer.online && [3, 4, 5].includes(peer.key_equal)" class="tooltip cursor-help" @click.stop>
-                        <svg class="h-3.5 w-3.5 text-nord-rose" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                          <path
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                            stroke-width="2"
-                            d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
-                          />
-                        </svg>
-                        <span class="tooltip-text">{{ keyEqualText(peer.key_equal) }}</span>
-                      </div>
-                    </div>
-                  </td>
-                  <td :class="connectionModeClass(peer)">
-                    <span class="inline-flex items-center gap-1.5">
-                      <span class="h-1.5 w-1.5 rounded-full" :class="connectionDotClass(peer)"></span>
-                      {{ connectionModeText(peer) }}
-                    </span>
-                  </td>
-                  <td class="font-mono tabular-nums text-[var(--n-sub)]">
-                    {{ !peer.online || peer.route?.rtt == null || peer.route.rtt === 9999 ? "-" : `${peer.route.rtt} ms` }}
-                  </td>
-                  <td class="hidden font-mono text-[11px] text-[var(--n-dim)] md:table-cell">
-                    {{ formatTime(peer.last_connected_time) }}
-                  </td>
-                  <td class="text-right">
-                    <button
-                      type="button"
-                      class="text-xs font-medium text-nord-frost hover:underline"
-                      :aria-expanded="Boolean(expandedPeers[peer.ip])"
-                      @click.stop="toggleExpand(peer.ip)"
-                    >
-                      {{ expandedPeers[peer.ip] ? "收起" : "展开" }}
-                    </button>
+                    </td>
+                  </tr>
+                </template>
+                <tr v-if="filteredPeers.length === 0">
+                  <td colspan="8" class="py-12 text-center text-sm text-[var(--n-dim)]">
+                    {{ keyword ? "未找到匹配的设备" : "暂无对端设备" }}
                   </td>
                 </tr>
-
-                <tr v-if="expandedPeers[peer.ip]">
-                  <td colspan="8" class="!p-0">
-                    <div class="border-t border-[var(--n-border-soft)] bg-[var(--n-list)] px-3.5 py-2.5">
-                      <dl class="mb-2.5 grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs sm:grid-cols-3 lg:grid-cols-6">
-                        <div>
-                          <dt class="text-[10.5px] text-[var(--n-dim)]">连接模式</dt>
-                          <dd :class="connectionModeClass(peer)">{{ connectionModeText(peer) }}</dd>
-                        </div>
-                        <div v-if="peer.online && peer.route && routeEndpoint(peer.route)" class="sm:col-span-2">
-                          <dt class="text-[10.5px] text-[var(--n-dim)]">
-                            {{ peer.route.metric === 1 ? "当前直连地址" : "当前中继端点" }}
-                          </dt>
-                          <dd class="break-all font-mono text-[11.5px] text-[var(--n-ink)]">
-                            {{ peer.route.protocol?.toUpperCase() }} {{ routeEndpoint(peer.route) }}
-                          </dd>
-                        </div>
-                        <div>
-                          <dt class="text-[10.5px] text-[var(--n-dim)]">延迟 / 丢包</dt>
-                          <dd class="font-mono tabular-nums text-[var(--n-ink)]">
-                            {{ peer.route?.rtt == null || peer.route.rtt === 9999 ? "-" : `${peer.route.rtt} ms` }}
-                            · {{ peer.packet_loss ? `${peer.packet_loss.loss_rate.toFixed(1)}%` : "-" }}
-                          </dd>
-                        </div>
-                        <div>
-                          <dt class="text-[10.5px] text-[var(--n-dim)]">上传</dt>
-                          <dd class="font-mono tabular-nums text-[var(--n-ink)]">
-                            {{ peer.traffic ? `${formatBytes(peer.traffic.tx_bytes)} · ${formatSpeed(peer.traffic.tx_speed)}` : "-" }}
-                          </dd>
-                        </div>
-                        <div>
-                          <dt class="text-[10.5px] text-[var(--n-dim)]">下载</dt>
-                          <dd class="font-mono tabular-nums text-[var(--n-ink)]">
-                            {{ peer.traffic ? `${formatBytes(peer.traffic.rx_bytes)} · ${formatSpeed(peer.traffic.rx_speed)}` : "-" }}
-                          </dd>
-                        </div>
-                      </dl>
-                      <SpeedChart v-if="peer.traffic" :history="speedHistoryMap[peer.ip] || { tx: [], rx: [] }" :size="60" />
-                    </div>
-                  </td>
-                </tr>
-              </template>
-
-              <tr v-if="filteredPeers.length === 0">
-                <td colspan="8" class="py-8 text-center text-xs text-[var(--n-dim)]">暂无匹配设备</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+              </tbody>
+            </table>
+          </div>
+        </section>
       </template>
     </div>
   </div>

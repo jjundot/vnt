@@ -188,6 +188,18 @@ const formatNodeLabel = (ip) => {
   return name ? `${name} (${ip})` : ip;
 };
 
+const routeProto = (route) => {
+  const raw = route?.protocol || (route?.addr || "").split("://")[0] || "";
+  return raw.toUpperCase();
+};
+
+const rttClass = (rtt) => {
+  if (rtt == null || rtt === 9999) return "text-[var(--n-dim)]";
+  if (rtt <= 50) return "text-nord-sage";
+  if (rtt <= 150) return "text-nord-ochre";
+  return "text-nord-rose";
+};
+
 const fetchRoutes = async () => {
   if (!app.selectedInstance || currentStatus() !== "running") {
     routes.value = [];
@@ -244,54 +256,50 @@ watch(currentStatus, (newStatus) => {
 </script>
 
 <template>
-  <div class="nord-panel flex min-h-[calc(100dvh-4.5rem)] flex-col lg:flex-row">
+  <div class="flex flex-col gap-5 lg:flex-row lg:items-start">
     <InstanceSidebar :show-unstarted="false" />
 
-    <div class="flex min-w-0 flex-1 flex-col">
+    <div class="min-w-0 flex-1 space-y-4">
       <div
         v-if="!app.selectedInstance"
-        class="flex flex-1 items-center justify-center p-8 text-xs text-[var(--n-dim)]"
+        class="nord-panel flex items-center justify-center px-6 py-16 text-sm text-[var(--n-dim)]"
       >
         暂无运行中的组网实例
       </div>
 
       <template v-else>
-        <!-- 分流策略与系统路由控制条 -->
-        <div
-          v-if="routeControl"
-          class="space-y-1.5 border-b border-[var(--n-border)] bg-[var(--n-list)] px-3 py-2 text-xs"
-        >
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[var(--n-sub)]">
-              <span class="inline-flex items-center gap-1.5 font-semibold text-[var(--n-ink)]">
-                <span class="h-1.5 w-1.5 rounded-full" :class="routeControl.enabled ? 'dot-sage' : 'dot-ochre'"></span>
+        <!-- 分流策略与系统路由控制卡片 -->
+        <section v-if="routeControl" class="nord-panel space-y-3 p-5 text-xs">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[var(--n-sub)]">
+              <span class="inline-flex items-center gap-2 text-sm font-bold text-[var(--n-ink)]">
+                <span class="h-2.5 w-2.5 rounded-full" :class="routeControl.enabled ? 'dot-sage' : 'dot-ochre'"></span>
                 系统分流{{ routeControl.enabled ? "运行中" : "已暂停" }}
-                <span class="font-mono text-[10.5px] font-normal text-[var(--n-dim)]">({{ routeControl.mode }})</span>
+                <span class="font-mono text-xs font-normal text-[var(--n-dim)]">({{ routeControl.mode }})</span>
               </span>
-              <span class="font-mono text-[11px]">
-                系统路由 <strong class="text-[var(--n-ink)]">{{ routeControl.installed_system_route_count }}</strong> ·
-                直连 CIDR <strong class="text-[var(--n-ink)]">{{ routeControl.direct_cidr_count }}</strong>
+              <span class="badge-gray font-mono">
+                系统路由 {{ routeControl.installed_system_route_count }} · 直连 CIDR {{ routeControl.direct_cidr_count }}
               </span>
-              <span v-if="activeExitGateway" class="text-[11px]">
+              <span v-if="activeExitGateway" class="inline-flex items-center gap-1.5">
                 出口
                 <strong v-if="peerName(activeExitGateway.ip)" class="font-semibold text-[var(--n-ink)]">{{ peerName(activeExitGateway.ip) }}</strong>
-                <strong class="font-mono text-nord-frost" :class="peerName(activeExitGateway.ip) ? 'ml-1 font-normal' : ''">
+                <strong class="rounded-md bg-[var(--n-frost-bg)] px-2 py-0.5 font-mono text-nord-frost">
                   {{ peerName(activeExitGateway.ip) ? `(${activeExitGateway.ip})` : activeExitGateway.ip }}
                 </strong>
-                <span v-if="activeExitGateway.auto" class="ml-0.5 text-[10px] text-[var(--n-dim)]">(自动)</span>
+                <span v-if="activeExitGateway.auto" class="text-[11px] text-[var(--n-dim)]">(自动)</span>
               </span>
               <span
                 v-else-if="routeControl.policy_mode === 'smart' || routeControl.policy_mode === 'full'"
-                class="text-[11px] text-nord-ochre"
+                class="text-nord-ochre"
               >
                 未配置远端出口 (0.0.0.0/0)
               </span>
-              <span v-if="routeControl.geoip_enabled && routeControl.geoip?.cidr_count" class="font-mono text-[11px]">
+              <span v-if="routeControl.geoip_enabled && routeControl.geoip?.cidr_count" class="badge-gray font-mono">
                 GeoIP {{ geoipSourceLabel }}({{ routeControl.geoip.cidr_count }})
               </span>
             </div>
 
-            <div class="flex flex-wrap items-center gap-1.5">
+            <div class="flex flex-wrap items-center gap-2">
               <div class="nord-seg">
                 <button
                   v-for="m in policyModes"
@@ -334,41 +342,41 @@ watch(currentStatus, (newStatus) => {
 
           <div
             v-if="routeControl.split_dns?.running"
-            class="flex flex-wrap items-center gap-x-3.5 gap-y-1 border-t border-[var(--n-border-soft)] pt-1.5 font-mono text-[11px] text-[var(--n-sub)]"
+            class="flex flex-wrap items-center gap-x-5 gap-y-1.5 border-t border-[var(--n-border-soft)] pt-3 font-mono text-xs text-[var(--n-sub)]"
           >
             <span>DNS <strong class="text-[var(--n-ink)]">{{ routeControl.split_dns.listen_addr }}</strong></span>
-            <span>直连 <strong class="text-[var(--n-ink)]">{{ routeControl.split_dns.direct_queries }}</strong></span>
-            <span>海外 <strong class="text-[var(--n-ink)]">{{ routeControl.split_dns.overseas_queries }}</strong></span>
+            <span>直连 <strong class="text-nord-sage">{{ routeControl.split_dns.direct_queries }}</strong></span>
+            <span>海外 <strong class="text-nord-frost">{{ routeControl.split_dns.overseas_queries }}</strong></span>
             <span>缓存 <strong class="text-[var(--n-ink)]">{{ routeControl.split_dns.cache_hits }}</strong> ({{ routeControl.split_dns.cache_entries }})</span>
             <span>屏蔽IPv6 <strong class="text-[var(--n-ink)]">{{ routeControl.split_dns.ipv6_blocked }}</strong></span>
             <span v-if="routeControl.split_dns.geosite_source" class="font-sans">
-              GeoSite: {{ routeControl.split_dns.geosite_source === "dynamic" ? "完整动态库" : "内置精简库" }}
+              GeoSite：{{ routeControl.split_dns.geosite_source === "dynamic" ? "完整动态库" : "内置精简库" }}
               ({{ routeControl.split_dns.geosite_direct_count }}/{{ routeControl.split_dns.geosite_overseas_count }})
             </span>
           </div>
           <div
             v-if="routeControl.lan_proxy_ifaces?.length"
-            class="border-t border-[var(--n-border-soft)] pt-1.5 text-[11px] text-[var(--n-sub)]"
+            class="border-t border-[var(--n-border-soft)] pt-2.5 text-xs text-[var(--n-sub)]"
           >
             入接口白名单：<strong class="font-mono text-[var(--n-ink)]">{{ routeControl.lan_proxy_ifaces.join(", ") }}</strong>
           </div>
-        </div>
+        </section>
 
         <!-- 最近 DNS 分流日志 -->
-        <div v-if="routeControl?.split_dns?.running" class="border-b border-[var(--n-border)]">
+        <section v-if="routeControl?.split_dns?.running" class="nord-panel">
           <div class="nord-section-bar">
             <span>最近 DNS 分流日志 ({{ dnsLogs.length }})</span>
-            <div class="flex items-center gap-1.5">
+            <div class="flex items-center gap-2">
               <input
                 v-model="dnsLogFilter"
                 type="text"
                 placeholder="筛选域名 / IP / 策略…"
-                class="input w-44 py-0.5 font-mono text-[11px]"
+                class="input w-48 py-1 font-mono text-xs"
               />
               <button type="button" class="btn-ghost btn-xs" @click="fetchDnsLogs">刷新</button>
             </div>
           </div>
-          <div class="custom-scrollbar max-h-[280px] overflow-x-auto">
+          <div class="custom-scrollbar max-h-[300px] overflow-x-auto">
             <table class="table">
               <thead>
                 <tr>
@@ -382,44 +390,45 @@ watch(currentStatus, (newStatus) => {
               </thead>
               <tbody>
                 <tr v-for="(item, idx) in filteredDnsLogs" :key="idx">
-                  <td class="font-mono tabular-nums text-[var(--n-dim)]">{{ formatLogTime(item.timestamp) }}</td>
-                  <td class="font-mono text-[var(--n-ink)]">{{ item.domain }}</td>
-                  <td class="font-mono text-[var(--n-dim)]">{{ item.qtype }}</td>
+                  <td class="font-mono text-xs tabular-nums text-[var(--n-dim)]">{{ formatLogTime(item.timestamp) }}</td>
+                  <td class="font-mono text-xs text-[var(--n-ink)]">{{ item.domain }}</td>
+                  <td class="font-mono text-xs text-[var(--n-dim)]">{{ item.qtype }}</td>
                   <td>
                     <span :class="dnsActionMeta(item.action).cls">
                       {{ dnsActionMeta(item.action).label }}
                     </span>
                   </td>
-                  <td class="font-mono">
+                  <td class="font-mono text-xs">
                     <template v-if="item.ips?.length">
                       <span>{{ item.ips.join(", ") }}</span>
-                      <span class="ml-1.5" :class="item.cn_matched ? 'badge-green' : 'badge-yellow'">
+                      <span class="ml-2" :class="item.cn_matched ? 'badge-green' : 'badge-yellow'">
                         {{ item.cn_matched ? "CN直连" : "非CN→隧道" }}
                       </span>
                     </template>
                     <span v-else class="text-[var(--n-dim)]">-</span>
                   </td>
-                  <td class="font-mono tabular-nums text-[var(--n-sub)]">{{ item.latency_ms }} ms</td>
+                  <td class="font-mono text-xs tabular-nums text-[var(--n-sub)]">{{ item.latency_ms }} ms</td>
                 </tr>
                 <tr v-if="filteredDnsLogs.length === 0">
-                  <td colspan="6" class="py-6 text-center text-xs text-[var(--n-dim)]">暂无匹配记录</td>
+                  <td colspan="6" class="py-8 text-center text-xs text-[var(--n-dim)]">暂无匹配记录</td>
                 </tr>
               </tbody>
             </table>
           </div>
-        </div>
+        </section>
 
         <!-- 节点路由表 -->
-        <div class="flex flex-1 flex-col">
+        <section class="nord-panel">
           <div class="nord-section-bar">
             <span>节点路由表</span>
-            <span class="font-mono text-[10.5px] font-normal text-[var(--n-dim)]">{{ routes.length }} 个目标</span>
+            <span class="font-mono text-xs font-normal text-[var(--n-dim)]">{{ routes.length }} 个目标节点</span>
           </div>
-          <div class="custom-scrollbar flex-1 overflow-x-auto">
+          <div class="custom-scrollbar overflow-x-auto">
             <table class="table">
               <thead>
                 <tr>
                   <th>目标节点</th>
+                  <th>协议与状态</th>
                   <th>下一跳 / 端点</th>
                   <th>跳数</th>
                   <th>延迟</th>
@@ -428,33 +437,47 @@ watch(currentStatus, (newStatus) => {
               <tbody>
                 <template v-for="item in routes" :key="item.ip">
                   <tr v-for="(route, rIdx) in item.routes" :key="rIdx">
-                    <td v-if="rIdx === 0" :rowspan="item.routes.length" class="align-middle">
-                      <template v-if="peerName(item.ip)">
+                    <td v-if="rIdx === 0" :rowspan="item.routes.length" class="border-r border-[var(--n-border-soft)] align-middle">
+                      <div v-if="peerName(item.ip)" class="flex flex-col">
                         <span class="font-semibold text-[var(--n-ink)]">{{ peerName(item.ip) }}</span>
-                        <span class="ml-1 font-mono text-[11.5px] tabular-nums text-nord-frost">({{ item.ip }})</span>
-                      </template>
+                        <span class="font-mono text-xs tabular-nums text-nord-frost">{{ item.ip }}</span>
+                      </div>
                       <span v-else class="font-mono font-semibold tabular-nums text-nord-frost">{{ item.ip }}</span>
                     </td>
-                    <td class="font-mono tabular-nums text-[var(--n-ink)]">
+                    <td>
+                      <div class="flex items-center gap-1.5">
+                        <span :class="routeProto(route) === 'TCP' ? 'badge-blue' : 'badge-gray'" class="font-mono">
+                          {{ routeProto(route) || "-" }}
+                        </span>
+                        <span v-if="rIdx === 0" class="badge-green">首选</span>
+                      </div>
+                    </td>
+                    <td class="font-mono text-xs tabular-nums text-[var(--n-ink)]">
                       <span>{{ route.addr }}</span>
                       <span
                         v-if="route.relay_next_hop"
-                        class="ml-1.5 font-sans text-[11px] text-[var(--n-sub)]"
+                        class="ml-2 rounded-md bg-[var(--n-surface-2)] px-1.5 py-0.5 font-sans text-[11px] text-[var(--n-sub)]"
                       >
                         经 {{ formatNodeLabel(route.relay_next_hop) }}
                       </span>
                     </td>
-                    <td class="font-mono tabular-nums text-[var(--n-sub)]">{{ route.metric }}</td>
-                    <td class="font-mono tabular-nums text-[var(--n-sub)]">{{ route.rtt }} ms</td>
+                    <td>
+                      <span :class="route.metric === 1 ? 'badge-green' : 'badge-gray'" class="font-mono">
+                        {{ route.metric === 1 ? "直连 · 1" : `中继 · ${route.metric}` }}
+                      </span>
+                    </td>
+                    <td class="font-mono font-medium tabular-nums" :class="rttClass(route.rtt)">
+                      {{ route.rtt === 9999 ? "-" : `${route.rtt} ms` }}
+                    </td>
                   </tr>
                 </template>
                 <tr v-if="routes.length === 0">
-                  <td colspan="4" class="py-8 text-center text-xs text-[var(--n-dim)]">暂无节点路由</td>
+                  <td colspan="5" class="py-12 text-center text-sm text-[var(--n-dim)]">暂无节点路由</td>
                 </tr>
               </tbody>
             </table>
           </div>
-        </div>
+        </section>
       </template>
     </div>
   </div>

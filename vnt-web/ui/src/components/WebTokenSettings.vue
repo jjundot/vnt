@@ -38,16 +38,16 @@ async function togglePin() {
     <div class="nord-section-bar">
       <span>管理登录令牌</span>
     </div>
-    <div class="space-y-3 p-3.5">
-      <p class="text-xs leading-5 text-[var(--n-sub)]">
-        固定后，Web 服务重启仍使用当前令牌。取消固定后，下次启动会生成新令牌。
+    <div class="space-y-4 p-5">
+      <p class="text-[13px] leading-6 text-[var(--n-sub)]">
+        固定后，Web 服务重启仍使用当前令牌。取消固定后，下次启动会重新生成新令牌。
       </p>
       <p v-if="loading" class="text-xs text-[var(--n-dim)]">正在读取令牌设置…</p>
       <div
         v-else-if="status"
-        class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--n-border-soft)] pt-3"
+        class="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--n-border-soft)] pt-4"
       >
-        <span class="text-xs text-[var(--n-ink)]">
+        <span class="text-[13px] font-medium text-[var(--n-ink)]">
           {{ !status.configurable ? "令牌由服务启动配置指定" : status.pinned ? "已固定当前令牌" : "未固定（重启后重新生成）" }}
         </span>
         <button v-if="status.configurable" type="button" class="btn-primary btn-sm" :disabled="saving" @click="togglePin">

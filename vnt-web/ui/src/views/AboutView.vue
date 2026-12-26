@@ -92,19 +92,19 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="mx-auto max-w-3xl space-y-3">
-    <section class="nord-panel flex items-center justify-between gap-4 p-4">
-      <div class="flex items-center gap-3">
-        <img :src="vntIcon" alt="VNT" class="h-11 w-11 shrink-0 rounded-[8px]" />
+  <div class="mx-auto max-w-4xl space-y-4">
+    <section class="nord-panel flex flex-wrap items-center justify-between gap-4 p-6">
+      <div class="flex items-center gap-4">
+        <img :src="vntIcon" alt="VNT" class="h-14 w-14 shrink-0 rounded-2xl shadow-sm" />
         <div class="min-w-0">
-          <div class="flex items-center gap-2">
-            <h2 class="text-sm font-bold text-[var(--n-ink)]">VNT</h2>
-            <span class="badge-gray font-mono">v{{ currentVersion }}</span>
+          <div class="flex items-center gap-2.5">
+            <h2 class="text-lg font-bold tracking-tight text-[var(--n-ink)]">VNT Mesh Console</h2>
+            <span class="badge-blue font-mono">v{{ currentVersion }}</span>
           </div>
-          <p class="mt-0.5 text-xs text-[var(--n-sub)]">简单、高效的异地组网与内网穿透工具</p>
+          <p class="mt-1 text-sm text-[var(--n-sub)]">简单、高效的异地组网与内网穿透控制台</p>
         </div>
       </div>
-      <button class="btn-ghost btn-xs" type="button" @click="openUrl(PROJECT_URL)">
+      <button class="btn-ghost btn-sm" type="button" @click="openUrl(PROJECT_URL)">
         GitHub ↗
       </button>
     </section>
@@ -113,17 +113,17 @@ onMounted(async () => {
       <div class="nord-section-bar">
         <span>软件更新</span>
       </div>
-      <div class="p-3.5">
+      <div class="p-5">
         <div class="flex flex-wrap items-center justify-between gap-3">
-          <p class="text-xs text-[var(--n-sub)]">检查 GitHub 上发布的最新版本。</p>
-          <button class="btn-primary btn-xs" type="button" :disabled="checking" @click="checkUpdate">
+          <p class="text-[13px] text-[var(--n-sub)]">检查 GitHub 上发布的最新正式版本。</p>
+          <button class="btn-primary btn-sm" type="button" :disabled="checking" @click="checkUpdate">
             {{ checking ? "正在检查…" : "检查更新" }}
           </button>
         </div>
 
         <div
           v-if="message"
-          class="mt-3 rounded-[5px] border px-3 py-2 text-xs"
+          class="mt-4 rounded-xl border px-4 py-3 text-xs"
           :class="
             resultKind === 'error'
               ? 'border-[var(--n-rose-border)] bg-[var(--n-rose-bg)] text-nord-rose'
@@ -137,7 +137,7 @@ onMounted(async () => {
 
         <button
           v-if="resultKind === 'update'"
-          class="btn-ghost btn-xs mt-2.5"
+          class="btn-ghost btn-sm mt-3"
           type="button"
           @click="openUrl(updateInfo?.url || RELEASES_URL)"
         >
