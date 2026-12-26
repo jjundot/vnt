@@ -307,7 +307,27 @@ impl TunnelReadHalf {
     }
 }
 
+// Reserve headroom for both Ping and Pong without awaiting a congested writer.
+fn enqueue_data<T>(tx: &mpsc::Sender<T>, data: T) -> io::Result<()> {
+    let permit = tx
+        .try_reserve()
+        .map_err(|e| map_send_error(e, "tunnel closed"))?;
+    if tx.capacity() < 2.min(tx.max_capacity() - 1) {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    permit.send(data);
+    Ok(())
+}
+
 impl TunnelWriteHalf {
+    /// Enqueue bulk traffic while leaving capacity for control packets.
+    pub fn try_send_data(&self, data: Bytes) -> io::Result<()> {
+        match &self.inner {
+            TunnelWriterInner::Udp(tx) => enqueue_data(tx, (data, self.remote_addr())),
+            TunnelWriterInner::Tcp(tx) => enqueue_data(tx, data),
+        }
+    }
+
     /// Sends data to this tunnel's peer.
     pub async fn send(&self, data: Bytes) -> io::Result<()> {
         match &self.inner {
@@ -410,6 +430,22 @@ mod tests {
     use bytes::{Bytes, BytesMut};
     use std::net::SocketAddr;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn data_saturation_leaves_two_control_slots() {
+        let (tx, mut rx) = mpsc::channel(4);
+        super::enqueue_data(&tx, 1).unwrap();
+        super::enqueue_data(&tx, 2).unwrap();
+        assert_eq!(
+            super::enqueue_data(&tx, 3).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        tx.try_send(4).unwrap();
+        tx.try_send(5).unwrap();
+        for value in [1, 2, 4, 5] {
+            assert_eq!(rx.try_recv().unwrap(), value);
+        }
+    }
 
     #[tokio::test]
     async fn udp_tunnel_drops_datagrams_beyond_capacity() {

@@ -10,7 +10,15 @@ use std::time::{Duration, Instant};
 const MAX_ROUTES_PER_NODE: usize = 5;
 const UNREACHABLE_TTL: Duration = Duration::from_secs(10);
 const MAX_UNREACHABLE_PATHS: usize = 8192;
+// The peer echoes this opaque token. Wall clock adjustments must not change RTT.
+pub(crate) fn probe_time_ms() -> i64 {
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as i64
+}
+
 const DIRECT_SWITCH_PROBES: u8 = 3;
+const DIRECT_HOLD: Duration = Duration::from_secs(30);
+const MISSED_LIMIT: u8 = 3;
 const DIRECT_PROBE_MAX_GAP: Duration = Duration::from_secs(15);
 
 #[derive(Copy, Clone, Debug)]
@@ -22,6 +30,7 @@ pub struct Route {
     loss_rate: u16,
     /// 路由评分
     score: u32,
+    health: ProbeHealth,
 }
 impl Route {
     pub fn from(route_key: RouteKey, metric: u8, rtt: u32) -> Self {
@@ -34,6 +43,7 @@ impl Route {
             rtt,
             loss_rate: 0,
             score,
+            health: ProbeHealth::default(),
         }
     }
     pub fn from_with_loss(route_key: RouteKey, metric: u8, rtt: u32, loss_rate: u16) -> Self {
@@ -50,6 +60,7 @@ impl Route {
             rtt,
             loss_rate,
             score,
+            health: ProbeHealth::default(),
         }
     }
     pub fn from_default_rt(route_key: RouteKey, metric: u8) -> Self {
@@ -62,6 +73,7 @@ impl Route {
             rtt: DEFAULT_RTT,
             loss_rate: 0,
             score,
+            health: ProbeHealth::default(),
         }
     }
     pub fn route_key(&self) -> RouteKey {
@@ -70,6 +82,12 @@ impl Route {
 
     pub fn is_direct(&self) -> bool {
         self.metric == 1
+    }
+    pub(crate) fn unresponsive(&self) -> bool {
+        self.is_direct()
+            && (self.health.missed >= MISSED_LIMIT
+                || (self.health.blocked_tcp >= 2
+                    && self.health.missed.saturating_add(self.health.blocked_tcp) >= MISSED_LIMIT))
     }
     pub fn rtt(&self) -> u32 {
         self.rtt
@@ -141,15 +159,87 @@ struct RouteState {
 
 struct DirectChoice {
     active: RouteKey,
+    hold_until: Instant,
     challenger: Option<(RouteKey, u8, Instant, Option<i64>)>,
 }
 
-fn direct_rank(route: &Route) -> (bool, u32) {
+#[derive(Clone, Copy, Debug, Default)]
+struct ProbeHealth {
+    pending: Option<i64>,
+    previous: Option<i64>,
+    missed: u8,
+    blocked_tcp: u8,
+    losses: u16,
+    samples: u8,
+    queue_full: u16,
+    penalty: u8,
+    quiet: u8,
+    busy_intervals: u8,
+    hold: u8,
+}
+
+impl ProbeHealth {
+    fn sample(&mut self, lost: bool) -> u16 {
+        self.losses = ((self.losses << 1) | u16::from(lost)) & 0x3ff;
+        self.samples = (self.samples + 1).min(10);
+        self.missed = if lost {
+            self.missed.saturating_add(1)
+        } else {
+            0
+        };
+        (self.losses.count_ones() * 10_000 / u32::from(self.samples)) as u16
+    }
+
+    fn tick(&mut self) {
+        self.previous = self.pending.take();
+        if self.previous.is_some() {
+            self.sample(true);
+        }
+        // Ignore isolated bursts. Repeated congestion extends the recovery
+        // interval, which decays only after a sustained quiet period.
+        let busy = std::mem::take(&mut self.queue_full) >= 8;
+        self.busy_intervals = if busy {
+            self.busy_intervals.saturating_add(1)
+        } else {
+            0
+        };
+        if self.busy_intervals >= 2 {
+            if self.busy_intervals == 2 {
+                self.penalty = (self.penalty.saturating_mul(2)).clamp(6, 48);
+            }
+            self.hold = self.penalty;
+            self.quiet = 0;
+        } else {
+            self.hold = self.hold.saturating_sub(1);
+            self.quiet = self.quiet.saturating_add(1);
+            if self.quiet >= 60 {
+                self.penalty = 0;
+            }
+        }
+    }
+}
+
+fn direct_rank(route: &Route) -> (u8, bool, u32) {
+    if route.unresponsive() || route.health.missed >= MISSED_LIMIT {
+        return (0, false, 0);
+    }
+    let measured = route.is_direct() && route.rtt() < DEFAULT_RTT;
+    let healthy =
+        measured && route.loss_rate() < 2000 && route.rtt() <= 500 && route.health.hold == 0;
+    let tier = if healthy {
+        if route.route_key().protocol().is_tcp() {
+            4
+        } else {
+            3
+        }
+    } else if measured {
+        2
+    } else {
+        1
+    };
     (
-        route.is_direct()
-            && route.route_key().peer_addr().is_ipv6()
-            && route.rtt() < DEFAULT_RTT
-            && route.loss_rate() < 500,
+        tier,
+        healthy && route.route_key().peer_addr().is_ipv6() && route.loss_rate() < 500,
         route.score(),
     )
 }
@@ -206,19 +296,6 @@ impl RouteTable {
         self.inner.state.read().route_table.contains_key(id)
     }
 
-    pub fn has_direct_ipv6(&self, id: &Ipv4Addr) -> bool {
-        self.inner
-            .state
-            .read()
-            .route_table
-            .get(id)
-            .is_some_and(|routes| {
-                routes
-                    .iter()
-                    .any(|r| r.is_direct() && r.route_key().peer_addr().is_ipv6())
-            })
-    }
-
     /// 返回配置允许、但当前尚未建立直连路由的打洞类型。
     pub fn missing_punch_policies(
         &self,
@@ -255,7 +332,9 @@ impl RouteTable {
         let Some(list) = guard.route_table.get(id) else {
             return 0;
         };
-        list.iter().filter(|r| r.is_direct()).count()
+        list.iter()
+            .filter(|r| r.is_direct() && !r.unresponsive())
+            .count()
     }
 
     /// 检查指定传输协议和物理地址是否已有直连路由。
@@ -264,6 +343,7 @@ impl RouteTable {
         guard.route_table.values().any(|routes| {
             routes.iter().any(|route| {
                 route.is_direct()
+                    && !route.unresponsive()
                     && route.route_key().protocol() == protocol
                     && route.route_key().peer_addr() == address
             })
@@ -272,7 +352,11 @@ impl RouteTable {
 
     /// 添加 owner 路由（打洞请求响应时调用）
     pub fn add_owner_route(&self, id: Ipv4Addr, key: RouteKey) -> bool {
-        self.inner.add_owner_route(id, key)
+        self.inner.add_owner_route(id, key, false)
+    }
+
+    pub(crate) fn confirm_owner_response(&self, id: Ipv4Addr, key: RouteKey) {
+        self.inner.add_owner_route(id, key, true);
     }
 
     /// Adds or refreshes one Gossip path. Returns false when the route is
@@ -372,6 +456,148 @@ impl RouteTable {
         self.inner.add_route(id, route, false, is_default);
     }
 
+    fn update_health(&self, key: RouteKey, update: impl FnOnce(&mut ProbeHealth)) {
+        let mut state = self.inner.state.write();
+        let Some(peer) = state.route_key_owner.get(&key).copied() else {
+            return;
+        };
+        if let Some(route) = state.route_table.get_mut(&peer).and_then(|routes| {
+            routes
+                .iter_mut()
+                .find(|r| r.route_key() == key && r.is_direct())
+        }) {
+            update(&mut route.health);
+        }
+    }
+
+    // Keep one late response eligible until a newer response arrives.
+    pub(crate) fn heartbeat_started(&self, id: Ipv4Addr, key: RouteKey, sent_at: i64) -> bool {
+        let mut state = self.inner.state.write();
+        let Some(route) = state
+            .route_table
+            .get_mut(&id)
+            .and_then(|list| list.iter_mut().find(|r| r.route_key() == key))
+        else {
+            return false;
+        };
+        route.health.tick();
+        route.health.pending = Some(sent_at);
+        if route.is_direct() && route.health.missed > 0 {
+            state.missed_probe(id, key);
+        }
+        true
+    }
+
+    pub(crate) fn heartbeat_failed(&self, id: Ipv4Addr, key: RouteKey, sent_at: i64) {
+        let mut state = self.inner.state.write();
+        let Some(route) = state
+            .route_table
+            .get_mut(&id)
+            .and_then(|list| list.iter_mut().find(|r| r.route_key() == key))
+        else {
+            return;
+        };
+        if route.health.pending != Some(sent_at) {
+            return;
+        }
+        route.health.pending = None;
+        route.health.previous = None;
+        route.health.sample(true);
+        if route.is_direct() {
+            state.missed_probe(id, key);
+        }
+    }
+
+    pub(crate) fn accept_pong(
+        &self,
+        id: Ipv4Addr,
+        key: RouteKey,
+        metric: u8,
+        sent_at: i64,
+        now_ms: i64,
+    ) -> bool {
+        let Some(elapsed) = now_ms
+            .checked_sub(sent_at)
+            .filter(|t| (0..20_000).contains(t))
+        else {
+            return false;
+        };
+        let mut state = self.inner.state.write();
+        let Some(route) = state
+            .route_table
+            .get_mut(&id)
+            .and_then(|list| list.iter_mut().find(|r| r.route_key() == key))
+        else {
+            return false;
+        };
+        if route.metric() != metric {
+            return false;
+        }
+        let health = &mut route.health;
+        let loss = if health.pending == Some(sent_at) {
+            health.pending = None;
+            health.previous = None;
+            health.sample(false)
+        } else if health.previous == Some(sent_at) {
+            // Replace the provisional miss, without consuming the newer Ping.
+            health.previous = None;
+            health.losses &= !1;
+            health.missed = 0;
+            (health.losses.count_ones() * 10_000 / u32::from(health.samples)) as u16
+        } else {
+            return false;
+        };
+        health.blocked_tcp = 0;
+        let now = Instant::now();
+        add_route_locked(
+            &mut state,
+            id,
+            Route::from_with_loss(key, metric, elapsed as u32, loss),
+            false,
+            false,
+            now,
+        );
+        clear_unreachable_for_route(&mut state, id, key);
+        if metric == 1 {
+            state.refresh_direct_choice(id, Some((key, Some(sent_at))), now);
+        }
+        true
+    }
+
+    pub(crate) fn heartbeat_congested(&self, id: Ipv4Addr, key: RouteKey, sent_at: i64) {
+        let mut state = self.inner.state.write();
+        if let Some(route) = state
+            .route_table
+            .get_mut(&id)
+            .and_then(|list| list.iter_mut().find(|r| r.route_key() == key))
+            && route.health.pending == Some(sent_at)
+        {
+            route.health.pending = None;
+            route.health.queue_full = route.health.queue_full.saturating_add(1);
+            // TCP has a dedicated writer. A shared UDP queue cannot prove peer failure.
+            if route.is_direct() && key.protocol().is_tcp() {
+                route.health.blocked_tcp = route.health.blocked_tcp.saturating_add(1);
+                if route.unresponsive() {
+                    state.missed_probe(id, key);
+                    return;
+                }
+            }
+            if let Some(choice) = state.direct_choices.get_mut(&id)
+                && choice
+                    .challenger
+                    .is_some_and(|(candidate, ..)| candidate == key)
+            {
+                choice.challenger = None;
+            }
+        }
+    }
+
+    pub(crate) fn queue_full(&self, key: RouteKey) {
+        self.update_health(key, |health| {
+            health.queue_full = health.queue_full.saturating_add(1)
+        });
+    }
+
     /// Learns a route from Ping/Pong. A one-hop probe proves that the
     /// physical tunnel terminates at `id`, so it may also refresh or migrate
     /// the RouteKey owner. Relayed probes must never claim the ingress tunnel.
@@ -379,7 +605,8 @@ impl RouteTable {
         self.inner.add_probe_route(id, route, is_default, None);
     }
 
-    pub fn record_pong_route(&self, id: Ipv4Addr, route: Route, sent_at: i64) {
+    #[cfg(test)]
+    fn record_pong_route(&self, id: Ipv4Addr, route: Route, sent_at: i64) {
         self.inner.add_probe_route(id, route, false, Some(sent_at));
     }
 
@@ -416,7 +643,7 @@ impl RouteTable {
                     .iter()
                     .filter_map(|route| {
                         let owner = state.route_key_owner.get(&route.route_key()).copied()?;
-                        (!is_suppressed(&state, *destination, owner, now))
+                        (!route.unresponsive() && !is_suppressed(&state, *destination, owner, now))
                             .then_some((owner, *route))
                     })
                     .collect::<Vec<_>>();
@@ -435,11 +662,19 @@ impl RouteTable {
             .iter()
             .filter(|route| {
                 route.is_direct()
+                    && !route.unresponsive()
                     && state.route_key_owner.get(&route.route_key()).copied() == Some(peer)
             })
             .max_by(|left, right| {
-                left.score()
-                    .cmp(&right.score())
+                let active = |route: &Route| {
+                    state
+                        .direct_choices
+                        .get(&peer)
+                        .is_some_and(|choice| choice.active == route.route_key())
+                };
+                active(left)
+                    .cmp(&active(right))
+                    .then_with(|| direct_rank(left).cmp(&direct_rank(right)))
                     .then_with(|| right.loss_rate().cmp(&left.loss_rate()))
                     .then_with(|| right.rtt().cmp(&left.rtt()))
                     .then_with(|| right.route_key().cmp(&left.route_key()))
@@ -511,7 +746,7 @@ impl RouteTableInner {
         let list = state.route_table.get(id)?;
         let usable = |route: &&Route| {
             let key = route.route_key();
-            if !allowed(route) || exclude == Some(&key) {
+            if route.unresponsive() || !allowed(route) || exclude == Some(&key) {
                 return false;
             }
             let owner = state.route_key_owner.get(&key).copied();
@@ -521,7 +756,10 @@ impl RouteTableInner {
             owner.is_none_or(|next_hop| !is_suppressed(&state, *id, next_hop, now))
         };
         let mut routes = list.iter().filter(usable);
-        let preferred = routes.clone().min_by_key(|route| !direct_rank(route).0)?;
+        let preferred = routes.clone().min_by_key(|route| {
+            let (tier, v6, _) = direct_rank(route);
+            (std::cmp::Reverse(tier), !v6)
+        })?;
         if preferred.is_direct()
             && let Some(choice) = state.direct_choices.get(id)
             && let Some(active) =
@@ -549,10 +787,12 @@ impl RouteTableInner {
         }
         let routes = state.route_table.get(&peer)?.iter().filter(|route| {
             route.is_direct()
+                && !route.unresponsive()
                 && allowed(route)
                 && exclude != Some(&route.route_key())
                 && state.route_key_owner.get(&route.route_key()).copied() == Some(peer)
         });
+        let preferred = routes.clone().max_by_key(|route| direct_rank(route))?;
         if let Some(choice) = state.direct_choices.get(&peer)
             && let Some(active) = routes
                 .clone()
@@ -560,7 +800,7 @@ impl RouteTableInner {
         {
             return Some(*active);
         }
-        routes.max_by_key(|route| route.score()).copied()
+        Some(*preferred)
     }
 
     fn direct_candidate(
@@ -582,11 +822,20 @@ impl RouteTableInner {
                 .iter()
                 .filter(|route| {
                     route.is_direct()
+                        && !route.unresponsive()
                         && allowed(route)
                         && exclude != Some(&route.route_key())
                         && state.route_key_owner.get(&route.route_key()).copied() == Some(*peer)
                 })
-                .max_by_key(|route| route.score())
+                .max_by_key(|route| {
+                    (
+                        state
+                            .direct_choices
+                            .get(peer)
+                            .is_some_and(|choice| choice.active == route.route_key()),
+                        direct_rank(route),
+                    )
+                })
                 .copied()
             else {
                 continue;
@@ -622,10 +871,18 @@ impl RouteTableInner {
             .insert((destination, next_hop), now + UNREACHABLE_TTL);
     }
 
-    fn add_owner_route(&self, id: Ipv4Addr, key: RouteKey) -> bool {
+    fn add_owner_route(&self, id: Ipv4Addr, key: RouteKey, response: bool) -> bool {
         let now = Instant::now();
         let mut state = self.state.write();
         state.route_key_owner.insert(key, id);
+        // Only a validated response can revive a failed same-key path.
+        // Discard its stale RTT and let normal probes qualify it again.
+        let recovered = response
+            && state.route_table.get_mut(&id).is_some_and(|routes| {
+                let before = routes.len();
+                routes.retain(|r| r.route_key() != key || !r.unresponsive());
+                routes.len() != before
+            });
         // The handshake supplies only an initial route. Repeated Punch or
         // DirectConnect packets must refresh its lifetime without replacing
         // RTT/loss measurements learned from Ping/Pong.
@@ -637,6 +894,9 @@ impl RouteTableInner {
             true,
             now,
         );
+        if recovered {
+            state.refresh_direct_choice(id, None, now);
+        }
         clear_unreachable_for_route(&mut state, id, key);
         added
     }
@@ -703,16 +963,7 @@ impl RouteTableInner {
             let owner = state.route_key_owner.get(route_key).copied();
             if owner == Some(*id) {
                 state.route_key_owner.remove(route_key);
-                // Only the last direct IPv6 path restarts negotiation.
-                // Expired relays must never reset a destination's backoff.
-                if route_key.peer_addr().is_ipv6()
-                    && !state.route_table.get(id).is_some_and(|list| {
-                        list.iter()
-                            .any(|r| r.is_direct() && r.route_key().peer_addr().is_ipv6())
-                    })
-                {
-                    backoff.reset(*id);
-                }
+                backoff.route_lost(*id, route_policy(*route_key));
                 if !state
                     .route_key_owner
                     .values()
@@ -733,6 +984,17 @@ impl RouteTableInner {
 }
 
 impl RouteState {
+    fn missed_probe(&mut self, id: Ipv4Addr, key: RouteKey) {
+        if let Some(choice) = self.direct_choices.get_mut(&id)
+            && choice
+                .challenger
+                .is_some_and(|(candidate, ..)| candidate == key)
+        {
+            choice.challenger = None;
+        }
+        self.refresh_direct_choice(id, None, Instant::now());
+    }
+
     fn refresh_direct_choice(
         &mut self,
         id: Ipv4Addr,
@@ -754,14 +1016,34 @@ impl RouteState {
         };
         let choice = self.direct_choices.entry(id).or_insert(DirectChoice {
             active: best.route_key(),
+            hold_until: now,
             challenger: None,
         });
         let Some(active) = measured().find(|route| route.route_key() == choice.active) else {
             choice.active = best.route_key();
+            choice.hold_until = now;
             choice.challenger = None;
             return;
         };
-        if direct_rank(best) <= direct_rank(active) {
+        // Require distinct winning probes for upgrades and recovery alike.
+        // A removed active route already failed over above.
+        let (tier, v6, score) = direct_rank(best);
+        let (current_tier, current_v6, current_score) = direct_rank(active);
+        if active.unresponsive() && !best.unresponsive() && best.health.missed == 0 {
+            choice.active = best.route_key();
+            choice.challenger = None;
+            choice.hold_until = now;
+            return;
+        }
+        if best.health.missed > 0
+            || best.health.blocked_tcp > 0
+            || (now < choice.hold_until && active.rtt() <= 500 && active.loss_rate() < 2000)
+        {
+            choice.challenger = None;
+            return;
+        }
+        // A small RTT fluctuation must not replace a path in the same class.
+        if (tier, v6) == (current_tier, current_v6) && score <= current_score + current_score / 10 {
             choice.challenger = None;
             return;
         }
@@ -784,6 +1066,7 @@ impl RouteState {
             let wins = choice.challenger.map_or(1, |(_, wins, _, _)| wins + 1);
             if wins == DIRECT_SWITCH_PROBES {
                 choice.active = key;
+                choice.hold_until = now + DIRECT_HOLD;
                 choice.challenger = None;
             } else {
                 choice.challenger = Some((key, wins, now, sent_at));
@@ -810,7 +1093,17 @@ fn add_route_locked(
         return false;
     }
 
-    // 更新时间
+    // An incoming Ping alone cannot prove the reverse direction works.
+    // Let a one-way path age out unless a matching Pong restores it.
+    if is_default
+        && state.route_table.get(&id).is_some_and(|routes| {
+            routes
+                .iter()
+                .any(|r| r.route_key() == key && r.unresponsive())
+        })
+    {
+        return false;
+    }
     state.route_key_time.insert((id, key), now);
 
     let list = state
@@ -820,7 +1113,7 @@ fn add_route_locked(
 
     // 如果路由已存在，更新并重新排序
     if let Some(idx) = list.iter().position(|v| v.route_key() == key) {
-        let route = if is_default {
+        let mut route = if is_default {
             let current = list[idx];
             if current.metric() == route.metric() {
                 return false;
@@ -833,6 +1126,10 @@ fn add_route_locked(
         } else {
             route
         };
+        if route.metric() != list[idx].metric() {
+            list[idx].health = ProbeHealth::default();
+        }
+        route.health = list[idx].health;
         if list[idx].metric() == route.metric()
             && list[idx].rtt() == route.rtt()
             && list[idx].loss_rate() == route.loss_rate()
@@ -918,25 +1215,21 @@ fn best_direct_route(routes: &[Route]) -> Option<Route> {
     routes
         .iter()
         .filter(|route| route.is_direct())
-        .max_by_key(|route| route.score())
+        .max_by_key(|route| direct_rank(route))
         .copied()
 }
 
-fn direct_route_matches_policy(route: &Route, policy: PunchPolicy) -> bool {
-    if !route.is_direct() {
-        return false;
+pub(super) fn route_policy(key: RouteKey) -> PunchPolicy {
+    match (key.protocol().is_tcp(), key.peer_addr().is_ipv6()) {
+        (true, true) => PunchPolicy::IPv6Tcp,
+        (true, false) => PunchPolicy::IPv4Tcp,
+        (false, true) => PunchPolicy::IPv6Udp,
+        (false, false) => PunchPolicy::IPv4Udp,
     }
-    matches!(
-        (
-            route.route_key().protocol(),
-            route.route_key().peer_addr(),
-            policy
-        ),
-        (Protocol::TCP, SocketAddr::V4(_), PunchPolicy::IPv4Tcp)
-            | (Protocol::UDP, SocketAddr::V4(_), PunchPolicy::IPv4Udp)
-            | (Protocol::TCP, SocketAddr::V6(_), PunchPolicy::IPv6Tcp)
-            | (Protocol::UDP, SocketAddr::V6(_), PunchPolicy::IPv6Udp)
-    )
+}
+
+fn direct_route_matches_policy(route: &Route, policy: PunchPolicy) -> bool {
+    route.is_direct() && !route.unresponsive() && route_policy(route.route_key()) == policy
 }
 
 #[cfg(test)]
@@ -950,17 +1243,47 @@ mod tests {
         let table = RouteTable::new();
         let peer = Ipv4Addr::new(10, 26, 0, 2);
         let target = Ipv4Addr::new(10, 26, 0, 3);
-        let udp = RouteKey::new(Protocol::UDP, "[::1]:2101".parse().unwrap(), "[::1]:3101".parse().unwrap());
-        let tcp = RouteKey::new(Protocol::TCP, "127.0.0.1:2102".parse().unwrap(), "127.0.0.1:3102".parse().unwrap());
+        let udp = RouteKey::new(
+            Protocol::UDP,
+            "[::1]:2101".parse().unwrap(),
+            "[::1]:3101".parse().unwrap(),
+        );
+        let tcp = RouteKey::new(
+            Protocol::TCP,
+            "127.0.0.1:2102".parse().unwrap(),
+            "127.0.0.1:3102".parse().unwrap(),
+        );
         table.add_owner_route(peer, udp);
         table.add_owner_route(peer, tcp);
         table.add_probe_route(peer, Route::from(udp, 1, 1), false);
-        table.add_probe_route(peer, Route::from(tcp, 1, 100), false);
+        for time in 1..=3 {
+            table.record_pong_route(peer, Route::from(tcp, 1, 100), time);
+        }
+        assert_eq!(table.get_route_by_id(&peer).unwrap().route_key(), tcp);
+        assert_eq!(table.best_direct_route(peer).unwrap().route_key(), tcp);
         let transport_allowed = |route: &Route| route.route_key().protocol().is_tcp();
-        assert_eq!(table.select_route(peer, None, transport_allowed).unwrap().route_key(), tcp);
-        assert_eq!(table.select_relay(target, Some(peer), None, transport_allowed).unwrap().route_key(), tcp);
-        assert!(table.select_relay(target, None, Some(&udp), transport_allowed).is_none());
+        assert_eq!(
+            table
+                .select_route(peer, None, transport_allowed)
+                .unwrap()
+                .route_key(),
+            tcp
+        );
+        assert_eq!(
+            table
+                .select_relay(target, Some(peer), None, transport_allowed)
+                .unwrap()
+                .route_key(),
+            tcp
+        );
+        assert!(
+            table
+                .select_relay(target, None, Some(&udp), transport_allowed)
+                .is_none()
+        );
         assert!(table.select_route(peer, None, |_| false).is_none());
+        table.remove_route_key(&tcp);
+        assert_eq!(table.get_route_by_id(&peer).unwrap().route_key(), udp);
     }
 
     #[test]
@@ -1734,8 +2057,407 @@ mod tests {
         assert!(table.get_route_by_id(&target).is_ok());
     }
 
+    fn heartbeat_fixture() -> (RouteTable, Ipv4Addr, RouteKey, RouteKey) {
+        let table = RouteTable::new();
+        let peer = Ipv4Addr::LOCALHOST;
+        let addr = "127.0.0.1:5001".parse().unwrap();
+        let tcp = RouteKey::new(Protocol::TCP, addr, addr);
+        let udp = RouteKey::new(Protocol::UDP, addr, addr);
+        table.add_owner_route(peer, tcp);
+        table.add_owner_route(peer, udp);
+        (table, peer, tcp, udp)
+    }
+
     #[test]
-    fn direct_switch_requires_three_distinct_consecutive_wins_and_fails_over_on_removal() {
+    fn missed_probe_interrupts_challenger_even_within_max_gap() {
+        let (table, peer, tcp, udp) = heartbeat_fixture();
+        table.heartbeat_started(peer, udp, 0);
+        assert!(table.accept_pong(peer, udp, 1, 0, 10));
+        for t in 1..=4 {
+            table.heartbeat_started(peer, tcp, t);
+            if t != 3 {
+                assert!(table.accept_pong(peer, tcp, 1, t, t + 30));
+            }
+        }
+        assert_eq!(table.get_route_by_id(&peer).unwrap().route_key(), udp);
+        assert!(
+            table.inner.state.read().direct_choices[&peer]
+                .challenger
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn delayed_reply_corrects_loss_without_consuming_current_ping() {
+        let (table, peer, tcp, _) = heartbeat_fixture();
+        table.heartbeat_started(peer, tcp, 0);
+        for t in 1..=6 {
+            let now = 5000 * t;
+            table.heartbeat_started(peer, tcp, now);
+            assert!(table.accept_pong(peer, tcp, 1, now - 5000, now + 500));
+            assert!(!table.accept_pong(peer, tcp, 1, now - 5000, now + 501));
+            let route = table.best_direct_route(peer).unwrap();
+            assert_eq!(route.loss_rate(), 0);
+            assert_eq!(route.rtt(), 5500);
+        }
+        assert!(table.accept_pong(peer, tcp, 1, 30000, 30010));
+    }
+
+    #[test]
+    fn transient_tcp_pressure_does_not_mark_peer_unreachable() {
+        let (table, peer, tcp, _) = heartbeat_fixture();
+        for t in 0..2 {
+            table.heartbeat_started(peer, tcp, t);
+            table.heartbeat_congested(peer, tcp, t);
+            assert!(!table.accept_pong(peer, tcp, 1, t, t + 1));
+        }
+        let route = table
+            .select_route(peer, None, |r| r.route_key() == tcp)
+            .unwrap();
+        assert_eq!(route.health.missed, 0);
+        assert_eq!(route.health.hold, 0);
+    }
+
+    #[test]
+    fn stalled_tcp_writer_fails_over_despite_incoming_ping() {
+        let (table, peer, tcp, udp) = heartbeat_fixture();
+        table.record_pong_route(peer, Route::from(tcp, 1, 10), 0);
+        table.record_pong_route(peer, Route::from(udp, 1, 20), 0);
+        for t in 1..=4 {
+            table.heartbeat_started(peer, tcp, t);
+            if t > 2 {
+                table.heartbeat_congested(peer, tcp, t);
+            }
+            table.add_probe_route(peer, Route::from_default_rt(tcp, 1), true);
+            assert_eq!(
+                table.get_route_by_id(&peer).unwrap().route_key(),
+                if t < 4 { tcp } else { udp }
+            );
+        }
+        table.heartbeat_started(peer, tcp, 5);
+        assert!(table.accept_pong(peer, tcp, 1, 5, 15));
+        assert!(
+            table
+                .select_route(peer, None, |r| r.route_key() == tcp)
+                .is_some()
+        );
+        assert_eq!(table.get_route_by_id(&peer).unwrap().route_key(), udp);
+    }
+
+    #[test]
+    fn sustained_queue_pressure_only_disables_dedicated_tcp_writer() {
+        let (table, peer, tcp, udp) = heartbeat_fixture();
+        for key in [tcp, udp] {
+            for t in 1..=3 {
+                table.heartbeat_started(peer, key, t);
+                table.heartbeat_congested(peer, key, t);
+            }
+        }
+        assert!(
+            table
+                .select_route(peer, None, |r| r.route_key() == tcp)
+                .is_none()
+        );
+        assert_eq!(table.get_route_by_id(&peer).unwrap().route_key(), udp);
+    }
+
+    #[test]
+    fn same_udp_key_needs_response_to_restore_lifetime() {
+        let (table, peer, _, udp) = heartbeat_fixture();
+        for t in 1..=3 {
+            table.heartbeat_started(peer, udp, t);
+            table.heartbeat_failed(peer, udp, t);
+        }
+        table.add_owner_route(peer, udp);
+        assert!(
+            table
+                .select_route(peer, None, |r| r.route_key() == udp)
+                .is_none()
+        );
+        let cutoff = Instant::now();
+        std::thread::sleep(Duration::from_millis(1));
+        table.confirm_owner_response(peer, udp);
+        table.remove_oldest_route(cutoff, &PunchBackoff::default());
+        assert_eq!(table.get_route_by_id(&peer).unwrap().route_key(), udp);
+        assert!(!table.accept_pong(peer, udp, 1, 3, 4));
+        table.heartbeat_started(peer, udp, 10);
+        assert!(table.accept_pong(peer, udp, 1, 10, 30));
+        assert_eq!(table.get_route_by_id(&peer).unwrap().rtt(), 20);
+    }
+
+    #[test]
+    fn stale_or_duplicate_pong_cannot_refresh_or_recreate_route() {
+        let (table, peer, tcp, _) = heartbeat_fixture();
+        table.heartbeat_started(peer, tcp, 100);
+        table.heartbeat_started(peer, tcp, 200);
+        assert!(!table.accept_pong(peer, tcp, 1, 99, 205));
+        assert!(!table.accept_pong(peer, tcp, 2, 200, 205));
+        assert!(table.accept_pong(peer, tcp, 1, 200, 210));
+        assert!(!table.accept_pong(peer, tcp, 1, 200, 211));
+        assert!(!table.accept_pong(peer, tcp, 1, 100, 212));
+        table.heartbeat_started(peer, tcp, 300);
+        table.remove_route_key(&tcp);
+        assert!(!table.accept_pong(peer, tcp, 1, 300, 310));
+        assert!(
+            table
+                .missing_punch_policies(&peer, &PunchPolicySet::all())
+                .is_match(PunchPolicy::IPv4Tcp)
+        );
+    }
+
+    #[test]
+    fn one_way_failure_fails_over_to_slow_responsive_route_during_hold() {
+        let (table, peer, tcp, udp) = heartbeat_fixture();
+        table.heartbeat_started(peer, tcp, 0);
+        assert!(table.accept_pong(peer, tcp, 1, 0, 10));
+        table
+            .inner
+            .state
+            .write()
+            .direct_choices
+            .get_mut(&peer)
+            .unwrap()
+            .hold_until = Instant::now() + DIRECT_HOLD;
+        for t in 1..=4 {
+            table.heartbeat_started(peer, tcp, t);
+            table.add_probe_route(peer, Route::from_default_rt(tcp, 1), true);
+            table.heartbeat_started(peer, udp, t);
+            assert!(table.accept_pong(peer, udp, 1, t, t + 510));
+        }
+        assert_eq!(table.get_route_by_id(&peer).unwrap().route_key(), udp);
+        assert_eq!(table.best_direct_route(peer).unwrap().route_key(), udp);
+        assert!(
+            table
+                .select_route(peer, None, |r| r.route_key() == tcp)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn failed_enqueue_is_counted_once_and_cannot_accept_a_pong() {
+        let (table, peer, tcp, udp) = heartbeat_fixture();
+        table.heartbeat_started(peer, tcp, 0);
+        assert!(table.accept_pong(peer, tcp, 1, 0, 10));
+        table.heartbeat_started(peer, udp, 0);
+        assert!(table.accept_pong(peer, udp, 1, 0, 15));
+        for t in 1..=3 {
+            table.heartbeat_started(peer, tcp, t);
+            table.heartbeat_failed(peer, tcp, t);
+            assert!(!table.accept_pong(peer, tcp, 1, t, t + 10));
+            assert_eq!(
+                table.get_route_by_id(&peer).unwrap().route_key(),
+                if t == 3 { udp } else { tcp }
+            );
+        }
+    }
+
+    #[test]
+    fn missing_one_of_three_good_recovery_pongs_resets_wins_even_at_low_loss() {
+        let (table, peer, tcp, udp) = heartbeat_fixture();
+        table.record_pong_route(peer, Route::from(udp, 1, 10), 0);
+        for t in 1..=10 {
+            table.heartbeat_started(peer, tcp, t);
+            assert!(table.accept_pong(peer, tcp, 1, t, t + 600));
+        }
+        for t in 11..=16 {
+            table.heartbeat_started(peer, tcp, t);
+            if t != 13 {
+                assert!(table.accept_pong(peer, tcp, 1, t, t + 20));
+            }
+            assert_eq!(
+                table.get_route_by_id(&peer).unwrap().route_key(),
+                if t == 16 { tcp } else { udp }
+            );
+        }
+    }
+
+    #[test]
+    fn loss_window_forgets_old_failures_after_ten_successes() {
+        let mut health = ProbeHealth::default();
+        for _ in 0..5 {
+            health.sample(true);
+        }
+        for _ in 0..8 {
+            health.sample(false);
+        }
+        assert_eq!(health.sample(false), 1000);
+        assert_eq!(health.sample(false), 0);
+        assert_eq!(health.samples, 10);
+    }
+
+    #[test]
+    fn tcp_recovery_and_degradation_require_sustained_evidence() {
+        let table = RouteTable::new();
+        let peer = Ipv4Addr::new(10, 26, 0, 2);
+        let key = |protocol| {
+            RouteKey::new(
+                protocol,
+                "127.0.0.1:2300".parse().unwrap(),
+                "127.0.0.1:3300".parse().unwrap(),
+            )
+        };
+        let tcp = key(Protocol::TCP);
+        let udp = key(Protocol::UDP);
+        let selected = || table.get_route_by_id(&peer).unwrap().route_key();
+        let pong = |key, loss, time| {
+            table.record_pong_route(peer, Route::from_with_loss(key, 1, 20, loss), time)
+        };
+        pong(udp, 0, 0);
+        for t in [1, 1, 2] {
+            pong(tcp, 0, t);
+        }
+        assert_eq!(selected(), udp);
+        assert_eq!(table.best_direct_route(peer).unwrap().route_key(), udp);
+        pong(tcp, 0, 3);
+        assert_eq!(selected(), tcp);
+        pong(tcp, 3000, 4);
+        pong(udp, 0, 4);
+        pong(tcp, 0, 5);
+        assert_eq!(selected(), tcp);
+        for t in 6..=8 {
+            pong(tcp, 3000, t);
+            pong(udp, 0, t);
+        }
+        assert_eq!(selected(), udp);
+        for t in 9..=11 {
+            pong(tcp, 0, t);
+        }
+        assert_eq!(selected(), udp);
+        table
+            .inner
+            .state
+            .write()
+            .direct_choices
+            .get_mut(&peer)
+            .unwrap()
+            .hold_until = Instant::now();
+        for t in 12..=14 {
+            pong(tcp, 0, t);
+        }
+        assert_eq!(selected(), tcp);
+        table.remove_route_key(&tcp);
+        assert_eq!(selected(), udp);
+        pong(tcp, 0, 15);
+        assert_eq!(selected(), udp);
+    }
+
+    #[test]
+    fn queue_pressure_alone_cannot_bypass_normal_switch_hold() {
+        let (table, peer, tcp, udp) = heartbeat_fixture();
+        table.record_pong_route(peer, Route::from(tcp, 1, 20), 0);
+        table
+            .inner
+            .state
+            .write()
+            .direct_choices
+            .get_mut(&peer)
+            .unwrap()
+            .hold_until = Instant::now() + DIRECT_HOLD;
+        for t in 1..=6 {
+            for _ in 0..8 {
+                table.queue_full(tcp);
+            }
+            table.heartbeat_started(peer, tcp, t);
+            assert!(table.accept_pong(peer, tcp, 1, t, t + 20));
+            table.record_pong_route(peer, Route::from(udp, 1, 10), t);
+        }
+        assert_eq!(table.get_route_by_id(&peer).unwrap().route_key(), tcp);
+        table
+            .inner
+            .state
+            .write()
+            .direct_choices
+            .get_mut(&peer)
+            .unwrap()
+            .hold_until = Instant::now();
+        for t in 7..=9 {
+            table.record_pong_route(peer, Route::from(udp, 1, 10), t);
+        }
+        assert_eq!(table.get_route_by_id(&peer).unwrap().route_key(), udp);
+    }
+
+    #[test]
+    fn incoming_ping_cannot_keep_a_one_way_route_alive_forever() {
+        let (table, peer, tcp, _) = heartbeat_fixture();
+        for t in 1..=3 {
+            table.heartbeat_started(peer, tcp, t);
+            table.heartbeat_failed(peer, tcp, t);
+        }
+        let cutoff = Instant::now();
+        std::thread::sleep(Duration::from_millis(1));
+        table.add_probe_route(peer, Route::from_default_rt(tcp, 1), true);
+        table.remove_oldest_route(cutoff, &PunchBackoff::default());
+        assert!(table.route_owner(&tcp).is_none());
+    }
+
+    #[test]
+    fn congestion_counts_busy_intervals_and_recovery_has_a_hold_down() {
+        let mut health = ProbeHealth::default();
+        for _ in 0..100 {
+            health.queue_full += 1;
+        }
+        health.tick();
+        assert_eq!(health.hold, 0);
+        health.tick();
+        assert_eq!(health.busy_intervals, 0);
+        for _ in 0..2 {
+            health.queue_full = 8;
+            health.tick();
+        }
+        assert_eq!(health.hold, 6);
+        for _ in 0..6 {
+            health.tick();
+        }
+        assert_eq!(health.hold, 0);
+        for _ in 0..3 {
+            health.queue_full = 1;
+            health.tick();
+        }
+        assert_eq!(health.hold, 0);
+        for _ in 0..2 {
+            health.queue_full = 8;
+            health.tick();
+        }
+        assert_eq!(health.hold, 12);
+    }
+
+    #[test]
+    fn unanswered_heartbeats_demote_tcp_until_fresh_pongs_arrive() {
+        let table = RouteTable::new();
+        let peer = Ipv4Addr::LOCALHOST;
+        let addr = "127.0.0.1:3000".parse().unwrap();
+        let tcp = RouteKey::new(Protocol::TCP, addr, addr);
+        let udp = RouteKey::new(Protocol::UDP, addr, addr);
+        table.record_pong_route(peer, Route::from(tcp, 1, 20), 0);
+        for t in 1..=6 {
+            table.heartbeat_started(peer, tcp, t);
+            table.record_pong_route(peer, Route::from(udp, 1, 5), t);
+        }
+        assert_eq!(table.get_route_by_id(&peer).unwrap().route_key(), udp);
+        for t in 7..=18 {
+            table.heartbeat_started(peer, tcp, t);
+            assert!(table.accept_pong(peer, tcp, 1, t, t + 20));
+        }
+        assert_eq!(table.get_route_by_id(&peer).unwrap().route_key(), tcp);
+    }
+
+    #[test]
+    fn marginal_score_improvement_does_not_switch_routes() {
+        let table = RouteTable::new();
+        let peer = Ipv4Addr::LOCALHOST;
+        let key = |port| {
+            let addr = SocketAddr::from((peer, port));
+            RouteKey::new(Protocol::UDP, addr, addr)
+        };
+        table.record_pong_route(peer, Route::from(key(1), 1, 100), 0);
+        for t in 1..=6 {
+            table.record_pong_route(peer, Route::from(key(2), 1, 95), t);
+        }
+        assert_eq!(table.get_route_by_id(&peer).unwrap().route_key(), key(1));
+    }
+
+    #[test]
+    fn same_protocol_switch_requires_three_distinct_consecutive_wins_and_fails_over_on_removal() {
         let table = RouteTable::new();
         let peer = Ipv4Addr::new(10, 26, 0, 2);
         let udp = RouteKey::new(
@@ -1743,27 +2465,27 @@ mod tests {
             "127.0.0.1:2340".parse().unwrap(),
             "127.0.0.1:3340".parse().unwrap(),
         );
-        let tcp = RouteKey::new(
-            Protocol::TCP,
+        let alternate = RouteKey::new(
+            Protocol::UDP,
             "127.0.0.1:2341".parse().unwrap(),
             "127.0.0.1:3341".parse().unwrap(),
         );
         let probe = |key, rtt, time| table.record_pong_route(peer, Route::from(key, 1, rtt), time);
         let selected = || table.get_route_by_id(&peer).unwrap().route_key();
         probe(udp, 30, 1);
-        probe(tcp, 8, 2);
-        probe(tcp, 8, 2); // Duplicate reply.
-        probe(tcp, 8, 3);
+        probe(alternate, 8, 2);
+        probe(alternate, 8, 2); // Duplicate reply.
+        probe(alternate, 8, 3);
         assert_eq!(selected(), udp);
-        probe(tcp, 70, 4); // Breaks the winning streak.
-        probe(tcp, 8, 5);
-        probe(tcp, 8, 6);
+        probe(alternate, 70, 4); // Breaks the winning streak.
+        probe(alternate, 8, 5);
+        probe(alternate, 8, 6);
         assert_eq!(selected(), udp);
-        probe(tcp, 8, 7);
-        assert_eq!(selected(), tcp);
-        table.remove_route_key(&tcp);
+        probe(alternate, 8, 7);
+        assert_eq!(selected(), alternate);
+        table.remove_route_key(&alternate);
         assert_eq!(selected(), udp);
-        probe(tcp, 8, 8);
+        probe(alternate, 8, 8);
         assert_eq!(selected(), udp);
     }
 

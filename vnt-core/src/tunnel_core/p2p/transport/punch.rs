@@ -1,5 +1,5 @@
 use crate::context::config::{PunchRule, allow_punch, punch_model_for, restrict_punch_model};
-use crate::context::nat::{MyNatInfo, PunchBackoff};
+use crate::context::nat::{MyNatInfo, PunchBackoff, PunchPermit};
 use crate::context::{ServerInfoCollection, SharedNetworkAddr};
 use crate::crypto::PacketCrypto;
 use crate::protocol::client_message::{
@@ -18,13 +18,12 @@ use parking_lot::Mutex;
 use rand::{RngExt, seq::SliceRandom};
 use rustp2p_core::nat::NatInfo;
 use rustp2p_core::punch::{PunchModel, PunchPolicy, PunchPolicySet, Puncher};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-const MAX_CONCURRENT_PUNCHES: usize = 2;
 const PREDICTED_PORTS: usize = 20;
 const RANDOM_PORTS: usize = 30;
 const MAX_LAN_ADDRESSES: usize = 8;
@@ -51,35 +50,6 @@ const PUNCH_POLICIES: [PunchPolicy; 4] = [
     PunchPolicy::IPv6Tcp,
     PunchPolicy::IPv6Udp,
 ];
-
-// A round can outlive the five-second inbound cooldown. Share the
-// active set across both negotiation paths and release on cancellation.
-#[derive(Clone, Default)]
-struct PunchLimiter(Arc<Mutex<HashSet<Ipv4Addr>>>);
-
-struct PunchPermit {
-    limiter: PunchLimiter,
-    peer: Ipv4Addr,
-}
-
-impl Drop for PunchPermit {
-    fn drop(&mut self) {
-        self.limiter.0.lock().remove(&self.peer);
-    }
-}
-
-impl PunchLimiter {
-    fn try_acquire(&self, peer: Ipv4Addr) -> Option<PunchPermit> {
-        let mut active = self.0.lock();
-        if active.len() >= MAX_CONCURRENT_PUNCHES || !active.insert(peer) {
-            return None;
-        }
-        Some(PunchPermit {
-            limiter: self.clone(),
-            peer,
-        })
-    }
-}
 
 pub struct PunchTaskContext {
     pub network: SharedNetworkAddr,
@@ -115,26 +85,17 @@ pub async fn punch_task(
                 && allow_punch(&ctx.policy.load().turn, dest_ip)
                 && ctx.punch_backoff.should_punch(*dest_ip)
         });
-        let mut list = list
-            .into_iter()
-            .filter_map(|dest_ip| {
-                let mut punch_info = (ctx.punch_info_getter)(dest_ip)?;
-                let missing = automatic_policies(&route_table, &dest_ip, &punch_info.punch_model, ctx.policy.load().p2p_transports.as_deref());
-                if !has_any_punch_policy(&missing) {
-                    return None;
-                }
-                punch_info.punch_model = missing;
-                Some((dest_ip, punch_info))
-            })
-            .collect::<Vec<_>>();
         list.shuffle(&mut rand::rng());
-        list.truncate(5);
-        for (dest_ip, punch_info) in list {
-            // should_punch() 只用于候选过滤；最终必须原子占用，
-            // 防止并发调度或重复报文同时启动同一目标。
-            if !ctx.punch_backoff.try_begin(dest_ip) {
-                continue;
+        list.sort_by_cached_key(|peer| route_table.p2p_num(peer) > 0);
+        let mut budget = ctx.punch_backoff.available_slots();
+        for dest_ip in list {
+            if budget == 0 {
+                break;
             }
+            let Some(punch_info) = reserve_round(&ctx, &route_table, dest_ip) else {
+                continue;
+            };
+            budget -= 1;
             log::info!("punching {dest_ip}");
 
             let data = punch_info.encode();
@@ -156,6 +117,7 @@ pub async fn punch_task(
 #[derive(Clone, PartialEq, Eq)]
 struct LanAddresses {
     underlay_revision: u64,
+    transports: (bool, bool),
     local: Vec<Ipv4Addr>,
     remote: Vec<Ipv4Addr>,
 }
@@ -204,7 +166,6 @@ pub struct NatPuncher {
     punch_backoff: PunchBackoff,
     puncher: Option<Puncher>,
     packet_crypto: PacketCrypto,
-    limiter: PunchLimiter,
     lan_attempts: Arc<Mutex<HashMap<Ipv4Addr, LanAddresses>>>,
     policy: RuntimePolicyStore,
     network_code_hash: [u8; NETWORK_CODE_HASH_LEN],
@@ -228,7 +189,6 @@ impl NatPuncher {
             punch_backoff,
             puncher,
             packet_crypto,
-            limiter: PunchLimiter::default(),
             lan_attempts: Arc::default(),
             policy,
             network_code_hash: network_code_hash(&identity.network_code),
@@ -245,20 +205,11 @@ impl NatPuncher {
         if self.policy.load().no_punch {
             return Ok(None);
         }
-        let Some((punch_model, effective_policies)) =
-            self.effective_punch_model(dest_ip, &punch_info)
+        let Some((permit, punch_model, effective_policies)) =
+            self.start_round(dest_ip, &punch_info)
         else {
-            log::debug!("skip punch to {dest_ip}: punch model intersection is empty");
             return Ok(None);
         };
-        let Some(permit) = self.limiter.try_acquire(dest_ip) else {
-            log::debug!("skip punch to {dest_ip}: concurrent punch limit reached");
-            return Ok(None);
-        };
-        if !self.punch_backoff.try_begin_punch(dest_ip) {
-            log::debug!("skip punch to {dest_ip}: punched within the last 5 seconds");
-            return Ok(None);
-        }
         self.spawn_punch(
             puncher,
             dest_ip,
@@ -284,37 +235,37 @@ impl NatPuncher {
         if self.policy.load().no_punch {
             return Ok(());
         }
-        let Some((punch_model, _)) = self.effective_punch_model(dest_ip, &punch_info) else {
-            log::debug!("skip punch to {dest_ip}: punch model intersection is empty");
+        let Some((permit, punch_model, _)) = self.start_round(dest_ip, &punch_info) else {
             return Ok(());
         };
-        let Some(permit) = self.limiter.try_acquire(dest_ip) else {
-            log::debug!("skip punch to {dest_ip}: concurrent punch limit reached");
-            return Ok(());
-        };
-        if !self.punch_backoff.try_begin_punch(dest_ip) {
-            log::debug!("skip punch to {dest_ip}: punched within the last 5 seconds");
-            return Ok(());
-        }
         self.spawn_punch(puncher, dest_ip, punch_info, punch_model, time, permit)
     }
-    fn effective_punch_model(
+    fn start_round(
         &self,
         dest_ip: Ipv4Addr,
         punch_info: &PunchInfo,
-    ) -> Option<(PunchModel, PunchPolicySet)> {
-        if self.has_allowed_direct_route(dest_ip) {
-            return None;
-        }
+    ) -> Option<(PunchPermit, PunchModel, PunchPolicySet)> {
+        self.network.ip()?;
         let policy = self.policy.load();
-        effective_punch_model(
-            &policy.punch_model,
-            dest_ip,
-            restrict_punch_model(
-                punch_info.punch_model.clone(),
-                policy.p2p_transports.as_deref(),
-            ),
-        )
+        let mut missing = automatic_policies(
+            &self.routes,
+            &dest_ip,
+            &punch_info.punch_model,
+            policy.p2p_transports.as_deref(),
+        );
+        if punch_info.nat_info.ipv6.is_none()
+            || self.local_nat.get().and_then(|info| info.ipv6).is_none()
+        {
+            missing = intersect_punch_policies(&missing, &PunchPolicySet::ipv4());
+        }
+        let (_, allowed) = effective_punch_model(&policy.punch_model, dest_ip, missing)?;
+        let (direct, tcp) = connectivity(&self.routes, dest_ip, &self.policy);
+        let (permit, selected) = self
+            .punch_backoff
+            .start_round(dest_ip, &allowed, direct, tcp)?;
+        let mut model = PunchModel::empty();
+        model.and(selected.clone());
+        Some((permit, model, selected))
     }
     pub(crate) fn lan_route_established(&self, peer: Ipv4Addr, endpoint: SocketAddr, lan: bool) {
         if !lan {
@@ -336,22 +287,8 @@ impl NatPuncher {
         }
     }
 
-    fn has_allowed_direct_route(&self, dest: Ipv4Addr) -> bool {
-        let policy = self.policy.load();
-        if policy.p2p_transports.is_none() {
-            return self.routes.p2p_num(&dest) > 0;
-        }
-        self.routes
-            .select_route(dest, None, |route| {
-                route.is_direct() && policy.allows_hop(route.route_key())
-            })
-            .is_some()
-    }
-
-    fn stopped(&self, src: Ipv4Addr, dest: Ipv4Addr) -> bool {
-        self.policy.load().no_punch
-            || self.network.ip() != Some(src)
-            || self.has_allowed_direct_route(dest)
+    fn stopped(&self, src: Ipv4Addr) -> bool {
+        self.policy.load().no_punch || self.network.ip() != Some(src)
     }
 
     fn spawn_punch(
@@ -370,6 +307,7 @@ impl NatPuncher {
         let packet_crypto = self.packet_crypto.clone();
         let network_code_hash = self.network_code_hash;
         let mut underlay = self.local_nat.subscribe_underlay();
+        let first_contact = !connectivity(&self.routes, dest_ip, &self.policy).0;
         tokio::spawn(async move {
             let _permit = permit;
             if let Some(time) = time {
@@ -382,11 +320,10 @@ impl NatPuncher {
                 dest_ip,
                 punch_info,
                 punch_model,
+                first_contact,
                 packet_crypto,
                 network_code_hash,
             );
-            // A successful handshake cancels pending sleeps, queued sends
-            // and TCP connects for either address family.
             tokio::select! {
                 biased;
                 _ = underlay.changed() => {},
@@ -395,36 +332,87 @@ impl NatPuncher {
                         log::warn!("punch send error {e:?}");
                     }
                 }
-                _ = async {
-                    while !this.stopped(src_ip, dest_ip) {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                } => {}
+                _ = round_limit(
+                    first_contact,
+                    || this.stopped(src_ip),
+                    || connectivity(&this.routes, dest_ip, &this.policy).0,
+                ) => {}
             }
         });
         Ok(())
     }
 }
+
+fn round_budget(first_contact: bool) -> Duration {
+    Duration::from_secs(if first_contact { 8 } else { 3 })
+}
+
+// Keep the initial race short after success. Supplemental rounds must still
+// run when a direct path already exists, but cannot occupy a slot indefinitely.
+async fn round_limit(first_contact: bool, stopped: impl Fn() -> bool, direct: impl Fn() -> bool) {
+    let start = tokio::time::Instant::now();
+    let budget = round_budget(first_contact);
+    let mut connected_since = None;
+    while !stopped() && start.elapsed() < budget {
+        if first_contact && direct() {
+            let since = connected_since.get_or_insert_with(tokio::time::Instant::now);
+            if since.elapsed() >= Duration::from_millis(200) {
+                return;
+            }
+        } else {
+            connected_since = None;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn reserve_round(ctx: &PunchTaskContext, routes: &RouteTable, peer: Ipv4Addr) -> Option<PunchInfo> {
+    let mut info = (ctx.punch_info_getter)(peer)?;
+    let policy = ctx.policy.load();
+    if policy.no_punch {
+        return None;
+    }
+    let mut missing = automatic_policies(
+        routes,
+        &peer,
+        &info.punch_model,
+        policy.p2p_transports.as_deref(),
+    );
+    if info.nat_info.ipv6.is_none() {
+        missing = intersect_punch_policies(&missing, &PunchPolicySet::ipv4());
+    }
+    if !has_any_punch_policy(&missing) {
+        return None;
+    }
+    let (direct, tcp) = connectivity(routes, peer, &ctx.policy);
+    info.punch_model = ctx
+        .punch_backoff
+        .reserve_missing(peer, &missing, direct, tcp)?;
+    Some(info)
+}
+
+fn connectivity(routes: &RouteTable, peer: Ipv4Addr, store: &RuntimePolicyStore) -> (bool, bool) {
+    let policy = store.load();
+    let direct = |tcp_only: bool| {
+        routes
+            .select_route(peer, None, |route| {
+                route.is_direct()
+                    && policy.allows_hop(route.route_key())
+                    && (!tcp_only || route.route_key().protocol().is_tcp())
+            })
+            .is_some()
+    };
+    let tcp = direct(true);
+    (tcp || direct(false), tcp)
+}
+
 fn automatic_policies(
     routes: &RouteTable,
     ip: &Ipv4Addr,
     configured: &PunchPolicySet,
     transports: Option<&[crate::context::config::P2pTransport]>,
 ) -> PunchPolicySet {
-    let has_direct = if let Some(transports) = transports {
-        routes.select_route(*ip, None, |route| {
-            let key = route.route_key();
-            route.is_direct() && transports.contains(&crate::context::config::P2pTransport::from_endpoint(
-                key.protocol().is_tcp(), key.peer_addr(),
-            ))
-        }).is_some()
-    } else {
-        routes.p2p_num(ip) > 0
-    };
-    if has_direct {
-        return PunchPolicySet::empty();
-    }
-    routes.missing_punch_policies(ip, configured)
+    routes.missing_punch_policies(ip, &restrict_punch_model(configured.clone(), transports))
 }
 
 fn endpoints(addrs: impl IntoIterator<Item = SocketAddr>, limit: usize) -> Vec<SocketAddr> {
@@ -525,17 +513,26 @@ impl Probes {
 }
 
 async fn probe_ipv6<F: std::future::Future<Output = ()>>(
+    first_contact: bool,
     udp: bool,
     tcp: Option<SocketAddr>,
     mut send_udp: impl FnMut(),
-    mut connect_tcp: impl FnMut(SocketAddr) -> F,
-    stopped: impl Fn() -> bool,
+    mut connect_tcp: impl FnMut(SocketAddr, Duration) -> F,
+    stopped: impl Fn(PunchPolicy) -> bool,
 ) {
     if !udp && tcp.is_none() {
         return;
     }
     let start = tokio::time::Instant::now();
-    let deadline = start + Duration::from_secs(8);
+    let budget = round_budget(first_contact);
+    let retry = budget / 2;
+    // Leave scheduling headroom for the second connect in either round.
+    let timeout = if first_contact {
+        Duration::from_secs(3)
+    } else {
+        retry.saturating_sub(Duration::from_millis(150))
+    };
+    let deadline = start + budget;
     let datagrams = async {
         if !udp {
             return;
@@ -544,7 +541,7 @@ async fn probe_ipv6<F: std::future::Future<Output = ()>>(
             if round > 0 {
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
-            if stopped() {
+            if stopped(PunchPolicy::IPv6Udp) {
                 return;
             }
             send_udp();
@@ -552,23 +549,19 @@ async fn probe_ipv6<F: std::future::Future<Output = ()>>(
     };
     let connections = async {
         let Some(addr) = tcp else { return };
-        // TCP-only rules do not need a UDP head start.
-        for offset in [if udp { 1 } else { 0 }, 4] {
-            tokio::time::sleep_until(start + Duration::from_secs(offset)).await;
-            if stopped() {
+        for offset in [Duration::ZERO, retry] {
+            tokio::time::sleep_until(start + offset).await;
+            if stopped(PunchPolicy::IPv6Tcp) {
                 return;
             }
-            connect_tcp(addr).await;
+            connect_tcp(addr, timeout).await;
         }
     };
     // Both branches are scoped to this round, including a slow TCP connect.
     tokio::select! {
         biased;
         _ = tokio::time::sleep_until(deadline) => {},
-        _ = async {
-            tokio::join!(datagrams, connections);
-            if !stopped() { tokio::time::sleep_until(deadline).await; }
-        } => {},
+        _ = async { tokio::join!(datagrams, connections); } => {},
     }
 }
 
@@ -579,6 +572,7 @@ async fn punch_now(
     dest_ip: Ipv4Addr,
     nat_info: PunchInfo,
     punch_model: PunchModel,
+    first_contact: bool,
     packet_crypto: PacketCrypto,
     network_code_hash: [u8; NETWORK_CODE_HASH_LEN],
 ) -> anyhow::Result<()> {
@@ -586,7 +580,7 @@ async fn punch_now(
     let buf = packet.into_buffer().into_bytes().freeze();
     let local_v6 = ctx.local_nat.get().and_then(|info| info.ipv6).is_some();
     let plan = Probes::new(&nat_info.nat_info, local_v6, &punch_model);
-    let stopped = || ctx.stopped(src_ip, dest_ip);
+    let stopped = || ctx.stopped(src_ip);
     if stopped() {
         return Ok(());
     }
@@ -594,7 +588,15 @@ async fn punch_now(
         "peer={dest_ip} punch round IPv6 UDP targets={} IPv6 TCP target={:?} IPv4 UDP targets={} IPv4 TCP targets={}",
         plan.udp6.len(), plan.tcp6, plan.udp4.len(), plan.tcp4.len()
     ));
-    probe_ipv6(
+    let done = |policy| {
+        stopped()
+            || !ctx
+                .routes
+                .missing_punch_policies(&dest_ip, &PunchPolicySet::all())
+                .is_match(policy)
+    };
+    let ipv6 = probe_ipv6(
+        first_contact,
         !plan.udp6.is_empty(),
         plan.tcp6,
         || {
@@ -606,232 +608,262 @@ async fn punch_now(
                 ));
             }
         },
-        |addr| {
+        |addr, timeout| {
             ctx.local_nat.record_punch_event(format_args!(
                 "peer={dest_ip} IPv6 TCP attempt endpoint={addr}"
             ));
-            puncher.connect_tcp_punch(Some(buf.clone()), addr, None, Duration::from_secs(3))
+            puncher.connect_tcp_punch(Some(buf.clone()), addr, None, timeout)
         },
-        stopped,
-    )
-    .await;
-    if stopped() {
-        return Ok(());
-    }
-    let peer = &nat_info.nat_info;
-    let overlay = ctx.network.network();
-    let addresses = LanAddresses {
-        underlay_revision: *ctx.local_nat.subscribe_underlay().borrow(),
-        local: ctx
-            .local_nat
-            .get()
-            .map_or_else(Vec::new, |info| lan_addresses(&info, overlay)),
-        remote: lan_addresses(peer, overlay),
-    };
-    let udp_port = punch_model
-        .is_match(PunchPolicy::IPv4Udp)
-        .then(|| peer.local_udp_ports.iter().copied().find(|&port| port != 0))
-        .flatten();
-    let udp_socket = udp_port.and_then(|_| {
-        puncher
-            .udp_sockets()
-            .into_iter()
-            .find(|socket| socket.local_addr().is_ok_and(|addr| addr.is_ipv4()))
-    });
-    let tcp_port = (punch_model.is_match(PunchPolicy::IPv4Tcp) && peer.local_tcp_port != 0)
-        .then_some(peer.local_tcp_port);
-    if !addresses.remote.is_empty() && (udp_socket.is_some() || tcp_port.is_some()) {
-        let targets: Vec<_> = std::iter::once(peer.local_ipv4)
-            .filter(|ip| addresses.remote.contains(ip))
-            .chain(
-                addresses
-                    .remote
-                    .iter()
-                    .copied()
-                    .filter(|ip| *ip != peer.local_ipv4),
-            )
-            .take(MAX_LAN_ADDRESSES)
-            .collect();
-        run_lan_probe(&ctx.lan_attempts, dest_ip, addresses, stopped, async {
-            ctx.local_nat
-                .record_lan_diagnostic(dest_ip, "probing", None);
-            let udp = async {
-                let Some((socket, port)) = udp_socket.zip(udp_port) else {
-                    return (false, false);
-                };
-                let mut sent = false;
-                let mut permission_denied = false;
-                for round in 0..2 {
-                    if round > 0 {
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                    }
-                    for &ip in &targets {
-                        IPV4_PACER
-                            .run(|| {
-                                if !stopped() {
-                                    let endpoint = SocketAddr::from((ip, port));
-                                    match socket.try_send_to(&buf, endpoint) {
-                                        Ok(_) => {
-                                            sent = true;
-                                            ctx.local_nat.record_lan_diagnostic(
-                                                dest_ip, "udp_sent", Some(endpoint),
-                                            );
-                                        }
-                                        Err(error) => {
-                                            permission_denied |= error.kind() == std::io::ErrorKind::PermissionDenied;
-                                            ctx.local_nat.record_punch_event(format_args!(
-                                                "peer={dest_ip} LAN UDP endpoint={endpoint} send_failed={:?} errno={:?}",
-                                                error.kind(), error.raw_os_error()
-                                            ));
+        done,
+    );
+    let lan = async {
+        let peer = &nat_info.nat_info;
+        let overlay = ctx.network.network();
+        let addresses = LanAddresses {
+            transports: (
+                punch_model.is_match(PunchPolicy::IPv4Tcp),
+                punch_model.is_match(PunchPolicy::IPv4Udp),
+            ),
+            underlay_revision: *ctx.local_nat.subscribe_underlay().borrow(),
+            local: ctx
+                .local_nat
+                .get()
+                .map_or_else(Vec::new, |info| lan_addresses(&info, overlay)),
+            remote: lan_addresses(peer, overlay),
+        };
+        let udp_port = punch_model
+            .is_match(PunchPolicy::IPv4Udp)
+            .then(|| peer.local_udp_ports.iter().copied().find(|&port| port != 0))
+            .flatten();
+        let udp_socket = udp_port.and_then(|_| {
+            puncher
+                .udp_sockets()
+                .into_iter()
+                .find(|socket| socket.local_addr().is_ok_and(|addr| addr.is_ipv4()))
+        });
+        let tcp_port = (punch_model.is_match(PunchPolicy::IPv4Tcp) && peer.local_tcp_port != 0)
+            .then_some(peer.local_tcp_port);
+        if !addresses.remote.is_empty() && (udp_socket.is_some() || tcp_port.is_some()) {
+            let targets: Vec<_> = std::iter::once(peer.local_ipv4)
+                .filter(|ip| addresses.remote.contains(ip))
+                .chain(
+                    addresses
+                        .remote
+                        .iter()
+                        .copied()
+                        .filter(|ip| *ip != peer.local_ipv4),
+                )
+                .take(MAX_LAN_ADDRESSES)
+                .collect();
+            let any_confirmed = || {
+                stopped()
+                    || (tcp_port.is_some() && done(PunchPolicy::IPv4Tcp))
+                    || (udp_port.is_some() && done(PunchPolicy::IPv4Udp))
+            };
+            let all_done = || {
+                stopped()
+                    || ((tcp_port.is_none() || done(PunchPolicy::IPv4Tcp))
+                        && (udp_port.is_none() || done(PunchPolicy::IPv4Udp)))
+            };
+            run_lan_probe(&ctx.lan_attempts, dest_ip, addresses, all_done, async {
+                ctx.local_nat
+                    .record_lan_diagnostic(dest_ip, "probing", None);
+                let udp = async {
+                    let Some((socket, port)) = udp_socket.zip(udp_port) else {
+                        return (false, false);
+                    };
+                    let mut sent = false;
+                    let mut permission_denied = false;
+                    for round in 0..2 {
+                        if round > 0 {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                        for &ip in &targets {
+                            IPV4_PACER
+                                .run(|| {
+                                    if !done(PunchPolicy::IPv4Udp) {
+                                        let endpoint = SocketAddr::from((ip, port));
+                                        match socket.try_send_to(&buf, endpoint) {
+                                            Ok(_) => {
+                                                sent = true;
+                                                ctx.local_nat.record_lan_diagnostic(
+                                                    dest_ip, "udp_sent", Some(endpoint),
+                                                );
+                                            }
+                                            Err(error) => {
+                                                permission_denied |= error.kind() == std::io::ErrorKind::PermissionDenied;
+                                                ctx.local_nat.record_punch_event(format_args!(
+                                                    "peer={dest_ip} LAN UDP endpoint={endpoint} send_failed={:?} errno={:?}",
+                                                    error.kind(), error.raw_os_error()
+                                                ));
+                                            }
                                         }
                                     }
-                                }
-                            })
+                                })
+                                .await;
+                        }
+                    }
+                    (sent, permission_denied)
+                };
+                let tcp = async {
+                    let Some(port) = tcp_port else {
+                        return false;
+                    };
+                    let mut attempted = false;
+                    for &ip in &targets {
+                        IPV4_PACER.run(|| {}).await;
+                        if done(PunchPolicy::IPv4Tcp) {
+                            break;
+                        }
+                        attempted = true;
+                        let endpoint = SocketAddr::from((ip, port));
+                        ctx.local_nat
+                            .record_lan_diagnostic(dest_ip, "tcp_attempted", Some(endpoint));
+                        puncher
+                            .connect_tcp_punch(
+                                Some(buf.clone()),
+                                SocketAddr::from((ip, port)),
+                                None,
+                                Duration::from_millis(300),
+                            )
                             .await;
                     }
-                }
-                (sent, permission_denied)
-            };
-            let tcp = async {
-                let Some(port) = tcp_port else {
-                    return false;
+                    attempted
                 };
-                let mut attempted = false;
-                for &ip in &targets {
-                    IPV4_PACER.run(|| {}).await;
-                    if stopped() {
-                        break;
-                    }
-                    attempted = true;
-                    let endpoint = SocketAddr::from((ip, port));
-                    ctx.local_nat
-                        .record_lan_diagnostic(dest_ip, "tcp_attempted", Some(endpoint));
-                    puncher
-                        .connect_tcp_punch(
-                            Some(buf.clone()),
-                            SocketAddr::from((ip, port)),
-                            None,
-                            Duration::from_millis(300),
-                        )
-                        .await;
+                let ((sent, permission_denied), attempted) = tokio::join!(udp, tcp);
+                // Leave time for the final handshake before marking the round failed.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if !any_confirmed() {
+                    let endpoint = ctx
+                        .local_nat
+                        .lan_diagnostic(dest_ip)
+                        .and_then(|(_, endpoint)| endpoint);
+                    ctx.local_nat.record_lan_diagnostic(
+                        dest_ip,
+                        if !sent && permission_denied {
+                            "udp_permission_denied"
+                        } else if sent || attempted {
+                            "unconfirmed"
+                        } else {
+                            "no_probe_sent"
+                        },
+                        endpoint,
+                    );
                 }
-                attempted
-            };
-            let ((sent, permission_denied), attempted) = tokio::join!(udp, tcp);
-            // Leave time for the final handshake before marking the round failed.
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            if !stopped() {
-                let endpoint = ctx
-                    .local_nat
-                    .lan_diagnostic(dest_ip)
-                    .and_then(|(_, endpoint)| endpoint);
-                ctx.local_nat.record_lan_diagnostic(
-                    dest_ip,
-                    if !sent && permission_denied {
-                        "udp_permission_denied"
-                    } else if sent || attempted {
-                        "unconfirmed"
-                    } else {
-                        "no_probe_sent"
-                    },
-                    endpoint,
-                );
-            }
-            sent || attempted
-        })
-        .await;
-    } else if ctx.local_nat.lan_diagnostic(dest_ip).is_none() {
-        let reason = if addresses.remote.is_empty() {
-            "no_peer_lan_address"
-        } else if !punch_model.is_match(PunchPolicy::IPv4Udp)
-            && !punch_model.is_match(PunchPolicy::IPv4Tcp)
-        {
-            "ipv4_blocked_by_policy"
-        } else {
-            "no_compatible_lan_transport"
-        };
-        ctx.local_nat.record_lan_diagnostic(dest_ip, reason, None);
-    }
-    if stopped() {
-        return Ok(());
-    }
-    let guesses = if punch_model.is_match(PunchPolicy::IPv4Udp) {
-        symmetric_targets(&nat_info.nat_info, &plan.udp4)
-    } else {
-        Vec::new()
-    };
-    if (plan.udp4.is_empty() && plan.tcp4.is_empty() && guesses.is_empty())
-        || !ctx.punch_backoff.reserve_ipv4(dest_ip)
-    {
-        return Ok(());
-    }
-    let sockets: Vec<_> = puncher
-        .udp_sockets()
-        .into_iter()
-        .filter(|s| s.local_addr().is_ok_and(|a| a.is_ipv4()))
-        .take(5)
-        .collect();
-    ctx.local_nat.record_punch_event(format_args!(
-        "peer={dest_ip} IPv4 public punch sockets={} symmetric port guesses={}",
-        sockets.len(), guesses.len()
-    ));
-    let udp = |index: usize, addr: SocketAddr, log_endpoint: bool| {
-        let socket = &sockets[index];
-        let payload = &buf;
-        let cancelled = &stopped;
-        IPV4_PACER.run(move || {
-            if !cancelled() {
-                let result = socket.try_send_to(payload, addr);
-                if log_endpoint {
-                    ctx.local_nat.record_punch_event(format_args!(
-                        "peer={dest_ip} IPv4 UDP endpoint={addr} result={:?}",
-                        result.as_ref().map_err(std::io::Error::kind)
-                    ));
-                }
-                if let Err(err) = result {
-                    log::debug!("IPv4 punch to {addr} failed: {err}");
-                }
-            }
-        })
-    };
-    // First send to known endpoints on the primary socket, then use
-    // assistants for public mappings only. Never fan guesses out.
-    for index in 0..sockets.len() {
-        for &addr in &plan.udp4 {
-            if stopped() {
-                return Ok(());
-            }
-            if index == 0
-                || nat_info
-                    .nat_info
-                    .public_ips
-                    .iter()
-                    .any(|ip| addr.ip() == *ip)
-            {
-                udp(index, addr, index == 0).await;
-            }
-        }
-    }
-    for addr in plan.tcp4 {
-        IPV4_PACER.run(|| {}).await;
-        if stopped() {
-            return Ok(());
-        }
-        ctx.local_nat.record_punch_event(format_args!(
-            "peer={dest_ip} IPv4 TCP attempt endpoint={addr}"
-        ));
-        puncher
-            .connect_tcp_punch(Some(buf.clone()), addr, None, Duration::from_millis(500))
+                (sent || attempted) && !any_confirmed()
+            })
             .await;
-    }
-    if !sockets.is_empty() {
-        for (i, addr) in guesses.into_iter().enumerate() {
-            if stopped() {
-                return Ok(());
-            }
-            udp(i % sockets.len(), addr, false).await;
+        } else if ctx.local_nat.lan_diagnostic(dest_ip).is_none() {
+            let reason = if addresses.remote.is_empty() {
+                "no_peer_lan_address"
+            } else if !punch_model.is_match(PunchPolicy::IPv4Udp)
+                && !punch_model.is_match(PunchPolicy::IPv4Tcp)
+            {
+                "ipv4_blocked_by_policy"
+            } else {
+                "no_compatible_lan_transport"
+            };
+            ctx.local_nat.record_lan_diagnostic(dest_ip, reason, None);
         }
-    }
+    };
+    let public = async {
+        // LAN and IPv6 get a head start before any public mapping or guess.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if first_contact && connectivity(&ctx.routes, dest_ip, &ctx.policy).0 {
+            return;
+        }
+        let need_udp = punch_model.is_match(PunchPolicy::IPv4Udp) && !done(PunchPolicy::IPv4Udp);
+        let need_tcp = punch_model.is_match(PunchPolicy::IPv4Tcp) && !done(PunchPolicy::IPv4Tcp);
+        if !need_udp && !need_tcp {
+            return;
+        }
+        let guesses = if need_udp {
+            symmetric_targets(&nat_info.nat_info, &plan.udp4)
+        } else {
+            Vec::new()
+        };
+        if ((!need_udp || plan.udp4.is_empty())
+            && (!need_tcp || plan.tcp4.is_empty())
+            && guesses.is_empty())
+            || !ctx.punch_backoff.reserve_ipv4(dest_ip)
+        {
+            return;
+        }
+        let sockets: Vec<_> = puncher
+            .udp_sockets()
+            .into_iter()
+            .filter(|s| s.local_addr().is_ok_and(|a| a.is_ipv4()))
+            .take(5)
+            .collect();
+        ctx.local_nat.record_punch_event(format_args!(
+            "peer={dest_ip} IPv4 public punch sockets={} symmetric port guesses={}",
+            sockets.len(),
+            guesses.len()
+        ));
+        let udp = |index: usize, addr: SocketAddr, log_endpoint: bool| {
+            let socket = &sockets[index];
+            let payload = &buf;
+            let cancelled = &stopped;
+            IPV4_PACER.run(move || {
+                if !cancelled() {
+                    let result = socket.try_send_to(payload, addr);
+                    if log_endpoint {
+                        ctx.local_nat.record_punch_event(format_args!(
+                            "peer={dest_ip} IPv4 UDP endpoint={addr} result={:?}",
+                            result.as_ref().map_err(std::io::Error::kind)
+                        ));
+                    }
+                    if let Err(err) = result {
+                        log::debug!("IPv4 punch to {addr} failed: {err}");
+                    }
+                }
+            })
+        };
+        let udp_probes = async {
+            // First send to known endpoints on the primary socket, then use
+            // assistants for public mappings only. Never fan guesses out.
+            for index in 0..sockets.len() {
+                for &addr in &plan.udp4 {
+                    if done(PunchPolicy::IPv4Udp) {
+                        return;
+                    }
+                    if index == 0
+                        || nat_info
+                            .nat_info
+                            .public_ips
+                            .iter()
+                            .any(|ip| addr.ip() == *ip)
+                    {
+                        udp(index, addr, index == 0).await;
+                    }
+                }
+            }
+            if !sockets.is_empty() {
+                for (i, addr) in guesses.into_iter().enumerate() {
+                    if done(PunchPolicy::IPv4Udp) {
+                        return;
+                    }
+                    udp(i % sockets.len(), addr, false).await;
+                }
+            }
+        };
+        let tcp_probes = async {
+            for addr in plan.tcp4 {
+                IPV4_PACER.run(|| {}).await;
+                if done(PunchPolicy::IPv4Tcp) {
+                    return;
+                }
+                ctx.local_nat.record_punch_event(format_args!(
+                    "peer={dest_ip} IPv4 TCP attempt endpoint={addr}"
+                ));
+                puncher
+                    .connect_tcp_punch(Some(buf.clone()), addr, None, Duration::from_millis(500))
+                    .await;
+            }
+        };
+        tokio::join!(udp_probes, tcp_probes);
+    };
+    tokio::join!(ipv6, lan, public);
     Ok(())
 }
 
@@ -871,8 +903,12 @@ pub async fn gossip_punch_task(
         };
         let mut candidates = ctx.node_info_map.list();
         candidates.shuffle(&mut rand::rng());
-        candidates.truncate(5);
+        candidates.sort_by_cached_key(|node| route_table.p2p_num(&node.ip) > 0);
+        let mut budget = ctx.punch_backoff.available_slots();
         for node in candidates {
+            if budget == 0 {
+                break;
+            }
             let dest_ip = node.ip;
             if !is_other_peer(src_ip, dest_ip)
                 || !allow_punch(&ctx.policy.load().turn, &dest_ip)
@@ -880,17 +916,10 @@ pub async fn gossip_punch_task(
             {
                 continue;
             }
-            let Some(mut self_info) = (ctx.punch_info_getter)(dest_ip) else {
+            let Some(self_info) = reserve_round(&ctx, &route_table, dest_ip) else {
                 continue;
             };
-            let missing = automatic_policies(&route_table, &dest_ip, &self_info.punch_model, ctx.policy.load().p2p_transports.as_deref());
-            if !has_any_punch_policy(&missing) {
-                continue;
-            }
-            if !ctx.punch_backoff.try_begin(dest_ip) {
-                continue;
-            }
-            self_info.punch_model = missing;
+            budget -= 1;
             let payload = self_info.encode();
             let mut packet = NetPacket::new(TransmissionBytes::zeroed_size(
                 HEAD_LENGTH + payload.len(),
@@ -938,6 +967,24 @@ fn has_any_punch_policy(policies: &PunchPolicySet) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn first_contact_releases_permit_before_public_punch_when_lan_succeeds() {
+        let clock = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(2), round_limit(true, || false, || true))
+            .await
+            .unwrap();
+        assert!(clock.elapsed() >= Duration::from_millis(200));
+        // A supplemental round must not terminate just because a route exists.
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(300),
+                round_limit(false, || false, || true)
+            )
+            .await
+            .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn punch_pacing_is_shared_and_does_not_burst() {
@@ -1013,6 +1060,7 @@ mod tests {
         let failures = Mutex::new(HashMap::new());
         let addresses = |local| LanAddresses {
             underlay_revision: 0,
+            transports: (true, true),
             local: vec![local],
             remote: remote.clone(),
         };
@@ -1048,6 +1096,7 @@ mod tests {
         let peer = Ipv4Addr::new(10, 26, 0, 2);
         let addresses = LanAddresses {
             underlay_revision: 0,
+            transports: (true, true),
             local: vec![],
             remote: vec![Ipv4Addr::new(192, 168, 1, 8)],
         };
@@ -1096,7 +1145,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_ipv6_stops_probes_and_expiry_restarts_even_with_ipv4() {
+    fn automatic_probes_fill_missing_transports_after_expiry() {
         use crate::tunnel_core::p2p::route_table::Route;
         use rustp2p_core::route_table::{Protocol, RouteKey};
         let routes = RouteTable::new();
@@ -1123,19 +1172,23 @@ mod tests {
         routes.add_owner_route(peer, v4);
         routes.add_probe_route(peer, Route::from(v4, 1, 10), false);
         assert_eq!(routes.get_route_by_id(&peer).unwrap().route_key(), v6);
-        assert!(!has_any_punch_policy(&automatic_policies(
-            &routes,
-            &peer,
-            &configured, None
-        )));
+        let missing = automatic_policies(&routes, &peer, &configured, None);
+        assert!(missing.is_match(PunchPolicy::IPv4Tcp));
+        assert!(missing.is_match(PunchPolicy::IPv6Tcp));
+        assert!(!missing.is_match(PunchPolicy::IPv6Udp));
         routes.remove_oldest_route(cutoff, &backoff);
-        assert!(backoff.should_punch(peer));
+        assert!(
+            !backoff.should_punch(peer),
+            "route loss must preserve peer cooldown"
+        );
         assert_eq!(routes.get_route_by_id(&peer).unwrap().route_key(), v4);
         let next = automatic_policies(&routes, &peer, &configured, None);
-        assert!(!has_any_punch_policy(&next));
+        assert!(next.is_match(PunchPolicy::IPv6Udp));
         assert!(!next.is_match(PunchPolicy::IPv4Udp));
         routes.remove_route_key(&v4);
-        assert!(automatic_policies(&routes, &peer, &configured, None).is_match(PunchPolicy::IPv4Udp));
+        assert!(
+            automatic_policies(&routes, &peer, &configured, None).is_match(PunchPolicy::IPv4Udp)
+        );
     }
 
     #[test]
@@ -1163,19 +1216,28 @@ mod tests {
         assert_eq!(packet.payload().len(), 16);
     }
 
-    #[test]
-    fn punch_limiter_is_shared_and_releases_capacity() {
-        let limiter = PunchLimiter::default();
-        let clone = limiter.clone();
-        let a = Ipv4Addr::new(10, 26, 0, 2);
-        let b = Ipv4Addr::new(10, 26, 0, 3);
-        let c = Ipv4Addr::new(10, 26, 0, 4);
-        let first = limiter.try_acquire(a).unwrap();
-        assert!(clone.try_acquire(a).is_none());
-        let _second = clone.try_acquire(b).unwrap();
-        assert!(limiter.try_acquire(c).is_none());
-        drop(first);
-        assert!(clone.try_acquire(a).is_some());
+    #[tokio::test]
+    async fn supplemental_tcp_uses_both_attempts_inside_round() {
+        let start = tokio::time::Instant::now();
+        let mut attempts = Vec::new();
+        let probe = probe_ipv6(
+            false,
+            false,
+            Some("[::1]:1234".parse().unwrap()),
+            || panic!(),
+            |_, timeout| {
+                attempts.push((start.elapsed(), timeout));
+                tokio::time::sleep(timeout)
+            },
+            |_| false,
+        );
+        tokio::select! {
+            _ = probe => {},
+            _ = round_limit(false, || false, || true) => panic!("supplemental TCP exceeded budget"),
+        }
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts[1].0 >= Duration::from_millis(1500));
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 
     #[tokio::test]
@@ -1186,23 +1248,24 @@ mod tests {
         let addr = "[::1]:1234".parse().unwrap();
         probe_ipv6(
             true,
+            true,
             Some(addr),
             || udp.push(start.elapsed()),
-            |_| {
+            |_, _| {
                 tcp.push(start.elapsed());
                 tokio::time::sleep(Duration::from_secs(2))
             },
-            || false,
+            |_| false,
         )
         .await;
         assert_eq!(udp.len(), 20);
         assert_eq!(tcp.len(), 2);
-        assert!(tcp[0] >= Duration::from_secs(1) && tcp[1] >= Duration::from_secs(4));
+        assert!(tcp[0] < Duration::from_secs(1) && tcp[1] >= Duration::from_secs(4));
         assert!(
             udp.iter()
                 .any(|t| *t > tcp[0] && *t < tcp[0] + Duration::from_secs(2))
         );
-        assert!(start.elapsed() >= Duration::from_secs(8));
+        assert!(start.elapsed() < Duration::from_secs(8));
     }
 
     #[tokio::test]
@@ -1210,13 +1273,22 @@ mod tests {
         use std::cell::Cell;
         let count = Cell::new(0);
         tokio::time::timeout(Duration::from_secs(2), async {
-            probe_ipv6(false, None, || panic!(), |_| async { panic!() }, || false).await;
             probe_ipv6(
+                true,
+                false,
+                None,
+                || panic!(),
+                |_, _| async { panic!() },
+                |_| false,
+            )
+            .await;
+            probe_ipv6(
+                true,
                 true,
                 Some("[::1]:1234".parse().unwrap()),
                 || count.set(count.get() + 1),
-                |_| async { panic!() },
-                || count.get() > 0,
+                |_, _| async { panic!() },
+                |_| count.get() > 0,
             )
             .await;
         })

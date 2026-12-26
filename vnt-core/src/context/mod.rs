@@ -421,6 +421,7 @@ impl PeerInfoMap {
     }
 
     pub fn update_nat_info(&self, ip: Ipv4Addr, nat_info: NatInfo, backoff: &nat::PunchBackoff) {
+        let no_ipv6 = nat_info.ipv6.is_none();
         let (changed, new_ipv6) = {
             let mut guard = self.inner.lock();
             let old = guard.get(&ip).and_then(|info| info.nat_info.as_ref());
@@ -438,6 +439,9 @@ impl PeerInfoMap {
             backoff.ipv6_candidate_ready(Some(ip));
         } else if changed {
             backoff.cap(ip);
+        }
+        if no_ipv6 {
+            backoff.peer_without_ipv6(ip);
         }
     }
 

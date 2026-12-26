@@ -193,6 +193,9 @@ impl BasicOutbound {
                 match p2p.try_send_raw_to(packet, &route.route_key()) {
                     Ok(()) => return Ok(true),
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if route.is_direct() && route.route_key().protocol().is_tcp() {
+                            p2p.routes().queue_full(route.route_key());
+                        }
                         // Tail-drop when a single peer tunnel queue is saturated so
                         // one stalled peer cannot block the TUN outbound loop.
                         log::debug!("P2P tunnel queue full, dropping packet for {dest}");

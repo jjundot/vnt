@@ -176,6 +176,7 @@ pub async fn init_tunnel(
         task_group.spawn(punch_task(tunnel_to_server, route_table.clone(), punch_ctx));
     }
     task_group.spawn(ping_all(
+        config.policy.clone(),
         app_state.network.clone(),
         app_state.packet_loss_stats.clone(),
         route_table.clone(),
@@ -412,17 +413,37 @@ impl P2pTask {
     }
 }
 
-/// ping_all 的每节点探测上限：路由列表按评分降序维护，前 N 条即最优
-/// 候选。仅探测有限条数，超出上限的备用路由不再保活，由
-/// route_timeout_task 自然过期，避免为每个备用路径持续付出保活开销。
-const MAX_PINGED_ROUTES_PER_NODE: usize = 3;
+const MAX_PINGED_ROUTES_PER_NODE: usize = 4;
 
-/// 取出一个节点待探测的路由：评分最高的前 MAX_PINGED_ROUTES_PER_NODE 条。
-fn ping_targets(list: &[Route]) -> &[Route] {
+// Keep the actual data path, including a relay, then cover distinct live
+// transports. Only spend spare slots on duplicates and failed paths.
+fn ping_targets(
+    list: &mut [Route],
+    selected: Option<rustp2p_core::route_table::RouteKey>,
+) -> &[Route] {
+    list.sort_by_key(|r| (Some(r.route_key()) != selected, r.unresponsive()));
+    let mut seen = [false; 4];
+    let mut count = 0;
+    for i in 0..list.len() {
+        let key = list[i].route_key();
+        let kind = 2 * key.peer_addr().is_ipv6() as usize + key.protocol().is_tcp() as usize;
+        if Some(key) == selected || (list[i].is_direct() && !list[i].unresponsive() && !seen[kind])
+        {
+            if list[i].is_direct() {
+                seen[kind] = true;
+            }
+            list[count..=i].rotate_right(1);
+            count += 1;
+            if count == MAX_PINGED_ROUTES_PER_NODE {
+                break;
+            }
+        }
+    }
     &list[..list.len().min(MAX_PINGED_ROUTES_PER_NODE)]
 }
 
 pub async fn ping_all(
+    policy: RuntimePolicyStore,
     network: SharedNetworkAddr,
     packet_loss_stats: PacketLossStats,
     route_table: RouteTable,
@@ -436,17 +457,16 @@ pub async fn ping_all(
         let vec = route_table.route_table();
 
         for (id, mut list) in vec {
-            // Keep the selected route in the probe set while alternatives challenge it.
-            if let Ok(selected) = route_table.get_route_by_id(&id)
-                && let Some(index) = list
-                    .iter()
-                    .position(|route| route.route_key() == selected.route_key())
-                && index >= MAX_PINGED_ROUTES_PER_NODE
-            {
-                list.swap(index, MAX_PINGED_ROUTES_PER_NODE - 1);
-            }
-            for route in ping_targets(&list) {
+            let selected = {
+                let current = policy.load();
+                route_table
+                    .select_route(id, None, |r| current.allows_route(r))
+                    .map(|r| r.route_key())
+            };
+            for route in ping_targets(&mut list, selected) {
+                let sent_at = super::super::route_table::probe_time_ms();
                 let ping = match build_route_ping(
+                    sent_at,
                     src,
                     id,
                     route.metric(),
@@ -459,8 +479,18 @@ pub async fn ping_all(
                     }
                 };
                 let route_key = route.route_key();
-                if socket_manager.send_to(ping, &route_key).await.is_ok() {
-                    packet_loss_stats.record_sent(id, route_key);
+                if !route_table.heartbeat_started(id, route_key, sent_at) {
+                    continue;
+                }
+                match socket_manager.try_send_to(ping, &route_key) {
+                    Ok(()) => packet_loss_stats.record_sent(id, route_key),
+                    Err(e)
+                        if e.downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock) =>
+                    {
+                        route_table.heartbeat_congested(id, route_key, sent_at);
+                    }
+                    Err(_) => route_table.heartbeat_failed(id, route_key, sent_at),
                 }
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -469,6 +499,7 @@ pub async fn ping_all(
 }
 
 fn build_route_ping(
+    sent_at: i64,
     src: Ipv4Addr,
     target: Ipv4Addr,
     metric: u8,
@@ -482,7 +513,7 @@ fn build_route_ping(
     ping.set_ttl(metric);
     ping.set_src_id(src.into());
     ping.set_dest_id(target.into());
-    ping.set_payload(&crate::utils::time::now_ts_ms().to_be_bytes())?;
+    ping.set_payload(&sent_at.to_be_bytes())?;
     Ok(ping)
 }
 pub async fn route_timeout_task(
@@ -494,8 +525,8 @@ pub async fn route_timeout_task(
     policy: RuntimePolicyStore,
 ) {
     loop {
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        let expired_time = std::time::Instant::now() - Duration::from_secs(10);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let expired_time = std::time::Instant::now() - Duration::from_secs(20);
         let removed_keys = route_table.remove_oldest_route(expired_time, &backoff);
         if !removed_keys.is_empty() {
             packet_loss_stats.remove_batch(&removed_keys);
@@ -628,17 +659,63 @@ mod tests {
     fn relay_route_ping_uses_route_metric_as_ttl() {
         let source = Ipv4Addr::new(10, 26, 0, 2);
         let target = Ipv4Addr::new(10, 26, 0, 9);
-        let packet = build_route_ping(source, target, 2, 0).unwrap();
+        let packet = build_route_ping(123, source, target, 2, 0).unwrap();
         assert_eq!(packet.msg_type().unwrap(), MsgType::Ping);
         assert_eq!(packet.max_ttl(), 2);
         assert_eq!(packet.ttl(), 2);
     }
 
     #[test]
+    fn heartbeat_keeps_active_relay_and_skips_stale_duplicate() {
+        let table = RouteTable::new();
+        let peer = Ipv4Addr::LOCALHOST;
+        let v4 = "127.0.0.1:3000".parse().unwrap();
+        let v6 = "[::1]:3000".parse().unwrap();
+        let old = RouteKey::new(Protocol::TCP, v4, v4);
+        table.add_owner_route(peer, old);
+        for t in 1..=3 {
+            table.heartbeat_started(peer, old, t);
+            table.heartbeat_failed(peer, old, t);
+        }
+        let stale = table.route_table()[0].1[0];
+        assert!(stale.unresponsive());
+        let new = RouteKey::new(Protocol::TCP, v4, "127.0.0.1:3001".parse().unwrap());
+        let relay = RouteKey::new(Protocol::UDP, v4, "127.0.0.1:3002".parse().unwrap());
+        let mut list = [
+            stale,
+            Route::from(RouteKey::new(Protocol::UDP, v4, v4), 1, 10),
+            Route::from(RouteKey::new(Protocol::UDP, v6, v6), 1, 10),
+            Route::from_default_rt(new, 1),
+            Route::from(relay, 2, 100),
+        ];
+        let targets = ping_targets(&mut list, Some(relay));
+        assert_eq!(targets[0].route_key(), relay);
+        assert!(targets.iter().any(|r| r.route_key() == new));
+        assert!(!targets.iter().any(|r| r.route_key() == old));
+    }
+
+    #[test]
+    fn heartbeat_covers_all_four_direct_transports() {
+        let v4 = "127.0.0.1:3000".parse().unwrap();
+        let v6 = "[::1]:3000".parse().unwrap();
+        let mut list = [
+            (Protocol::UDP, v4),
+            (Protocol::UDP, v4),
+            (Protocol::TCP, v4),
+            (Protocol::UDP, v6),
+            (Protocol::TCP, v6),
+        ]
+        .map(|(protocol, addr)| Route::from(RouteKey::new(protocol, addr, addr), 1, 10));
+        let targets = ping_targets(&mut list, None);
+        assert_eq!(targets.len(), 4);
+        assert_eq!(targets[3].route_key(), RouteKey::new(Protocol::TCP, v6, v6));
+    }
+
+    #[test]
     fn pings_only_the_best_routes_per_node() {
         let local = SocketAddr::from(([10, 26, 0, 2], 40000));
         let peer = SocketAddr::from(([10, 26, 0, 9], 40000));
-        // RouteTable 维护列表为评分降序，这里显式排好序后验证只取前 3 条
+        // RouteTable 维护列表为评分降序，这里显式排好序后验证只取前 4 条
         let mut list = [10u32, 20, 30, 40, 50]
             .map(|rtt| {
                 Route::from_with_loss(
@@ -655,13 +732,13 @@ mod tests {
             .to_vec();
         list.sort_by_key(|route| std::cmp::Reverse(route.score()));
 
-        let targets = ping_targets(&list);
+        let targets = ping_targets(&mut list, None);
         assert_eq!(targets.len(), MAX_PINGED_ROUTES_PER_NODE);
         assert_eq!(
             targets.iter().map(|route| route.rtt()).collect::<Vec<_>>(),
-            vec![10, 20, 30]
+            vec![10, 20, 30, 40]
         );
-        assert_eq!(ping_targets(&list[..2]).len(), 2);
-        assert!(ping_targets(&[]).is_empty());
+        assert_eq!(ping_targets(&mut list[..2], None).len(), 2);
+        assert!(ping_targets(&mut [], None).is_empty());
     }
 }

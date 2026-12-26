@@ -540,26 +540,20 @@ impl P2pInboundHandler {
                 packet.set_dest_id(ctx.src_ip.into());
                 packet.set_payload(net_packet.payload())?;
                 self.packet_crypto.encrypt_in_place(&mut packet)?;
-                tunnel.send(packet.into_bytes().into_buffer()).await?;
+                if let Err(error) = tunnel.try_send(packet.into_bytes().into_buffer()) {
+                    if error.kind() != std::io::ErrorKind::WouldBlock {
+                        return Err(error.into());
+                    }
+                    self.route_table.queue_full(route_key);
+                }
             }
             MsgType::Pong => {
                 if net_packet.payload().len() >= 8 {
                     let metric = ctx.max_ttl - ctx.ttl;
                     let time = i64::from_be_bytes(net_packet.payload()[..8].try_into()?);
-                    let now = crate::utils::time::now_ts_ms();
-                    if now >= time {
-                        // 记录接收并获取丢包率
-                        let loss_rate_f64 = self
-                            .packet_loss_stats
-                            .record_received(ctx.src_ip, route_key);
-                        // 转换为万分率
-                        let loss_rate = (loss_rate_f64 * 10000.0).round() as u16;
-
-                        self.route_table.record_pong_route(
-                            ctx.src_ip,
-                            Route::from_with_loss(route_key, metric, (now - time) as _, loss_rate),
-                            time,
-                        );
+                    let now = super::route_table::probe_time_ms();
+                    if self.route_table.accept_pong(ctx.src_ip, route_key, metric, time, now) {
+                        self.packet_loss_stats.record_received(ctx.src_ip, route_key);
                     }
                 }
             }
@@ -655,11 +649,9 @@ impl P2pInboundHandler {
                         return Ok(());
                     }
                 };
-                let first = self.route_table.add_owner_route(ctx.src_ip, route_key);
+                self.route_table.add_owner_route(ctx.src_ip, route_key);
                 self.confirm_punch_route(ctx.src_ip, route_key.peer_addr());
-                if first {
-                    self.punch_backoff.reset(ctx.src_ip);
-                }
+
                 let mut packet = build_punch_response(
                     net.ip,
                     ctx.src_ip,
@@ -699,11 +691,8 @@ impl P2pInboundHandler {
                     log::warn!("reject PunchRes from {}: {error}", ctx.src_ip);
                     return Ok(());
                 }
-                let first = self.route_table.add_owner_route(ctx.src_ip, route_key);
+                self.route_table.confirm_owner_response(ctx.src_ip, route_key);
                 self.confirm_punch_route(ctx.src_ip, route_key.peer_addr());
-                if first {
-                    self.punch_backoff.reset(ctx.src_ip);
-                }
             }
             MsgType::DirectConnectReq => {
                 if !valid_punch_source(net, ctx.src_ip) {
@@ -730,22 +719,17 @@ impl P2pInboundHandler {
                             return Ok(());
                         }
                     };
-                let (first, identity_changed) = if let Some((node, _)) = identity.as_ref() {
-                    let first = self.route_table.add_owner_route(node.ip, route_key);
-                    let changed = self.node_info_map.upsert(node.clone());
-                    (first, changed)
+                let identity_changed = if let Some((node, _)) = identity.as_ref() {
+                    self.route_table.add_owner_route(node.ip, route_key);
+                    self.node_info_map.upsert(node.clone())
                 } else {
-                    (
-                        self.route_table.add_owner_route(ctx.src_ip, route_key),
-                        false,
-                    )
+                    self.route_table.add_owner_route(ctx.src_ip, route_key);
+                    false
                 };
                 if identity_changed {
                     self.sync_gossip_subnets();
                 }
-                if first {
-                    self.punch_backoff.reset(ctx.src_ip);
-                }
+
                 let mut packet = build_direct_handshake_response(
                     MsgType::DirectConnectRes,
                     net.ip,
@@ -783,21 +767,15 @@ impl P2pInboundHandler {
                             return Ok(());
                         }
                     };
-                let (first, identity_changed) = if let Some((node, _)) = identity {
-                    let first = self.route_table.add_owner_route(node.ip, route_key);
-                    let changed = self.node_info_map.upsert(node);
-                    (first, changed)
+                let identity_changed = if let Some((node, _)) = identity {
+                    self.route_table.confirm_owner_response(node.ip, route_key);
+                    self.node_info_map.upsert(node)
                 } else {
-                    (
-                        self.route_table.add_owner_route(ctx.src_ip, route_key),
-                        false,
-                    )
+                    self.route_table.confirm_owner_response(ctx.src_ip, route_key);
+                    false
                 };
                 if identity_changed {
                     self.sync_gossip_subnets();
-                }
-                if first {
-                    self.punch_backoff.reset(ctx.src_ip);
                 }
             }
             MsgType::PingTurn => {}
@@ -939,11 +917,8 @@ impl P2pInboundHandler {
             &self.packet_loss_stats,
             &route_key,
         );
-        if let Some(ip) = owner
-            && route_key.peer_addr().is_ipv6()
-            && !self.route_table.has_direct_ipv6(&ip)
-        {
-            self.punch_backoff.reset(ip);
+        if let Some(ip) = owner {
+            self.punch_backoff.route_lost(ip, super::route_table::route_policy(route_key));
         }
         self.sync_gossip_subnets();
     }

@@ -1,6 +1,7 @@
 use parking_lot::{Mutex, RwLock};
 use rustp2p_core::nat::{NatInfo, NatType};
-use std::collections::HashMap;
+use rustp2p_core::punch::{PunchPolicy, PunchPolicySet};
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -145,7 +146,9 @@ impl MyNatInfo {
         endpoint: Option<SocketAddr>,
     ) {
         self.lan_diagnostics.lock().insert(peer, (status, endpoint));
-        self.record_punch_event(format_args!("peer={peer} LAN {status} endpoint={endpoint:?}"));
+        self.record_punch_event(format_args!(
+            "peer={peer} LAN {status} endpoint={endpoint:?}"
+        ));
     }
 
     /// 注册 NAT 信息变化回调（同一实例的 clone 共享）
@@ -302,10 +305,55 @@ fn mapping_addr(addr: SocketAddr) -> Option<(Ipv4Addr, u16)> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Retry {
+    count: usize,
+    until: Instant,
+    last: Option<Instant>,
+    negotiate_after: Instant,
+    unanswered: u8,
+}
+
+impl Retry {
+    fn new(now: Instant) -> Self {
+        Self {
+            count: 0,
+            until: now,
+            last: None,
+            negotiate_after: now,
+            unanswered: 0,
+        }
+    }
+
+    fn negotiate(&mut self, now: Instant, backup: bool) {
+        let delays: &[u64] = if backup {
+            &[60, 120, 300, 900, 1800]
+        } else {
+            &[10, 30, 60, 300, 900, 1800]
+        };
+        self.negotiate_after =
+            now + Duration::from_secs(delays[usize::from(self.unanswered).min(delays.len() - 1)]);
+        self.unanswered = self.unanswered.saturating_add(1);
+    }
+
+    fn advance(&mut self, now: Instant, has_direct: bool, backup: bool) {
+        let delays: &[u64] = if backup {
+            &[60, 300, 900, 1800]
+        } else if has_direct {
+            &[10, 30, 60, 300]
+        } else {
+            &[10, 30, 60, 300, 900]
+        };
+        self.unanswered = 0;
+        self.negotiate_after = now;
+        self.last = Some(now);
+        self.until = now + Duration::from_secs(delays[self.count.min(delays.len() - 1)]);
+        self.count = self.count.saturating_add(1);
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct PunchState {
-    /// 连续失败的打洞轮次，成功或节点上下线时清零。
-    pub count: u32,
     /// 该目标下次允许打洞的时刻，到点之前不应再次打洞。
     /// 用单调时钟 Instant，不受系统时间调整影响。
     pub backoff_until: Instant,
@@ -313,81 +361,209 @@ pub struct PunchState {
     /// 与主动协商退避分离，避免双方同时发起时互相阻塞协商响应。
     pub punch_cooldown_until: Instant,
     ipv4_after: Instant,
+    retries: [Retry; 4],
+}
+
+impl PunchState {
+    fn new(now: Instant) -> Self {
+        Self {
+            backoff_until: now,
+            punch_cooldown_until: now,
+            ipv4_after: now,
+            retries: [Retry::new(now); 4],
+        }
+    }
+}
+
+const MAX_CONCURRENT_PUNCHES: usize = 2;
+
+#[derive(Default)]
+struct PunchSlots {
+    pending: HashMap<Ipv4Addr, Instant>,
+    active: HashSet<Ipv4Addr>,
+    supplemental: Option<Ipv4Addr>,
+}
+
+impl PunchSlots {
+    fn supplemental_busy(&self, peer: Ipv4Addr) -> bool {
+        self.supplemental.is_some_and(|other| {
+            other != peer && (self.pending.contains_key(&other) || self.active.contains(&other))
+        })
+    }
+}
+
+pub(crate) struct PunchPermit {
+    slots: Arc<Mutex<PunchSlots>>,
+    peer: Ipv4Addr,
+}
+
+impl Drop for PunchPermit {
+    fn drop(&mut self) {
+        let mut slots = self.slots.lock();
+        slots.active.remove(&self.peer);
+        if slots.supplemental == Some(self.peer) {
+            slots.supplemental = None;
+        }
+    }
 }
 
 #[derive(Clone, Default)]
 pub struct PunchBackoff {
+    slots: Arc<Mutex<PunchSlots>>,
     inner: Arc<RwLock<HashMap<Ipv4Addr, PunchState>>>,
 }
 
 impl PunchBackoff {
     const PUNCH_COOLDOWN: Duration = Duration::from_secs(5);
     const NAT_CHANGE_CAP: Duration = Duration::from_secs(600); // NAT 变化后最多等待 10 分钟
-    const RETRY_BACKOFF: [Duration; 6] = [
-        Duration::from_secs(10),
-        Duration::from_secs(30),
-        Duration::from_secs(60),
-        Duration::from_secs(300),
-        Duration::from_secs(900),
-        Duration::from_secs(1_800),
-    ];
+    const IPV4_COOLDOWN: Duration = Duration::from_secs(10);
+
+    pub(crate) fn available_slots(&self) -> usize {
+        let mut slots = self.slots.lock();
+        let now = Instant::now();
+        slots.pending.retain(|_, deadline| *deadline > now);
+        MAX_CONCURRENT_PUNCHES.saturating_sub(slots.active.len() + slots.pending.len())
+    }
+
+    // Both discovery tasks reserve capacity before sending a request. An
+    // unanswered request consumes only a short lease, never an actual attempt.
+    pub(crate) fn reserve_missing(
+        &self,
+        ip: Ipv4Addr,
+        missing: &PunchPolicySet,
+        has_direct: bool,
+        has_tcp: bool,
+    ) -> Option<PunchPolicySet> {
+        let mut slots = self.slots.lock();
+        let now = Instant::now();
+        slots.pending.retain(|_, deadline| *deadline > now);
+        if (has_direct && slots.supplemental_busy(ip))
+            || slots.active.contains(&ip)
+            || slots.pending.contains_key(&ip)
+            || slots.active.len() + slots.pending.len() >= MAX_CONCURRENT_PUNCHES
+        {
+            return None;
+        }
+        let policies = self.select_policies(ip, missing, has_direct, has_tcp, false)?;
+        if has_direct {
+            slots.supplemental = Some(ip);
+        }
+        slots.pending.insert(ip, now + Self::PUNCH_COOLDOWN);
+        Some(policies)
+    }
+
+    pub(crate) fn start_round(
+        &self,
+        ip: Ipv4Addr,
+        missing: &PunchPolicySet,
+        has_direct: bool,
+        has_tcp: bool,
+    ) -> Option<(PunchPermit, PunchPolicySet)> {
+        let mut slots = self.slots.lock();
+        // A simultaneous request from the same peer converts its reservation
+        // into an active permit, without consuming a second slot.
+        let now = Instant::now();
+        slots.pending.retain(|_, deadline| *deadline > now);
+        if (has_direct && slots.supplemental_busy(ip))
+            || slots.active.contains(&ip)
+            || (!slots.pending.contains_key(&ip)
+                && slots.active.len() + slots.pending.len() >= MAX_CONCURRENT_PUNCHES)
+        {
+            return None;
+        }
+        let policies = self.select_policies(ip, missing, has_direct, has_tcp, true)?;
+        slots.pending.remove(&ip);
+        if has_direct {
+            slots.supplemental = Some(ip);
+        }
+        slots.active.insert(ip);
+        Some((
+            PunchPermit {
+                slots: self.slots.clone(),
+                peer: ip,
+            },
+            policies,
+        ))
+    }
+
+    fn select_policies(
+        &self,
+        ip: Ipv4Addr,
+        missing: &PunchPolicySet,
+        has_direct: bool,
+        has_tcp: bool,
+        actual: bool,
+    ) -> Option<PunchPolicySet> {
+        use PunchPolicy::*;
+        let mut map = self.inner.write();
+        let now = Instant::now();
+        let state = map.entry(ip).or_insert_with(|| PunchState::new(now));
+        if (!actual && now < state.backoff_until) || now < state.punch_cooldown_until {
+            return None;
+        }
+        let mut result = PunchPolicySet::empty();
+        let mut reserved = false;
+        for policy in [IPv4Tcp, IPv4Udp, IPv6Tcp, IPv6Udp] {
+            let retry = &mut state.retries[policy as usize];
+            let backup = has_tcp || (has_direct && matches!(policy, IPv4Udp | IPv6Udp));
+            if !missing.is_match(policy)
+                || now < retry.until
+                || (!actual && now < retry.negotiate_after)
+                || (backup
+                    && retry
+                        .last
+                        .is_some_and(|last| now.duration_since(last) < Duration::from_secs(60)))
+                || (matches!(policy, IPv4Tcp | IPv4Udp) && now < state.ipv4_after)
+            {
+                continue;
+            }
+            if actual {
+                retry.advance(now, has_direct, backup);
+            } else {
+                retry.negotiate(now, backup);
+            }
+            result.or(policy);
+            reserved = true;
+        }
+        if !reserved {
+            return None;
+        }
+        if actual {
+            state.punch_cooldown_until = now + Self::PUNCH_COOLDOWN;
+        } else {
+            state.backoff_until = now + Self::PUNCH_COOLDOWN;
+        }
+        Some(result)
+    }
+
+    pub(crate) fn route_lost(&self, ip: Ipv4Addr, policy: PunchPolicy) {
+        if let Some(state) = self.inner.write().get_mut(&ip) {
+            state.retries[policy as usize] = Retry::new(Instant::now());
+        }
+    }
 
     #[cfg(test)]
     fn record(&self, ip: Ipv4Addr) {
         let now = Instant::now();
         let mut map = self.inner.write();
-        let entry = map.entry(ip).or_insert(PunchState {
-            count: 0,
-            backoff_until: now,
-            punch_cooldown_until: now,
-            ipv4_after: now,
-        });
-        Self::record_entry(entry, now);
+        let entry = map.entry(ip).or_insert_with(|| PunchState::new(now));
+        entry.retries[0].advance(now, true, true);
+        entry.backoff_until = now + Self::PUNCH_COOLDOWN;
     }
 
-    /// 原子地检查并占用一轮打洞机会。
-    ///
-    /// 返回 `true` 时已经立即更新退避期，即使后续协商包丢失，
-    /// 也不会在下一调度周期中无限重发。
-    pub fn try_begin(&self, ip: Ipv4Addr) -> bool {
-        let now = Instant::now();
-        let mut map = self.inner.write();
-        let entry = map.entry(ip).or_insert(PunchState {
-            count: 0,
-            backoff_until: now,
-            punch_cooldown_until: now,
-            ipv4_after: now,
-        });
-        if now < entry.backoff_until || now < entry.punch_cooldown_until {
-            return false;
-        }
-        Self::record_entry(entry, now);
-        true
+    #[cfg(test)]
+    pub(crate) fn try_begin(&self, ip: Ipv4Addr) -> bool {
+        self.reserve_missing(ip, &PunchPolicySet::all(), false, false)
+            .is_some()
     }
 
-    /// 原子地占用一次实际打洞机会。
-    ///
-    /// 该冷却与主动协商退避相互独立：本机刚发送 PunchStart1 时，
-    /// 仍允许响应对端同时发送的 PunchStart1；但随后同一目标产生的
-    /// PunchStart2 不会再次启动底层打洞。
-    pub fn try_begin_punch(&self, ip: Ipv4Addr) -> bool {
-        let now = Instant::now();
-        let mut map = self.inner.write();
-        let entry = map.entry(ip).or_insert(PunchState {
-            count: 0,
-            backoff_until: now,
-            punch_cooldown_until: now,
-            ipv4_after: now,
-        });
-        if now < entry.punch_cooldown_until {
-            return false;
-        }
-        entry.punch_cooldown_until = now + Self::PUNCH_COOLDOWN;
-        true
+    #[cfg(test)]
+    fn try_begin_punch(&self, ip: Ipv4Addr) -> bool {
+        self.start_round(ip, &PunchPolicySet::all(), false, false)
+            .is_some()
     }
 
-    /// Shared by inbound and outbound attempts. A removed entry means the
-    /// round has been invalidated by a successful handshake or a peer reset.
+    /// Shared by inbound and outbound attempts. A peer reset invalidates the round.
     pub fn reserve_ipv4(&self, ip: Ipv4Addr) -> bool {
         let mut map = self.inner.write();
         let Some(state) = map.get_mut(&ip) else {
@@ -397,14 +573,8 @@ impl PunchBackoff {
         if now < state.ipv4_after {
             return false;
         }
-        state.ipv4_after = now + Self::RETRY_BACKOFF[0];
+        state.ipv4_after = now + Self::IPV4_COOLDOWN;
         true
-    }
-
-    fn record_entry(entry: &mut PunchState, now: Instant) {
-        entry.count = entry.count.saturating_add(1);
-        let index = (entry.count.saturating_sub(1) as usize).min(Self::RETRY_BACKOFF.len() - 1);
-        entry.backoff_until = now + Self::RETRY_BACKOFF[index];
     }
 
     pub fn should_punch(&self, ip: Ipv4Addr) -> bool {
@@ -414,8 +584,9 @@ impl PunchBackoff {
             .is_none_or(|state| now >= state.backoff_until && now >= state.punch_cooldown_until)
     }
 
-    /// 直连建立成功或节点在线状态变化后，忘记该节点的历史失败。
+    /// 节点在线状态变化后，忘记该节点的历史失败。
     pub fn reset(&self, ip: Ipv4Addr) {
+        self.slots.lock().pending.remove(&ip);
         self.inner.write().remove(&ip);
     }
 
@@ -430,6 +601,18 @@ impl PunchBackoff {
         self.cap_impl(None);
     }
 
+    // Negative capability information is temporary. A newly announced IPv6
+    // address clears it immediately, even while other transports back off.
+    pub(crate) fn peer_without_ipv6(&self, ip: Ipv4Addr) {
+        let mut states = self.inner.write();
+        let now = Instant::now();
+        let state = states.entry(ip).or_insert_with(|| PunchState::new(now));
+        for policy in [PunchPolicy::IPv6Tcp, PunchPolicy::IPv6Udp] {
+            let retry = &mut state.retries[policy as usize];
+            retry.negotiate_after = retry.negotiate_after.max(now + Duration::from_secs(900));
+        }
+    }
+
     /// A newly usable IPv6 candidate warrants a prompt negotiation.
     /// Leave the active-round cooldown and IPv4 rate limit in place.
     pub(crate) fn ipv6_candidate_ready(&self, peer: Option<Ipv4Addr>) {
@@ -437,8 +620,10 @@ impl PunchBackoff {
         let now = Instant::now();
         for (ip, state) in states.iter_mut() {
             if peer.is_none_or(|peer| peer == *ip) {
-                state.count = 0;
                 state.backoff_until = now;
+                for policy in [PunchPolicy::IPv6Tcp, PunchPolicy::IPv6Udp] {
+                    state.retries[policy as usize] = Retry::new(now);
+                }
             }
         }
     }
@@ -446,29 +631,23 @@ impl PunchBackoff {
     fn cap_impl(&self, ip: Option<Ipv4Addr>) {
         let limit = Instant::now() + Self::NAT_CHANGE_CAP;
         let mut map = self.inner.write();
-        match ip {
-            Some(ip) => {
-                if let Some(state) = map.get_mut(&ip) {
-                    // 归零指数避免下一次 record 瞬间把退避涨回原高度
-                    state.count = 0;
-                    if state.backoff_until > limit {
-                        state.backoff_until = limit;
-                    }
-                }
+        for (peer, state) in map.iter_mut() {
+            if ip.is_some_and(|id| id != *peer) {
+                continue;
             }
-            None => {
-                for state in map.values_mut() {
-                    state.count = 0;
-                    if state.backoff_until > limit {
-                        state.backoff_until = limit;
-                    }
-                }
+            state.backoff_until = state.backoff_until.min(limit);
+            for retry in &mut state.retries {
+                retry.count = 0;
+                retry.unanswered = 0;
+                retry.negotiate_after = retry.negotiate_after.min(limit);
+                retry.until = retry.until.min(limit);
             }
         }
     }
 
     /// 网络停止时清空全部退避状态
     pub fn clear(&self) {
+        self.slots.lock().pending.clear();
         self.inner.write().clear();
     }
 }
@@ -658,13 +837,64 @@ mod tests {
     }
 
     #[test]
+    fn lost_tcp_only_reopens_its_own_retry_after_shared_cooldown() {
+        use PunchPolicy::*;
+        let b = PunchBackoff::default();
+        let ip = Ipv4Addr::LOCALHOST;
+        let all = PunchPolicySet::all();
+        assert!(b.reserve_missing(ip, &all, false, false).is_some());
+        assert!(b.try_begin_punch(ip));
+        b.route_lost(ip, IPv6Tcp);
+        assert!(b.reserve_missing(ip, &all, true, false).is_none());
+        {
+            let mut map = b.inner.write();
+            let state = map.get_mut(&ip).unwrap();
+            state.backoff_until = Instant::now();
+            state.punch_cooldown_until = Instant::now();
+        }
+        let allowed = b.reserve_missing(ip, &all, true, false).unwrap();
+        assert!(allowed.is_match(IPv6Tcp));
+        for p in [IPv4Tcp, IPv4Udp, IPv6Udp] {
+            assert!(!allowed.is_match(p));
+        }
+    }
+
+    #[test]
+    fn backup_probes_slow_down_after_tcp_is_established() {
+        let b = PunchBackoff::default();
+        let ip = Ipv4Addr::LOCALHOST;
+        let udp = PunchPolicySet::empty() | PunchPolicy::IPv6Udp;
+        b.start_round(ip, &udp, false, false).unwrap();
+        {
+            let mut map = b.inner.write();
+            let state = map.get_mut(&ip).unwrap();
+            state.backoff_until = Instant::now();
+            state.punch_cooldown_until = Instant::now();
+            state.retries[PunchPolicy::IPv6Udp as usize].until = Instant::now();
+        }
+        assert!(b.reserve_missing(ip, &udp, true, true).is_none());
+        let now = Instant::now();
+        for (direct, backup, delays) in [
+            (false, false, [10, 30, 60, 300, 900]),
+            (true, false, [10, 30, 60, 300, 300]),
+            (true, true, [60, 300, 900, 1800, 1800]),
+        ] {
+            let mut retry = Retry::new(now);
+            for seconds in delays {
+                retry.advance(now, direct, backup);
+                assert_eq!(retry.until - now, Duration::from_secs(seconds));
+            }
+        }
+    }
+
+    #[test]
     fn punch_retry_intervals_and_reset() {
         let ip = Ipv4Addr::new(10, 26, 0, 2);
         let b = PunchBackoff::default();
-        for seconds in [10, 30, 60, 300, 900, 1800, 1800] {
+        for seconds in [60, 300, 900, 1800, 1800] {
             let before = Instant::now();
             b.record(ip);
-            let until = b.inner.read()[&ip].backoff_until;
+            let until = b.inner.read()[&ip].retries[0].until;
             assert!(until >= before + Duration::from_secs(seconds));
             assert!(until <= Instant::now() + Duration::from_secs(seconds));
         }
@@ -687,20 +917,94 @@ mod tests {
     }
 
     #[test]
-    fn try_begin_atomically_reserves_attempt_and_advances_schedule() {
-        let backoff = PunchBackoff::default();
-        let ip = Ipv4Addr::new(10, 26, 0, 2);
-
-        assert!(backoff.try_begin(ip));
-        assert!(!backoff.try_begin(ip), "同一退避期只能占用一次");
-
-        backoff.inner.write().get_mut(&ip).unwrap().backoff_until =
-            Instant::now() - Duration::from_secs(1);
+    fn negotiation_without_a_permit_never_advances_actual_retry() {
+        let b = PunchBackoff::default();
+        let ip = Ipv4Addr::LOCALHOST;
+        assert!(b.try_begin(ip));
+        assert!(!b.try_begin(ip));
+        assert_eq!(b.inner.read()[&ip].retries[0].count, 0);
+        assert!(b.try_begin_punch(ip));
+        assert_eq!(b.inner.read()[&ip].retries[0].count, 1);
+        b.inner.write().get_mut(&ip).unwrap().punch_cooldown_until = Instant::now();
+        assert!(!b.try_begin_punch(ip));
+        b.inner.write().get_mut(&ip).unwrap().retries[0].until = Instant::now();
         let now = Instant::now();
-        assert!(backoff.try_begin(ip));
-        let state = backoff.inner.read()[&ip];
-        assert_eq!(state.count, 2);
-        assert!(state.backoff_until - now >= Duration::from_secs(9));
+        assert!(b.try_begin_punch(ip));
+        let retry = b.inner.read()[&ip].retries[0];
+        assert_eq!(retry.count, 2);
+        assert!(retry.until - now >= Duration::from_secs(30));
+    }
+
+    #[test]
+    fn unanswered_negotiation_slows_down_without_consuming_attempts() {
+        let now = Instant::now();
+        let mut retry = Retry::new(now);
+        for delay in [10, 30, 60, 300, 900, 1800, 1800] {
+            retry.negotiate(now, false);
+            assert_eq!(retry.negotiate_after - now, Duration::from_secs(delay));
+            assert_eq!(retry.count, 0);
+        }
+        retry.advance(now, true, true);
+        assert_eq!(retry.unanswered, 0);
+        assert_eq!(retry.until - now, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn ipv4_only_peer_does_not_consume_ipv6_negotiation_slot() {
+        let b = PunchBackoff::default();
+        let ip = Ipv4Addr::LOCALHOST;
+        b.peer_without_ipv6(ip);
+        assert!(
+            b.reserve_missing(ip, &PunchPolicySet::ipv6(), true, false)
+                .is_none()
+        );
+        assert_eq!(b.available_slots(), 2);
+        b.ipv6_candidate_ready(Some(ip));
+        assert!(
+            b.reserve_missing(ip, &PunchPolicySet::ipv6(), true, false)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn supplemental_attempts_leave_capacity_for_first_contact() {
+        let b = PunchBackoff::default();
+        let a = Ipv4Addr::new(10, 0, 0, 1);
+        let c = Ipv4Addr::new(10, 0, 0, 2);
+        let all = PunchPolicySet::all();
+        assert!(b.reserve_missing(a, &all, true, true).is_some());
+        assert!(b.reserve_missing(c, &all, true, true).is_none());
+        let (_permit, _) = b.start_round(a, &all, true, true).unwrap();
+        assert!(b.start_round(c, &all, true, false).is_none());
+        assert!(b.try_begin(c));
+        assert!(b.try_begin_punch(c));
+    }
+
+    #[test]
+    fn pending_and_active_share_capacity_and_unanswered_leases_expire() {
+        let b = PunchBackoff::default();
+        let a = Ipv4Addr::new(10, 0, 0, 1);
+        let c = Ipv4Addr::new(10, 0, 0, 2);
+        let d = Ipv4Addr::new(10, 0, 0, 3);
+        assert!(b.try_begin(a));
+        assert!(b.clone().try_begin(c));
+        assert!(!b.try_begin(d));
+        assert_eq!(b.available_slots(), 0);
+        assert!(!b.try_begin_punch(d));
+        let (permit, _) = b
+            .start_round(a, &PunchPolicySet::all(), false, false)
+            .unwrap();
+        assert!(!b.try_begin(d));
+        b.slots.lock().pending.insert(c, Instant::now());
+        assert!(b.try_begin(d));
+        let (second, _) = b
+            .start_round(d, &PunchPolicySet::all(), false, false)
+            .unwrap();
+        assert!(!b.try_begin_punch(c));
+        assert_eq!(b.inner.read()[&c].retries[0].count, 0);
+        drop(permit);
+        assert!(b.try_begin_punch(c));
+        drop(second);
     }
 
     #[test]
@@ -726,7 +1030,7 @@ mod tests {
             .get_mut(&first_ip)
             .unwrap()
             .punch_cooldown_until = Instant::now() - Duration::from_secs(1);
-        assert!(backoff.try_begin_punch(first_ip));
+        assert!(!backoff.try_begin_punch(first_ip)); // Per-protocol cooldown remains.
     }
 
     #[test]
@@ -760,7 +1064,8 @@ mod tests {
 
         assert!(backoff.should_punch(ip));
         assert!(backoff.try_begin(ip));
-        assert_eq!(backoff.inner.read()[&ip].count, 1);
+        assert!(backoff.try_begin_punch(ip));
+        assert_eq!(backoff.inner.read()[&ip].retries[0].count, 1);
     }
 
     #[test]
@@ -775,10 +1080,10 @@ mod tests {
         let now = Instant::now();
         {
             let mut map = backoff.inner.write();
-            map.get_mut(&ip).unwrap().backoff_until = now - Duration::from_secs(1);
+            map.get_mut(&ip).unwrap().retries[0].until = now - Duration::from_secs(1);
         }
         backoff.record(ip);
-        let until = backoff.inner.read().get(&ip).unwrap().backoff_until;
+        let until = backoff.inner.read().get(&ip).unwrap().retries[0].until;
         assert!(
             until - now >= Duration::from_secs(1_799),
             "退避到期后再 record 应继续增长, until-now={:?}",
@@ -797,7 +1102,7 @@ mod tests {
         let now = Instant::now();
         {
             let state = backoff.inner.read();
-            let until = state.get(&ip).unwrap().backoff_until;
+            let until = state.get(&ip).unwrap().retries[0].until;
             assert!(
                 until - now >= Duration::from_secs(1_799),
                 "退避应逼近30分钟上限, until-now={:?}",
@@ -810,8 +1115,8 @@ mod tests {
         {
             let state = backoff.inner.read();
             let state = state.get(&ip).unwrap();
-            assert_eq!(state.count, 0, "NAT变化后增长指数应归零");
-            let until = state.backoff_until;
+            assert_eq!(state.retries[0].count, 0, "NAT变化后增长指数应归零");
+            let until = state.retries[0].until;
             assert!(
                 until >= now && until - now <= Duration::from_secs(600),
                 "NAT变化后退避应压缩到10分钟内, until-now={:?}",
@@ -831,7 +1136,7 @@ mod tests {
         // cap 后再 record：退避应从 BASE 重新起步，而不是瞬间涨回原高度
         backoff.record(ip);
         let now = Instant::now();
-        let until = backoff.inner.read().get(&ip).unwrap().backoff_until;
+        let until = backoff.inner.read().get(&ip).unwrap().retries[0].until;
         assert!(
             until - now <= Duration::from_secs(600),
             "cap后再record不应瞬间涨回30分钟, until-now={:?}",

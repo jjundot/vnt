@@ -75,18 +75,7 @@ impl P2pOutbound {
             .get(route_key)
             .cloned()
             .ok_or_else(|| std::io::Error::other(format!("tunnel not found for {route_key}")))?;
-        tunnel.try_send(buf.into_buffer())
-    }
-    pub async fn send_to(
-        &self,
-        mut buf: NetPacket<TransmissionBytes>,
-        route_key: &RouteKey,
-    ) -> anyhow::Result<()> {
-        self.packet_crypto.encrypt_in_place(&mut buf)?;
-        self.tunnel(route_key)?
-            .send(buf.into_buffer().into_bytes().freeze())
-            .await?;
-        Ok(())
+        tunnel.try_send_data(buf.into_buffer())
     }
     pub fn try_send_to(
         &self,
@@ -165,7 +154,7 @@ impl P2pOutbound {
         for route_key in self.route_table.best_direct_routes(exclude) {
             if self
                 .tunnel(&route_key)
-                .and_then(|tunnel| Ok(tunnel.try_send(buf.source_buf().clone())?))
+                .and_then(|tunnel| Ok(tunnel.try_send_data(buf.source_buf().clone())?))
                 .is_ok()
             {
                 sent += 1;
