@@ -83,6 +83,28 @@ struct NatQueryConfig {
 /// small and the occasional backoff/cursor reset is preferable to unbounded
 /// growth on long-lived nodes.
 const MAX_PUNCH_ENTRIES: usize = 4096;
+const MAX_TCP_SIMULTANEOUS_OPEN_RETRIES: usize = 4;
+
+fn tcp_refused_retry_bounds_ms(attempt: usize) -> (u64, u64) {
+    match attempt {
+        0 => (80, 140),
+        1 => (160, 260),
+        2 => (260, 380),
+        _ => (360, 500),
+    }
+}
+
+fn tcp_refused_retry_delay(attempt: usize) -> Duration {
+    let (min_ms, max_ms) = tcp_refused_retry_bounds_ms(attempt);
+    Duration::from_millis(rand::rng().random_range(min_ms..=max_ms))
+}
+
+fn is_tcp_port_reuse_conflict(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::AddrInUse | io::ErrorKind::AddrNotAvailable
+    )
+}
 
 impl Puncher {
     pub(crate) fn new(
@@ -452,6 +474,12 @@ impl Puncher {
     }
 
     /// Probe a single negotiated endpoint without starting a full NAT scan.
+    ///
+    /// When a local TCP listener port is available, outbound punch attempts
+    /// bind to that port first so both peers share a single four-tuple and can
+    /// complete TCP simultaneous open through stateful firewalls. If reusing
+    /// the listener port conflicts (e.g. `TIME_WAIT` or platform limits), it
+    /// falls back to an ephemeral source port.
     pub async fn connect_tcp_punch(
         &self,
         buf: Option<Bytes>,
@@ -459,23 +487,83 @@ impl Puncher {
         ttl: Option<u8>,
         timeout: Duration,
     ) {
-        match tokio::time::timeout(timeout, async {
-            let stream = crate::socket::connect_tcp(
-                addr,
-                Some(self.tcp_bind_addr(addr, 0)?),
-                self.nat_config.default_interface.as_ref(),
-                ttl,
-            )
-            .await?;
-            let initial_data = buf;
-            self.pool.publish_tcp(stream, addr, initial_data).await
+        let local_port = self.nat_config.local_tcp_port;
+        let deadline = tokio::time::Instant::now() + timeout;
+        match tokio::time::timeout_at(deadline, async {
+            let stream = self
+                .connect_tcp_punch_stream(addr, ttl, local_port, deadline)
+                .await?;
+            let local_addr = stream.local_addr().ok();
+            self.pool.publish_tcp(stream, addr, buf).await?;
+            Ok::<_, io::Error>(local_addr)
         })
         .await
         {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => log::warn!("tcp punch error: {e}"),
-            Err(_) => log::warn!("tcp punch timeout"),
+            Ok(Ok(local_addr)) => {
+                log::debug!("tcp punch to {addr} succeeded (local={local_addr:?})");
+            }
+            Ok(Err(e)) => {
+                log::warn!("tcp punch to {addr} (local_port={local_port}) error: {e}");
+            }
+            Err(_) => {
+                log::warn!("tcp punch to {addr} (local_port={local_port}) timeout");
+            }
         }
+    }
+
+    async fn connect_tcp_punch_stream(
+        &self,
+        addr: SocketAddr,
+        ttl: Option<u8>,
+        local_port: u16,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<tokio::net::TcpStream> {
+        let interface = self.nat_config.default_interface.as_ref();
+        if local_port == 0 {
+            return crate::socket::connect_tcp(
+                addr,
+                Some(self.tcp_bind_addr(addr, 0)?),
+                interface,
+                ttl,
+            )
+            .await;
+        }
+
+        let bind_addr = self.tcp_bind_addr(addr, local_port)?;
+        for attempt in 0..=MAX_TCP_SIMULTANEOUS_OPEN_RETRIES {
+            match crate::socket::connect_tcp(addr, Some(bind_addr), interface, ttl).await {
+                Ok(stream) => return Ok(stream),
+                Err(err) if is_tcp_port_reuse_conflict(&err) => {
+                    log::debug!(
+                        "tcp punch to {addr} could not reuse local port {local_port} ({err}), falling back to ephemeral port"
+                    );
+                    return crate::socket::connect_tcp(
+                        addr,
+                        Some(self.tcp_bind_addr(addr, 0)?),
+                        interface,
+                        ttl,
+                    )
+                    .await;
+                }
+                Err(err)
+                    if err.kind() == io::ErrorKind::ConnectionRefused
+                        && attempt < MAX_TCP_SIMULTANEOUS_OPEN_RETRIES =>
+                {
+                    let delay = tcp_refused_retry_delay(attempt);
+                    if tokio::time::Instant::now() + delay >= deadline {
+                        return Err(err);
+                    }
+                    log::debug!(
+                        "tcp punch to {addr} (local_port={local_port}) refused on attempt {}, retrying in {:?}",
+                        attempt + 1,
+                        delay
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!("loop returns on final attempt")
     }
 
     fn tcp_bind_addr(&self, remote: SocketAddr, port: u16) -> io::Result<SocketAddr> {
@@ -688,8 +776,16 @@ fn now() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{should_punch, symmetric_prediction_candidates, PunchStats};
+    use super::{
+        is_tcp_port_reuse_conflict, should_punch, symmetric_prediction_candidates,
+        tcp_refused_retry_bounds_ms, tcp_refused_retry_delay, PunchStats,
+    };
+    use crate::endpoint::{Config, TunnelIncoming};
     use crate::nat::NatInfo;
+    use bytes::Bytes;
+    use std::io;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::time::Duration;
 
     #[test]
     fn punch_backoff_allows_first_nine_executed_batches() {
@@ -757,5 +853,178 @@ mod tests {
         assert_eq!(candidates.first(), Some(&1));
         assert_eq!(candidates.last(), Some(&65_535));
         assert!(!candidates.contains(&0));
+    }
+
+    #[test]
+    fn tcp_simultaneous_open_retry_helpers_classify_and_bound_delays() {
+        assert!(is_tcp_port_reuse_conflict(&io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "in use"
+        )));
+        assert!(is_tcp_port_reuse_conflict(&io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "not available"
+        )));
+        assert!(!is_tcp_port_reuse_conflict(&io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "refused"
+        )));
+
+        for attempt in 0..=4 {
+            let (min_ms, max_ms) = tcp_refused_retry_bounds_ms(attempt);
+            let delay = tcp_refused_retry_delay(attempt);
+            assert!(delay >= Duration::from_millis(min_ms));
+            assert!(delay <= Duration::from_millis(max_ms));
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_punch_reuses_local_listener_port_and_falls_back_on_conflict() {
+        let incoming = TunnelIncoming::bind(
+            Config::new()
+                .udp_port(0)
+                .tcp_port(0)
+                .bind_ipv4(Ipv4Addr::LOCALHOST)
+                .enable_ipv6(false),
+        )
+        .await
+        .unwrap();
+        let local_port = incoming.local_tcp_addr().unwrap().port();
+        let puncher = incoming.puncher();
+
+        let remote_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote_addr = remote_listener.local_addr().unwrap();
+
+        // First punch reuses the local TCP listener port for simultaneous open.
+        let ((), accepted1) = tokio::join!(
+            puncher.connect_tcp_punch(
+                Some(Bytes::from_static(b"hello")),
+                remote_addr,
+                None,
+                Duration::from_secs(2),
+            ),
+            remote_listener.accept(),
+        );
+        let (_stream1, peer1) = accepted1.unwrap();
+        assert_eq!(peer1.port(), local_port);
+
+        // With the exact 4-tuple (127.0.0.1:local_port -> remote_addr) already
+        // established, a second punch to the same peer hits EADDRNOTAVAIL and
+        // falls back to an ephemeral port instead of failing.
+        let ((), accepted2) = tokio::join!(
+            puncher.connect_tcp_punch(
+                Some(Bytes::from_static(b"hello2")),
+                remote_addr,
+                None,
+                Duration::from_secs(2),
+            ),
+            remote_listener.accept(),
+        );
+        let (_stream2, peer2) = accepted2.unwrap();
+        assert_ne!(peer2.port(), local_port);
+    }
+
+    #[tokio::test]
+    async fn tcp_punch_retries_refused_and_reuses_local_listener_port() {
+        let incoming = TunnelIncoming::bind(
+            Config::new()
+                .udp_port(0)
+                .tcp_port(0)
+                .bind_ipv4(Ipv4Addr::LOCALHOST)
+                .enable_ipv6(false),
+        )
+        .await
+        .unwrap();
+        let local_port = incoming.local_tcp_addr().unwrap().port();
+        let puncher = incoming.puncher();
+
+        // Reserve a free IPv4 loopback port, then drop the listener so the
+        // initial SYN receives TCP RST (ConnectionRefused), and re-open it
+        // shortly afterwards to simulate a peer opening its firewall/socket
+        // slightly after our first SYN.
+        let probe_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote_addr: SocketAddr = probe_listener.local_addr().unwrap();
+        drop(probe_listener);
+
+        let delayed_accept = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let listener = crate::socket::bind_tcp_listener(remote_addr, false, None).unwrap();
+            listener.accept().await
+        });
+
+        puncher
+            .connect_tcp_punch(
+                Some(Bytes::from_static(b"v4-punch")),
+                remote_addr,
+                None,
+                Duration::from_secs(2),
+            )
+            .await;
+
+        let (_stream, peer_addr) = tokio::time::timeout(Duration::from_secs(2), delayed_accept)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(peer_addr.port(), local_port);
+    }
+
+    #[tokio::test]
+    async fn tcp_punch_ipv6_reuses_local_listener_port_and_retries_refused() {
+        let Ok(incoming) = TunnelIncoming::bind(
+            Config::new()
+                .udp_port(0)
+                .tcp_port(0)
+                .bind_ipv4(Ipv4Addr::LOCALHOST)
+                .bind_ipv6(Ipv6Addr::LOCALHOST)
+                .enable_ipv6(true),
+        )
+        .await
+        else {
+            return;
+        };
+        let Some(local_v6) = incoming.local_tcp_ipv6_addr() else {
+            return;
+        };
+        let local_port = local_v6.port();
+        let puncher = incoming.puncher();
+
+        let Ok(probe_listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let remote_addr: SocketAddr = probe_listener.local_addr().unwrap();
+        // Skip on hosts where IPv6 loopback TCP packets are dropped by firewall.
+        let Ok(Ok(_)) = tokio::time::timeout(
+            Duration::from_millis(200),
+            tokio::net::TcpStream::connect(remote_addr),
+        )
+        .await
+        else {
+            return;
+        };
+        let _ = probe_listener.accept().await;
+        drop(probe_listener);
+
+        let delayed_accept = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let listener = crate::socket::bind_tcp_listener(remote_addr, true, None).unwrap();
+            listener.accept().await
+        });
+
+        puncher
+            .connect_tcp_punch(
+                Some(Bytes::from_static(b"v6-punch")),
+                remote_addr,
+                None,
+                Duration::from_secs(2),
+            )
+            .await;
+
+        let (_stream, peer_addr) = tokio::time::timeout(Duration::from_secs(2), delayed_accept)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(peer_addr.port(), local_port);
     }
 }

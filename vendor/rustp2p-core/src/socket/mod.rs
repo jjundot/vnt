@@ -331,6 +331,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ipv6_tcp_listener_port_can_be_reused_by_outbound_connection() {
+        let Ok(listener) = bind_tcp_listener("[::]:0".parse().unwrap(), true, None) else {
+            return;
+        };
+        let local_port = listener.local_addr().unwrap().port();
+        let Ok(remote_listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let remote_addr = remote_listener.local_addr().unwrap();
+
+        // Skip on hosts where IPv6 loopback TCP packets are dropped by firewall.
+        let Ok(Ok(_)) = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            tokio::net::TcpStream::connect(remote_addr),
+        )
+        .await
+        else {
+            return;
+        };
+        let _ = remote_listener.accept().await;
+
+        let stream = create_tcp0(
+            remote_addr,
+            Some(SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, local_port))),
+            None,
+            None,
+        )
+        .unwrap();
+        stream.writable().await.unwrap();
+        assert!(stream.take_error().unwrap().is_none());
+        assert!(stream.nodelay().unwrap());
+        let (_, peer_addr) = remote_listener.accept().await.unwrap();
+
+        assert_eq!(stream.local_addr().unwrap().port(), local_port);
+        assert_eq!(peer_addr.port(), local_port);
+    }
+
+    #[tokio::test]
     async fn accepted_tcp_stream_disables_nagle() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

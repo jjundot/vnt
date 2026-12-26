@@ -128,7 +128,10 @@ impl TunnelIncoming {
         crate::punch::Puncher::new(
             self.pool.clone(),
             &self.config,
-            self.local_tcp_addr.map(|a| a.port()).unwrap_or(0),
+            self.local_tcp_addr
+                .or(self.local_tcp_ipv6_addr)
+                .map(|a| a.port())
+                .unwrap_or(0),
         )
     }
 
