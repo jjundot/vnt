@@ -980,6 +980,43 @@ async fn handle_stage3_unknown(
     cache: &DnsCache,
     metrics: &Metrics,
 ) -> (&'static str, Vec<u8>) {
+    if let Some(verdict) = classify_reverse_ptr(&parsed.qname, geoip) {
+        return match verdict {
+            DomainVerdict::Direct => {
+                metrics.direct_queries.fetch_add(1, Ordering::Relaxed);
+                (
+                    "ptr_direct",
+                    forward_and_cache(
+                        req,
+                        parsed,
+                        cfg,
+                        UpstreamPath::Domestic,
+                        scope,
+                        None,
+                        cache,
+                    )
+                    .await,
+                )
+            }
+            DomainVerdict::Overseas => {
+                metrics.overseas_queries.fetch_add(1, Ordering::Relaxed);
+                (
+                    "ptr_overseas",
+                    forward_and_cache(
+                        req,
+                        parsed,
+                        cfg,
+                        UpstreamPath::Overseas,
+                        scope,
+                        overseas_gateway,
+                        cache,
+                    )
+                    .await,
+                )
+            }
+        };
+    }
+
     if parsed.qtype == QTYPE_A {
         // First query domestic DNS and verify returned A records against geoip:cn.
         let domestic_res = query_upstream_group(req, cfg, UpstreamPath::Domestic, None).await;
@@ -1118,6 +1155,32 @@ async fn probe_unknown_domain_verdict(
         cache.insert_verdict(qname, DomainVerdict::Overseas, None);
     }
     DomainVerdict::Overseas
+}
+
+/// Classifies reverse DNS (`*.in-addr.arpa` / `*.ip6.arpa`) directly by target IP
+/// instead of probing a non-existent `A` record (which would otherwise always fall
+/// back to overseas DNS).
+fn classify_reverse_ptr(qname: &str, geoip: &GeoIpManager) -> Option<DomainVerdict> {
+    let trimmed = qname.trim_end_matches('.').to_ascii_lowercase();
+    if trimmed == "in-addr.arpa" || trimmed == "ip6.arpa" || trimmed.ends_with(".ip6.arpa") {
+        return Some(DomainVerdict::Direct);
+    }
+    let prefix = trimmed.strip_suffix(".in-addr.arpa")?;
+    let mut parts = prefix.split('.');
+    let o3 = parts.next()?.parse::<u8>().ok();
+    let o2 = parts.next().and_then(|s| s.parse::<u8>().ok());
+    let o1 = parts.next().and_then(|s| s.parse::<u8>().ok());
+    let o0 = parts.next().and_then(|s| s.parse::<u8>().ok());
+    if let (Some(a), Some(b), Some(c), Some(d), None) = (o0, o1, o2, o3, parts.next()) {
+        let ip = Ipv4Addr::new(a, b, c, d);
+        if is_bogus_or_non_public_ipv4(ip) || geoip.contains(ip) {
+            Some(DomainVerdict::Direct)
+        } else {
+            Some(DomainVerdict::Overseas)
+        }
+    } else {
+        Some(DomainVerdict::Direct)
+    }
 }
 
 /// Trusts a Stage-3 domestic DNS response when it contains no bogus/private IPs
@@ -1628,6 +1691,29 @@ mod tests {
             assert!(is_trusted_cn_response(&cn_resp, &geoip));
             assert!(!is_trusted_cn_response(&foreign_resp, &geoip));
             assert!(!is_trusted_cn_response(&bogus_resp, &geoip));
+
+            // Reverse PTR lookups classify by target IP rather than probing non-existent A records.
+            assert_eq!(
+                classify_reverse_ptr("15.4.69.202.in-addr.arpa", &geoip),
+                Some(DomainVerdict::Direct)
+            );
+            assert_eq!(
+                classify_reverse_ptr("44.49.101.180.in-addr.arpa.", &geoip),
+                Some(DomainVerdict::Direct)
+            );
+            assert_eq!(
+                classify_reverse_ptr("128.31.168.192.in-addr.arpa", &geoip),
+                Some(DomainVerdict::Direct)
+            );
+            assert_eq!(
+                classify_reverse_ptr("8.8.8.8.in-addr.arpa", &geoip),
+                Some(DomainVerdict::Overseas)
+            );
+            assert_eq!(
+                classify_reverse_ptr("1.0.0.0.0.0.0.0.ip6.arpa", &geoip),
+                Some(DomainVerdict::Direct)
+            );
+            assert_eq!(classify_reverse_ptr("api.io.mi.com", &geoip), None);
         });
         let _ = std::fs::remove_dir_all(&dir);
     }

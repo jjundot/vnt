@@ -91,6 +91,17 @@ pub fn reserved_non_routable_cidrs() -> [Ipv4Net; 5] {
     ]
 }
 
+/// Private / carrier-grade NAT IPv4 ranges that should stay direct unless
+/// explicitly forced into the VNT tunnel (e.g. virtual overlay or inbound subnets).
+pub fn private_non_routable_cidrs() -> [Ipv4Net; 4] {
+    [
+        Ipv4Net::new_assert(Ipv4Addr::new(10, 0, 0, 0), 8),
+        Ipv4Net::new_assert(Ipv4Addr::new(100, 64, 0, 0), 10),
+        Ipv4Net::new_assert(Ipv4Addr::new(172, 16, 0, 0), 12),
+        Ipv4Net::new_assert(Ipv4Addr::new(192, 168, 0, 0), 16),
+    ]
+}
+
 #[inline]
 pub fn cidr_to_range(net: Ipv4Net) -> Ipv4Range {
     let net = net.trunc();

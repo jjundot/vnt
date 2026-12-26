@@ -76,6 +76,7 @@ impl AndroidRoutePlan {
             .chain(tun_dns_ip.map(|ip| Ipv4Net::new_assert(ip, 32)));
         let direct = cidr_set::reserved_non_routable_cidrs()
             .into_iter()
+            .chain(cidr_set::private_non_routable_cidrs())
             .chain(local.iter().copied())
             .chain(config.direct_route.iter().filter_map(|r| match r {
                 DirectRouteRule::Cidr(net) => Some(*net),
@@ -270,9 +271,23 @@ mod tests {
         assert!(!full_plan.split_dns);
         assert_eq!(full_plan.tun_dns_ip, None);
         assert!(full_plan.block_ipv6);
-        for address in ["223.5.5.5", "1.8.0.1", "192.168.8.1", "9.9.9.9"] {
+        for address in [
+            "223.5.5.5",
+            "1.8.0.1",
+            "192.168.8.1",
+            "192.168.31.128",
+            "192.168.1.62",
+            "10.99.0.1",
+            "172.16.5.5",
+            "100.64.1.1",
+            "9.9.9.9",
+        ] {
             assert!(!includes(&plan.vpn, address), "{address}");
         }
+        for address in ["192.168.31.128", "10.99.0.1", "172.16.5.5", "100.64.1.1"] {
+            assert!(!includes(&full_plan.vpn, address), "full {address}");
+        }
+        assert!(includes(&full_plan.vpn, "10.26.0.2"));
     }
 
     #[test]
