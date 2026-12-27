@@ -291,6 +291,7 @@ pub fn encode_nat_info(nat_info: &rustp2p_core::nat::NatInfo) -> proto::NatInfo 
             .collect(),
         local_tcp_port: nat_info.local_tcp_port.into(),
         public_tcp_port: nat_info.public_tcp_port.into(),
+        ipv6_tcp_punch_port: nat_info.ipv6_tcp_punch_port.into(),
     }
 }
 pub fn decode_nat_info(msg: proto::NatInfo) -> anyhow::Result<rustp2p_core::nat::NatInfo> {
@@ -330,6 +331,7 @@ pub fn decode_nat_info(msg: proto::NatInfo) -> anyhow::Result<rustp2p_core::nat:
         local_udp_ports: local_udp_ports?,
         local_tcp_port: validate_port(msg.local_tcp_port)?,
         public_tcp_port: validate_port(msg.public_tcp_port)?,
+        ipv6_tcp_punch_port: validate_port(msg.ipv6_tcp_punch_port)?,
         stun_mapped_ports: vec![],
     })
 }
@@ -501,6 +503,26 @@ mod tests {
         assert!(!network_code_hash_matches("mesh-a", &hash[..8]));
     }
 
+    #[test]
+    fn ipv6_tcp_punch_port_round_trip_and_legacy_fallback() {
+        let mut nat = rustp2p_core::nat::NatInfo {
+            local_tcp_port: 4000,
+            ipv6_tcp_punch_port: 5000,
+            ..Default::default()
+        };
+        for expected in [5000, 4000] {
+            let bytes = encode_nat_info(&nat).encode_to_vec();
+            let msg = proto::NatInfo::decode(bytes.as_slice()).unwrap();
+            let peer = decode_nat_info(msg).unwrap();
+            assert_eq!(peer.ipv6_tcp_port(), expected);
+            assert_eq!(peer.local_tcp_port, 4000);
+            nat.ipv6_tcp_punch_port = 0;
+        }
+        let mut invalid = encode_nat_info(&nat);
+        invalid.ipv6_tcp_punch_port = 65536;
+        assert!(decode_nat_info(invalid).is_err());
+    }
+
     fn encoded_punch_info(punch_model: u32) -> Vec<u8> {
         proto::PunchInfo {
             nat_info: Some(proto::NatInfo {
@@ -513,6 +535,7 @@ mod tests {
                 local_udp_ports: Vec::new(),
                 local_tcp_port: 0,
                 public_tcp_port: 0,
+                ipv6_tcp_punch_port: 0,
             }),
             punch_model,
         }

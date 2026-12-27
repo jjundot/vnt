@@ -421,10 +421,8 @@ impl P2pInboundHandler {
             return Ok(());
         }
 
-        if msg_type == MsgType::NodeAnnouncement && packet.ttl() >= 1 {
-            self.basic_outbound
-                .flood_direct_p2p(&encrypted, Some(&route_key));
-        }
+        self.basic_outbound
+            .relay_announcement(&encrypted, Some(&route_key));
         Ok(())
     }
 

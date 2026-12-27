@@ -24,6 +24,7 @@
 //! #   local_tcp_port: 0,
 //! #   public_tcp_port: 0,
 //! #   stun_mapped_ports: vec![],
+//! #   ipv6_tcp_punch_port: 0,
 //! };
 //!
 //! if nat_info.nat_type.is_cone() {
@@ -121,6 +122,14 @@ pub struct NatInfo {
     /// port when the relay-observed port is in a completely different range.
     #[serde(default)]
     pub stun_mapped_ports: Vec<u16>,
+    /// Dedicated local port used for IPv6 TCP simultaneous open.
+    ///
+    /// Zero means outbound IPv6 TCP punches reuse `local_tcp_port`. Hosts
+    /// that cannot bind an outbound socket to the listening port (kernels
+    /// without `SO_REUSEPORT`, e.g. Linux < 3.9) reserve a separate port and
+    /// advertise it here so both peers still agree on one four-tuple.
+    #[serde(default)]
+    pub ipv6_tcp_punch_port: u16,
 }
 
 impl Default for NatInfo {
@@ -139,6 +148,7 @@ impl Default for NatInfo {
             local_tcp_port: 0,
             public_tcp_port: 0,
             stun_mapped_ports: Vec::new(),
+            ipv6_tcp_punch_port: 0,
         }
     }
 }
@@ -175,9 +185,20 @@ impl NatInfo {
         }
         vec![]
     }
+    /// IPv6 TCP endpoint used for simultaneous open punching.
     pub fn ipv6_tcp_addr(&self) -> Option<SocketAddr> {
+        let port = self.ipv6_tcp_port();
         self.ipv6
-            .map(|ipv6| SocketAddrV6::new(ipv6, self.local_tcp_port, 0, 0).into())
+            .map(|ipv6| SocketAddrV6::new(ipv6, port, 0, 0).into())
+    }
+    /// Local port the peer uses for IPv6 TCP punching: the dedicated punch
+    /// port when advertised, otherwise the TCP listener port.
+    pub fn ipv6_tcp_port(&self) -> u16 {
+        if self.ipv6_tcp_punch_port != 0 {
+            self.ipv6_tcp_punch_port
+        } else {
+            self.local_tcp_port
+        }
     }
     pub fn public_ipv4_addr(&self) -> Vec<SocketAddr> {
         if self.public_ips.is_empty() || self.public_udp_ports.is_empty() {

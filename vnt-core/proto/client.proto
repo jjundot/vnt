@@ -55,6 +55,8 @@ message NatInfo {
   uint32 local_tcp_port = 8;
 
   uint32 public_tcp_port = 9;
+  // Zero falls back to local_tcp_port for older peers.
+  uint32 ipv6_tcp_punch_port = 10;
 }
 
 message PunchInfo{

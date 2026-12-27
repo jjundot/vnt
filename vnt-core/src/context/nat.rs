@@ -18,7 +18,8 @@ pub(crate) fn nat_identity_changed(a: &NatInfo, b: &NatInfo) -> bool {
         || a.local_ipv4s != b.local_ipv4s
         || a.ipv6 != b.ipv6
         || a.local_udp_ports != b.local_udp_ports
-        || a.local_tcp_port != b.local_tcp_port;
+        || a.local_tcp_port != b.local_tcp_port
+        || a.ipv6_tcp_punch_port != b.ipv6_tcp_punch_port;
     let mapping_changed = a.public_udp_ports != b.public_udp_ports
         || a.public_tcp_port != b.public_tcp_port
         || a.mapping_tcp_addr != b.mapping_tcp_addr
@@ -259,6 +260,7 @@ impl MyNatInfo {
             info.local_ipv4s = local.local_ipv4s;
             info.local_udp_ports = local.local_udp_ports;
             info.local_tcp_port = local.local_tcp_port;
+            info.ipv6_tcp_punch_port = local.ipv6_tcp_punch_port;
             nat_identity_changed(&old, info)
         };
         if changed {
@@ -291,6 +293,7 @@ impl MyNatInfo {
         info.ipv6 = Some(ip);
         info.local_udp_ports = listeners.local_udp_ports;
         info.local_tcp_port = listeners.local_tcp_port;
+        info.ipv6_tcp_punch_port = listeners.ipv6_tcp_punch_port;
         true
     }
 
@@ -677,6 +680,7 @@ mod tests {
             local_udp_ports: vec![],
             local_tcp_port: 0,
             public_tcp_port: 0,
+            ipv6_tcp_punch_port: 0,
             stun_mapped_ports: vec![],
         }
     }
@@ -780,9 +784,11 @@ mod tests {
             local_ipv4s: vec![wifi],
             local_udp_ports: vec![49152],
             local_tcp_port: 49153,
+            ipv6_tcp_punch_port: 49154,
             ..Default::default()
         };
         nat.update_local_ipv4(local.clone());
+        assert_eq!(nat.get().unwrap().ipv6_tcp_punch_port, 49154);
         assert_eq!(
             nat.get().unwrap().local_ipv4_addrs(),
             vec![SocketAddr::from((wifi, 49152))]

@@ -286,8 +286,69 @@ pub(crate) fn create_tcp0(
     tokio::net::TcpStream::from_std(socket.into())
 }
 
+fn new_reusable_tcp_socket(
+    addr: SocketAddr,
+    default_interface: Option<&LocalInterface>,
+) -> io::Result<socket2::Socket> {
+    let v4 = addr.is_ipv4();
+    let domain = if v4 {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(Protocol::TCP))?;
+    if let Some(interface) = default_interface {
+        socket.set_ip_unicast_if(interface, !v4)?;
+    }
+    _ = socket.set_reuse_address(true);
+    #[cfg(unix)]
+    {
+        _ = socket.set_reuse_port(true);
+    }
+    if !v4 {
+        socket.set_only_v6(true)?;
+    }
+    Ok(socket)
+}
+
+/// Reports whether an outbound TCP socket can bind to the address of an
+/// existing listener, which TCP simultaneous open relies on.
+///
+/// Linux only permits this through `SO_REUSEPORT` (3.9+); older kernels,
+/// such as the 3.4 kernels still shipped by many router firmwares, return
+/// `EADDRINUSE`. Errors other than an address conflict are treated as
+/// reusable so callers keep the default behaviour.
+pub(crate) fn tcp_listener_port_reusable(
+    listener_addr: SocketAddr,
+    default_interface: Option<&LocalInterface>,
+) -> bool {
+    let probe = new_reusable_tcp_socket(listener_addr, default_interface)
+        .and_then(|socket| socket.bind(&listener_addr.into()));
+    !matches!(
+        probe,
+        Err(ref e) if matches!(
+            e.kind(),
+            io::ErrorKind::AddrInUse | io::ErrorKind::AddrNotAvailable
+        )
+    )
+}
+
+/// Reserves a dedicated, non-listening TCP port for simultaneous open.
+///
+/// The returned socket only holds the port. Because it never listens and has
+/// `SO_REUSEADDR` set, every punch socket can bind the same port even on
+/// kernels without `SO_REUSEPORT`.
+pub(crate) fn reserve_tcp_punch_port(
+    addr: SocketAddr,
+    default_interface: Option<&LocalInterface>,
+) -> io::Result<socket2::Socket> {
+    let socket = new_reusable_tcp_socket(addr, default_interface)?;
+    socket.bind(&addr.into())?;
+    Ok(socket)
+}
 #[cfg(test)]
 mod tests {
+    use super::{reserve_tcp_punch_port, tcp_listener_port_reusable};
     use super::{bind_tcp_listener, configure_accepted_tcp_stream, create_tcp0};
     #[cfg(any(target_os = "linux", target_os = "android"))]
     use super::{bind_udp, LocalInterface};
@@ -366,6 +427,42 @@ mod tests {
 
         assert_eq!(stream.local_addr().unwrap().port(), local_port);
         assert_eq!(peer_addr.port(), local_port);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn listener_without_reuse_port_is_not_reusable_for_punching() {
+        // A listener without SO_REUSEPORT mirrors kernels older than 3.9,
+        // where outbound sockets cannot bind the listening port.
+        let listener = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .unwrap();
+        listener.set_reuse_address(true).unwrap();
+        listener
+            .bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
+            .unwrap();
+        listener.listen(8).unwrap();
+        let addr = listener.local_addr().unwrap().as_socket().unwrap();
+        assert!(!tcp_listener_port_reusable(addr, None));
+
+        let reusable = bind_tcp_listener("127.0.0.1:0".parse().unwrap(), false, None).unwrap();
+        assert!(tcp_listener_port_reusable(
+            reusable.local_addr().unwrap(),
+            None
+        ));
+    }
+
+    #[test]
+    fn reserved_punch_port_can_be_bound_repeatedly() {
+        let reserved = reserve_tcp_punch_port("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let addr = reserved.local_addr().unwrap().as_socket().unwrap();
+        let first = super::new_reusable_tcp_socket(addr, None).unwrap();
+        first.bind(&addr.into()).unwrap();
+        let second = super::new_reusable_tcp_socket(addr, None).unwrap();
+        second.bind(&addr.into()).unwrap();
     }
 
     #[tokio::test]

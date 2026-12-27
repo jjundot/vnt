@@ -269,6 +269,14 @@ impl BasicOutbound {
         self.server_outbound.exists_data_route(dest)
     }
 
+    /// Peers learn a return route through us from each forwarded announcement.
+    /// Local announcements go directly to flood_direct_p2p regardless of policy.
+    pub fn relay_announcement(&self, packet: &NetPacket<Bytes>, ingress: Option<&RouteKey>) {
+        if should_relay_announcement(self.policy.load().allow_client_relay, packet.ttl()) {
+            self.flood_direct_p2p(packet, ingress);
+        }
+    }
+
     /// Floods an already encrypted graph-control packet over all direct
     /// tunnels. The ingress tunnel is excluded to prevent immediate
     /// reflection; sequence based deduplication handles graph cycles.
@@ -895,9 +903,20 @@ fn plan_p2p_tasks(
     tasks
 }
 
+fn should_relay_announcement(allow_client_relay: bool, ttl: u8) -> bool {
+    allow_client_relay && ttl > 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn announcement_forwarding_requires_relay_permission_and_remaining_ttl() {
+        assert!(!should_relay_announcement(false, 4));
+        assert!(!should_relay_announcement(true, 0));
+        assert!(should_relay_announcement(true, 1));
+    }
 
     fn route(metric: u8, rtt: u32, loss: u16) -> Route {
         Route::from_with_loss(RouteKey::default(), metric, rtt, loss)

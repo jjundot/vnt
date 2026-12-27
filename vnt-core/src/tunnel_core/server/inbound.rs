@@ -354,9 +354,7 @@ impl ServerTurnInboundHandler {
             {
                 return Ok(());
             }
-            if raw.ttl() >= 1 {
-                self.basic_outbound.flood_direct_p2p(&raw, None);
-            }
+            self.basic_outbound.relay_announcement(&raw, None);
         }
         self.process_plain_packet(network_addr, transport_client, net_packet)
             .await

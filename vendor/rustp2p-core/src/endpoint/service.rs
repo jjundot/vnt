@@ -40,6 +40,7 @@ pub struct TunnelIncoming {
     local_udp_ipv6_addr: Option<SocketAddr>,
     local_tcp_addr: Option<SocketAddr>,
     local_tcp_ipv6_addr: Option<SocketAddr>,
+    tcp_ipv6_punch: Option<crate::punch::TcpPunchPort>,
 }
 
 impl TunnelIncoming {
@@ -84,6 +85,12 @@ impl TunnelIncoming {
 
         let local_tcp_addr = tcp_v4.as_ref().and_then(|l| l.local_addr().ok());
         let local_tcp_ipv6_addr = tcp_v6.as_ref().and_then(|l| l.local_addr().ok());
+        let tcp_ipv6_punch = local_tcp_ipv6_addr.and_then(|addr| {
+            crate::punch::TcpPunchPort::reserve_if_needed(
+                addr,
+                config.default_interface.as_ref(),
+            )
+        });
 
         let incoming = Self {
             pool,
@@ -92,6 +99,7 @@ impl TunnelIncoming {
             local_udp_ipv6_addr,
             local_tcp_addr,
             local_tcp_ipv6_addr,
+            tcp_ipv6_punch,
         };
 
         for tcp_listener in [tcp_v4, tcp_v6].into_iter().flatten() {
@@ -132,6 +140,7 @@ impl TunnelIncoming {
                 .or(self.local_tcp_ipv6_addr)
                 .map(|a| a.port())
                 .unwrap_or(0),
+            self.tcp_ipv6_punch.clone(),
         )
     }
 
@@ -158,6 +167,12 @@ impl TunnelIncoming {
     /// The local IPv6 TCP listener address, if IPv6 TCP handling is enabled.
     pub fn local_tcp_ipv6_addr(&self) -> Option<SocketAddr> {
         self.local_tcp_ipv6_addr
+    }
+
+    /// Dedicated IPv6 TCP simultaneous-open port, reserved only when the
+    /// platform cannot bind outbound sockets to the IPv6 listener port.
+    pub fn local_tcp_ipv6_punch_port(&self) -> Option<u16> {
+        self.tcp_ipv6_punch.as_ref().map(|p| p.port())
     }
 }
 

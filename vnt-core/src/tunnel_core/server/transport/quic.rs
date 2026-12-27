@@ -164,16 +164,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quic_discovery_respects_payload_limits_on_both_families() {
+    async fn quic_discovery_respects_ipv4_payload_limits() {
+        check_discovery(
+            "127.0.0.1:0",
+            &[
+                1300,
+                quic_payload_limit(1492, false).unwrap(),
+                quic_payload_limit(1228, false).unwrap(),
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn quic_discovery_respects_ipv6_payload_limits() {
+        let addr = "[::1]:0";
+        // Some hosts allow binding ::1 but deny outgoing IPv6 UDP. Check
+        // before starting Quinn so a real handshake timeout still fails.
+        let sender = std::net::UdpSocket::bind(addr).unwrap();
+        let receiver = std::net::UdpSocket::bind(addr).unwrap();
+        match sender.send_to(&[0], receiver.local_addr().unwrap()) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                eprintln!("Skipping IPv6 QUIC discovery: UDP to ::1 denied: {e}");
+                return;
+            }
+            result => assert_eq!(result.unwrap(), 1),
+        }
+        check_discovery(addr, &[1300, quic_payload_limit(1492, true).unwrap()]).await;
+    }
+
+    async fn check_discovery(addr: &str, limits: &[u16]) {
         use std::time::Duration;
 
-        for (addr, limit) in [
-            ("127.0.0.1:0", 1300),
-            ("[::1]:0", 1300),
-            ("127.0.0.1:0", quic_payload_limit(1492, false).unwrap()),
-            ("[::1]:0", quic_payload_limit(1492, true).unwrap()),
-            ("127.0.0.1:0", quic_payload_limit(1228, false).unwrap()),
-        ] {
+        for &limit in limits {
             let (cert, key) = crate::tls::cert::generate_deterministic_cert("mtu-test").unwrap();
             let server_config = quinn::ServerConfig::with_single_cert(vec![cert], key).unwrap();
             let server = Endpoint::server(server_config, addr.parse().unwrap()).unwrap();
@@ -196,7 +219,9 @@ mod tests {
                 )
             })
             .await
-            .unwrap();
+            .unwrap_or_else(|_| {
+                panic!("QUIC handshake timed out on {addr} with payload limit {limit}")
+            });
             let connection = connection.unwrap();
             let accepted = accepted.unwrap();
             tokio::time::timeout(Duration::from_secs(5), async {

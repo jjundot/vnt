@@ -75,7 +75,69 @@ struct NatQueryConfig {
     bind_ipv6: Option<Ipv6Addr>,
     enable_ipv6: bool,
     local_tcp_port: u16,
+    tcp_ipv6_punch: Option<TcpPunchPort>,
     max_assistant_sockets: usize,
+}
+
+/// A reserved local port used as the source port of IPv6 TCP simultaneous
+/// open attempts when the TCP listener port cannot be shared.
+#[derive(Clone)]
+pub struct TcpPunchPort {
+    port: u16,
+    // Holds the port for the lifetime of the endpoint; never listens.
+    _reservation: Arc<socket2::Socket>,
+}
+
+impl TcpPunchPort {
+    /// Reserves a dedicated punch port when outbound sockets cannot bind
+    /// to `listener_addr` (e.g. Linux kernels without `SO_REUSEPORT`).
+    pub(crate) fn reserve_if_needed(
+        listener_addr: SocketAddr,
+        default_interface: Option<&crate::socket::LocalInterface>,
+    ) -> Option<Self> {
+        if crate::socket::tcp_listener_port_reusable(listener_addr, default_interface) {
+            return None;
+        }
+        let mut addr = listener_addr;
+        addr.set_port(0);
+        match Self::reserve(addr, default_interface) {
+            Ok(reserved) => {
+                log::info!(
+                    "TCP listener port {} cannot be reused for outbound punching, \
+                     using dedicated punch port {}",
+                    listener_addr.port(),
+                    reserved.port
+                );
+                Some(reserved)
+            }
+            Err(e) => {
+                log::warn!("reserve TCP punch port failed: {e}");
+                None
+            }
+        }
+    }
+
+    /// Unconditionally reserves a dedicated punch port at `addr`.
+    pub(crate) fn reserve(
+        addr: SocketAddr,
+        default_interface: Option<&crate::socket::LocalInterface>,
+    ) -> io::Result<Self> {
+        let socket = crate::socket::reserve_tcp_punch_port(addr, default_interface)?;
+        let port = socket
+            .local_addr()?
+            .as_socket()
+            .map(|a| a.port())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "invalid punch port"))?;
+        Ok(Self {
+            port,
+            _reservation: Arc::new(socket),
+        })
+    }
+
+    /// The reserved local port.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
 }
 
 /// Upper bound for the per-peer punch bookkeeping maps (`punch_stats` and
@@ -111,6 +173,7 @@ impl Puncher {
         pool: Arc<SocketPool>,
         config: &crate::endpoint::Config,
         local_tcp_port: u16,
+        tcp_ipv6_punch: Option<TcpPunchPort>,
     ) -> Puncher {
         let mut shuffled_ports: Vec<u16> = (1..=65535).collect();
         shuffled_ports.shuffle(&mut rand::rng());
@@ -128,6 +191,7 @@ impl Puncher {
                 bind_ipv6: config.bind_ipv6,
                 enable_ipv6: config.enable_ipv6,
                 local_tcp_port,
+                tcp_ipv6_punch,
                 max_assistant_sockets: config.max_assistant_sockets,
             }),
         }
@@ -210,6 +274,7 @@ impl Puncher {
                 .filter_map(|socket| socket.local_addr().ok().map(|addr| addr.port()))
                 .collect(),
             local_tcp_port: self.nat_config.local_tcp_port,
+            ipv6_tcp_punch_port: self.ipv6_tcp_punch_port(),
             ..Default::default()
         }
     }
@@ -294,6 +359,7 @@ impl Puncher {
             local_tcp_port: self.nat_config.local_tcp_port,
             public_tcp_port: 0,
             stun_mapped_ports: Vec::new(),
+            ipv6_tcp_punch_port: self.ipv6_tcp_punch_port(),
         })
     }
 
@@ -487,7 +553,7 @@ impl Puncher {
         ttl: Option<u8>,
         timeout: Duration,
     ) {
-        let local_port = self.nat_config.local_tcp_port;
+        let local_port = self.tcp_punch_local_port(addr);
         let deadline = tokio::time::Instant::now() + timeout;
         match tokio::time::timeout_at(deadline, async {
             let stream = self
@@ -564,6 +630,23 @@ impl Puncher {
             }
         }
         unreachable!("loop returns on final attempt")
+    }
+
+    /// Dedicated IPv6 TCP punch port, or zero when the listener port is used.
+    pub fn ipv6_tcp_punch_port(&self) -> u16 {
+        self.nat_config
+            .tcp_ipv6_punch
+            .as_ref()
+            .map_or(0, TcpPunchPort::port)
+    }
+
+    /// Source port for an outbound simultaneous-open attempt to `remote`.
+    /// It must equal the port advertised for that address family.
+    fn tcp_punch_local_port(&self, remote: SocketAddr) -> u16 {
+        match self.ipv6_tcp_punch_port() {
+            port if port != 0 && remote.is_ipv6() => port,
+            _ => self.nat_config.local_tcp_port,
+        }
     }
 
     fn tcp_bind_addr(&self, remote: SocketAddr, port: u16) -> io::Result<SocketAddr> {
