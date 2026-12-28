@@ -5,7 +5,7 @@
 - 使用现有 Web 管理令牌。该令牌可以触发程序替换，请只通过可信网络或 HTTPS 访问管理界面。
 - 服务账号需要对程序目录有写入和执行权限。保持配置文件、启动参数及工作目录有效。只读挂载、容器镜像、包管理器管理的安装请使用原部署方式。Unix 保留普通权限位，不迁移文件级 capabilities 或 ACL。通过文件授权访问 TUN 的设备应先改用服务级权限配置。
 - Desktop 管理的子进程及 Windows 服务不自行替换宿主，保留原来的手动下载入口。各平台需要 Release 中存在相应的 ZIP 和 Web 二进制文件。Linux x86_64、ARM64 的 GNU 构建使用对应的官方 musl 包。
-- 查询版本、获取发布清单（`release-manifest.json`）和下载 ZIP 均直接通过代理镜像（gh-proxy.com、ghproxy.net、ghfile.geekertao.top）依次访问并在必要时回退直连 GitHub Release 下载通道，不调用 `api.github.com`，避免未认证 API 的每小时限流 403。下载后按清单校验目标文件大小和 SHA256。版本号按 `(major, minor, patch, build)` 比较，其中 `build` 来自 CI 构建号（`VNT_BUILD_NUMBER`），因此同一 tag 重新构建发布后也支持在线自更新。
+- 查询版本、获取发布清单（`release-manifest.json`）和下载 ZIP 均直接通过代理镜像（gh.yc.dotx.online、v6.gh-proxy.com、gh-proxy.com、edgeone.gh-proxy.com、ghproxy.net）依次访问并在必要时回退直连 GitHub Release 下载通道，不调用 `api.github.com`，避免未认证 API 的每小时限流 403。下载后按清单校验目标文件大小和 SHA256。版本号按 `(major, minor, patch, build)` 比较，其中 `build` 来自 CI 构建号（`VNT_BUILD_NUMBER`），因此同一 tag 重新构建发布后也支持在线自更新。
 
 ## 安全重启
 

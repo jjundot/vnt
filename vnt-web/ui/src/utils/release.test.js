@@ -8,7 +8,14 @@ test("mirror order, GitHub last", async () => {
     attempts.push(prefix);
     if (prefix) throw Error("offline");
   }, () => {});
-  assert.deepEqual(attempts, ["https://gh-proxy.com/", "https://ghproxy.net/", "https://ghfile.geekertao.top/", ""]);
+  assert.deepEqual(attempts, [
+    "https://gh.yc.dotx.online/",
+    "https://v6.gh-proxy.com/",
+    "https://gh-proxy.com/",
+    "https://edgeone.gh-proxy.com/",
+    "https://ghproxy.net/",
+    "",
+  ]);
 });
 
 test("skip same-size corrupt response and stop on matching digest", async t => {

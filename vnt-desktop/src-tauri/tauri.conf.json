@@ -25,7 +25,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: data:; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:* https://gh-proxy.com https://ghproxy.net https://ghfile.geekertao.top https://gh.dpik.top https://github.com https://release-assets.githubusercontent.com https://objects.githubusercontent.com"
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: data:; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:* https://gh.yc.dotx.online https://v6.gh-proxy.com https://gh-proxy.com https://edgeone.gh-proxy.com https://ghproxy.net https://gh.dpik.top https://github.com https://release-assets.githubusercontent.com https://objects.githubusercontent.com"
     }
   },
   "bundle": {

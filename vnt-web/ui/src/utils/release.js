@@ -1,4 +1,11 @@
-export const sources = ["https://gh-proxy.com/", "https://ghproxy.net/", "https://ghfile.geekertao.top/", ""];
+export const sources = [
+  "https://gh.yc.dotx.online/",
+  "https://v6.gh-proxy.com/",
+  "https://gh-proxy.com/",
+  "https://edgeone.gh-proxy.com/",
+  "https://ghproxy.net/",
+  "",
+];
 
 export async function withMirrors(action, progress) {
   for (const [i, prefix] of sources.entries()) {

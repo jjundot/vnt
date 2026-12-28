@@ -15,9 +15,11 @@ use tokio::io::AsyncWriteExt;
 mod trial;
 pub use trial::{heartbeat, inherited_token, supervise};
 const MIRRORS: &[&str] = &[
+    "https://gh.yc.dotx.online/",
+    "https://v6.gh-proxy.com/",
     "https://gh-proxy.com/",
+    "https://edgeone.gh-proxy.com/",
     "https://ghproxy.net/",
-    "https://ghfile.geekertao.top/",
     "",
 ];
 const RELEASES_URL: &str = "https://github.com/jjundot/vnt/releases";
@@ -136,10 +138,12 @@ fn client() -> Result<reqwest::Client> {
                         "github.com"
                             | "release-assets.githubusercontent.com"
                             | "objects.githubusercontent.com"
+                            | "gh.yc.dotx.online"
                             | "gh.dpik.top"
+                            | "v6.gh-proxy.com"
                             | "gh-proxy.com"
+                            | "edgeone.gh-proxy.com"
                             | "ghproxy.net"
-                            | "ghfile.geekertao.top"
                     )
                 )
             {
