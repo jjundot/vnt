@@ -1286,6 +1286,8 @@ pub fn generate_access_token() -> String {
 #[serde(deny_unknown_fields)]
 struct UpdateRequest {
     tag: String,
+    #[serde(default)]
+    build: u64,
 }
 
 async fn update_check() -> Json<ApiResponse<String>> {
@@ -1325,7 +1327,7 @@ async fn update_start(
     Json(req): Json<UpdateRequest>,
 ) -> Json<ApiResponse<()>> {
     let active = running_networks(&state);
-    Json(match vnt_core::updater::start(req.tag, active) {
+    Json(match vnt_core::updater::start(req.tag, req.build, active) {
         Ok(()) => ApiResponse::success(()),
         Err(err) => ApiResponse::error(err.to_string()),
     })

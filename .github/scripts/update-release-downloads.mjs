@@ -54,7 +54,9 @@ const DOWNLOADS = [
   })),
 ];
 
-export function buildReleaseManifest({ tag, assets }) {
+export function buildReleaseManifest({ tag, build = 0, assets }) {
+  const buildNumber =
+    Number.isSafeInteger(Number(build)) && Number(build) > 0 ? Number(build) : 0;
   const entries = (assets || [])
     .filter(
       (asset) =>
@@ -71,6 +73,7 @@ export function buildReleaseManifest({ tag, assets }) {
 
   return {
     tag_name: tag,
+    build: buildNumber,
     assets: entries,
   };
 }
@@ -136,7 +139,8 @@ function main() {
     ),
   );
 
-  const manifest = buildReleaseManifest({ tag, assets: release.assets || [] });
+  const build = Number(process.env.VNT_BUILD_NUMBER || process.env.GITHUB_RUN_NUMBER || 0);
+  const manifest = buildReleaseManifest({ tag, build, assets: release.assets || [] });
   if (manifest.assets.length > 0) {
     const manifestFile = join(
       process.env.RUNNER_TEMP || tmpdir(),

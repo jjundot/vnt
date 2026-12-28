@@ -10,6 +10,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  VNT_BUILD_NUMBER: ${{ github.run_number }}
 
 defaults:
   run:
@@ -121,9 +122,10 @@ jobs:
         if: ${{ endsWith(matrix.TARGET, 'freebsd') }}
         env:
           TARGET: ${{ matrix.TARGET }}
+          VNT_BUILD_NUMBER: ${{ github.run_number }}
         with:
           operating_system: freebsd
-          environment_variables: TARGET
+          environment_variables: TARGET VNT_BUILD_NUMBER
           architecture: x86-64
           version: ${{ matrix.BSD_VERSION }}
           shell: bash

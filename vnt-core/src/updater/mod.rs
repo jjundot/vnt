@@ -23,6 +23,7 @@ const MIRRORS: &[&str] = &[
 const RELEASES_URL: &str = "https://github.com/jjundot/vnt/releases";
 const MANIFEST_NAME: &str = "release-manifest.json";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const BUILD_NUMBER_STR: &str = env!("VNT_BUILD_NUMBER");
 const WORK: &str = "VNT_UPDATE_WORK";
 const LIMIT: u64 = 128 << 20;
 static MINI: OnceLock<bool> = OnceLock::new();
@@ -32,6 +33,7 @@ static SWITCH: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify
 static STATE: LazyLock<Mutex<Status>> = LazyLock::new(|| {
     Mutex::new(Status {
         current: VERSION,
+        build: current_build(),
         target: target(),
         mini: *MINI.get().unwrap_or(&false),
         phase: std::env::var("VNT_UPDATE_RESULT").unwrap_or_else(|_| "idle".into()),
@@ -39,9 +41,14 @@ static STATE: LazyLock<Mutex<Status>> = LazyLock::new(|| {
     })
 });
 
+pub(super) fn current_build() -> u64 {
+    BUILD_NUMBER_STR.parse().unwrap_or(0)
+}
+
 #[derive(Clone, Serialize)]
 pub struct Status {
     current: &'static str,
+    build: u64,
     target: &'static str,
     mini: bool,
     phase: String,
@@ -88,9 +95,26 @@ fn version(tag: &str) -> Result<[u32; 3]> {
     Ok(values)
 }
 
+fn is_newer_than(
+    target_tag: &str,
+    target_build: u64,
+    current_ver: &str,
+    current_build: u64,
+) -> Result<bool> {
+    let target_ver = version(target_tag.strip_prefix('v').context("版本无效")?)?;
+    let current_ver = version(current_ver)?;
+    Ok((target_ver, target_build) > (current_ver, current_build))
+}
+
+fn is_newer(target_tag: &str, target_build: u64) -> Result<bool> {
+    is_newer_than(target_tag, target_build, VERSION, current_build())
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Release {
     pub tag_name: String,
+    #[serde(default)]
+    pub build: u64,
     pub assets: Vec<Asset>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -144,14 +168,21 @@ fn parse_manifest(bytes: &[u8], expected_tag: Option<&str>) -> Result<Release> {
     ensure!(!release.assets.is_empty(), "发布清单未包含安装包");
     Ok(release)
 }
+fn cache_bust() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 async fn fetch_manifest(
     c: &reqwest::Client,
     prefix: &str,
     tag: Option<&str>,
 ) -> Result<Release> {
+    let ts = cache_bust();
     let url = match tag {
-        Some(tag) => format!("{prefix}{RELEASES_URL}/download/{tag}/{MANIFEST_NAME}"),
-        None => format!("{prefix}{RELEASES_URL}/latest/download/{MANIFEST_NAME}"),
+        Some(tag) => format!("{prefix}{RELEASES_URL}/download/{tag}/{MANIFEST_NAME}?t={ts}"),
+        None => format!("{prefix}{RELEASES_URL}/latest/download/{MANIFEST_NAME}?t={ts}"),
     };
     let mut res = c
         .get(url)
@@ -233,16 +264,29 @@ fn extract(dir: &Path, mini: bool) -> Result<()> {
     file.persist(dir.join("candidate.exe"))?;
     Ok(())
 }
-async fn prepare(tag: String, mini: bool, active: Vec<String>) -> Result<()> {
+async fn prepare(
+    tag: String,
+    expected_build: u64,
+    mini: bool,
+    active: Vec<String>,
+) -> Result<()> {
     let c = client()?;
     let mut manifest_res = None;
     for prefix in MIRRORS {
-        if let Ok(r) = fetch_manifest(&c, prefix, Some(&tag)).await {
+        if let Ok(r) = fetch_manifest(&c, prefix, Some(&tag)).await
+            && (expected_build == 0 || r.build >= expected_build)
+            && is_newer(&r.tag_name, r.build).unwrap_or(false)
+        {
             manifest_res = Some(r);
             break;
         }
     }
-    let r = manifest_res.context("无法获取该版本的发布清单，已取消升级")?;
+    let r = manifest_res.context("无法获取更新后的版本清单，已取消升级")?;
+    ensure!(
+        is_newer(&r.tag_name, r.build)?,
+        "只能升级到更高版本或更高构建号"
+    );
+    let target_build = r.build;
     let name = format!("vnt2-{}-{tag}.zip", target());
     let asset = r
         .assets
@@ -264,7 +308,11 @@ async fn prepare(tag: String, mini: bool, active: Vec<String>) -> Result<()> {
     let archive = dir.join("package.zip");
     for (i, prefix) in MIRRORS.iter().enumerate() {
         report("downloading", format!("正在连接线路 {}", i + 1));
-        let url = format!("{prefix}{RELEASES_URL}/download/{tag}/{name}");
+        let url = if target_build > 0 {
+            format!("{prefix}{RELEASES_URL}/download/{tag}/{name}?b={target_build}")
+        } else {
+            format!("{prefix}{RELEASES_URL}/download/{tag}/{name}")
+        };
         if download(&c, url, asset.size, digest, &archive)
             .await
             .is_ok()
@@ -273,20 +321,17 @@ async fn prepare(tag: String, mini: bool, active: Vec<String>) -> Result<()> {
             let path = dir.clone();
             tokio::task::spawn_blocking(move || extract(&path, mini)).await??;
             fs::remove_file(archive)?;
-            return perform_restart(dir, active, Some(&tag[1..])).await;
+            return perform_restart(dir, active, Some((&tag[1..], target_build))).await;
         }
     }
     bail!("全部下载线路失败或摘要不匹配")
 }
-pub fn start(tag: String, active: Vec<String>) -> Result<()> {
+pub fn start(tag: String, build: u64, active: Vec<String>) -> Result<()> {
     let mini = *MINI.get().context("当前运行模式不支持自更新")?;
-    ensure!(
-        version(tag.strip_prefix('v').context("版本无效")?)? > version(VERSION)?,
-        "只能升级到更高版本"
-    );
+    ensure!(is_newer(&tag, build)?, "只能升级到更高版本或更高构建号");
     reserve("获取版本清单和摘要")?;
     tokio::spawn(async move {
-        if let Err(e) = prepare(tag, mini, active).await {
+        if let Err(e) = prepare(tag, build, mini, active).await {
             if let Ok(dir) = trial::workspace() {
                 trial::cleanup_staging(&dir);
             }
@@ -331,11 +376,13 @@ pub fn restart(active: Vec<String>) -> Result<()> {
 async fn perform_restart(
     dir: PathBuf,
     active: Vec<String>,
-    replacement: Option<&str>,
+    replacement: Option<(&str, u64)>,
 ) -> Result<()> {
     trial::preflight()?;
+    let (target_ver, target_build) = replacement.unwrap_or((VERSION, current_build()));
     fs::write(dir.join("active"), serde_json::to_vec(&active)?)?;
-    fs::write(dir.join("version"), replacement.unwrap_or(VERSION))?;
+    fs::write(dir.join("version"), target_ver)?;
+    fs::write(dir.join("build"), target_build.to_string())?;
     fs::write(
         dir.join("operation"),
         if replacement.is_some() {
@@ -359,7 +406,33 @@ mod tests {
         for invalid in ["1.0", "1.0.0-rc1", "1.0.01", "../x", "1.+1.0"] {
             assert!(version(invalid).is_err());
         }
+        assert!(is_newer_than("v2.0.31", 0, "2.0.30", 99).unwrap());
+        assert!(is_newer_than("v2.0.30", 43, "2.0.30", 42).unwrap());
+        assert!(is_newer_than("v2.0.30", 1, "2.0.30", 0).unwrap());
+        assert!(!is_newer_than("v2.0.30", 42, "2.0.30", 42).unwrap());
+        assert!(!is_newer_than("v2.0.30", 41, "2.0.30", 42).unwrap());
+        assert!(!is_newer_than("v2.0.29", 99, "2.0.30", 1).unwrap());
+
         let body = serde_json::json!({
+            "tag_name": "v2.0.29",
+            "build": 42,
+            "assets": [{
+                "name": "vnt2-x86_64-unknown-linux-musl-v2.0.29.zip",
+                "size": 1024,
+                "digest": format!("sha256:{}", "a".repeat(64)),
+            }]
+        })
+        .to_string();
+        let parsed = parse_manifest(body.as_bytes(), None).unwrap();
+        assert_eq!(parsed.tag_name, "v2.0.29");
+        assert_eq!(parsed.build, 42);
+        assert_eq!(
+            parse_manifest(body.as_bytes(), Some("v2.0.29"))
+                .unwrap()
+                .tag_name,
+            "v2.0.29"
+        );
+        let legacy = serde_json::json!({
             "tag_name": "v2.0.29",
             "assets": [{
                 "name": "vnt2-x86_64-unknown-linux-musl-v2.0.29.zip",
@@ -368,16 +441,7 @@ mod tests {
             }]
         })
         .to_string();
-        assert_eq!(
-            parse_manifest(body.as_bytes(), None).unwrap().tag_name,
-            "v2.0.29"
-        );
-        assert_eq!(
-            parse_manifest(body.as_bytes(), Some("v2.0.29"))
-                .unwrap()
-                .tag_name,
-            "v2.0.29"
-        );
+        assert_eq!(parse_manifest(legacy.as_bytes(), None).unwrap().build, 0);
         assert!(parse_manifest(body.as_bytes(), Some("v2.0.28")).is_err());
         assert!(
             parse_manifest(br#"{"tag_name":"v2.0.29","assets":[]}"#, None).is_err()

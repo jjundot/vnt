@@ -89,6 +89,7 @@ pub fn heartbeat(healthy: impl Fn(&[String]) -> bool + Send + 'static) {
             sleep(Duration::from_secs(1)).await;
             ticks = if healthy(&names) { ticks + 1 } else { 0 };
             if ticks >= 6 {
+                let _ = fs::write(dir.join("ready_build"), current_build().to_string());
                 let _ = fs::write(dir.join("ready"), VERSION);
             }
         }
@@ -138,8 +139,10 @@ pub(super) fn cleanup_staging(dir: &Path) {
     for name in [
         "active",
         "version",
+        "build",
         "operation",
         "ready",
+        "ready_build",
         "package.zip",
         "candidate.exe",
     ] {
@@ -153,6 +156,10 @@ pub(super) fn cleanup_staging(dir: &Path) {
 
 async fn trial(dir: &Path, exe: &Path, token: &str, timeout: Duration) -> Result<Child> {
     let version = fs::read_to_string(dir.join("version"))?;
+    let expected_build = fs::read_to_string(dir.join("build"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
     let operation = fs::read_to_string(dir.join("operation"))?;
     let candidate = dir.join("candidate.exe");
     let program = match operation.as_str() {
@@ -160,7 +167,7 @@ async fn trial(dir: &Path, exe: &Path, token: &str, timeout: Duration) -> Result
         "update" => candidate.as_path(),
         _ => bail!("未知的重启方式"),
     };
-    for name in ["accepted", "ready"] {
+    for name in ["accepted", "ready", "ready_build"] {
         if let Err(e) = fs::remove_file(dir.join(name))
             && e.kind() != std::io::ErrorKind::NotFound
         {
@@ -173,7 +180,13 @@ async fn trial(dir: &Path, exe: &Path, token: &str, timeout: Duration) -> Result
         if let Some(status) = child.try_wait()? {
             bail!("新内核提前退出 {status}")
         }
-        if fs::read_to_string(dir.join("ready")).ok().as_ref() == Some(&version) {
+        let version_ready = fs::read_to_string(dir.join("ready")).ok().as_ref() == Some(&version);
+        let build_ready = expected_build == 0
+            || fs::read_to_string(dir.join("ready_build"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                == Some(expected_build);
+        if version_ready && build_ready {
             if operation == "update"
                 && let Err(e) = commit(dir, exe)
             {
@@ -330,6 +343,56 @@ while [ ! -f "$VNT_UPDATE_WORK/accepted" ]; do sleep 0.1; done"#,
         .await??;
         assert_eq!(fs::read_to_string(dir.join("accepted"))?, "restart");
         assert!(!dir.join("candidate.exe").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn same_version_upgrade_requires_matching_build_number() -> Result<()> {
+        capture_context()?;
+        // Mismatched build number triggers rollback
+        {
+            let tmp = tempfile::tempdir()?;
+            let dir = tmp.path();
+            let exe = dir.join("installed");
+            script(
+                &exe,
+                r#"printf %s "$VNT_UPDATE_RESULT" > "$VNT_UPDATE_WORK/result""#,
+            )?;
+            let original = fs::read(&exe)?;
+            script(
+                &dir.join("candidate.exe"),
+                r#"printf 42 > "$VNT_UPDATE_WORK/ready_build"
+printf 2.0.30 > "$VNT_UPDATE_WORK/ready"
+exec sleep 10"#,
+            )?;
+            fs::write(dir.join("operation"), "update")?;
+            fs::write(dir.join("version"), "2.0.30")?;
+            fs::write(dir.join("build"), "43")?;
+            supervise_loop(dir, &exe, "test", Duration::from_millis(400)).await?;
+            assert_eq!(fs::read(&exe)?, original);
+            assert_eq!(fs::read_to_string(dir.join("result"))?, "rollback");
+        }
+        // Matching build number commits cleanly
+        {
+            let tmp = tempfile::tempdir()?;
+            let dir = tmp.path();
+            let exe = dir.join("installed");
+            script(&exe, "exit 2")?;
+            let next = dir.join("candidate.exe");
+            script(
+                &next,
+                r#"printf 43 > "$VNT_UPDATE_WORK/ready_build"
+printf 2.0.30 > "$VNT_UPDATE_WORK/ready"
+while [ ! -f "$VNT_UPDATE_WORK/accepted" ]; do sleep 0.1; done"#,
+            )?;
+            let expected = fs::read(&next)?;
+            fs::write(dir.join("operation"), "update")?;
+            fs::write(dir.join("version"), "2.0.30")?;
+            fs::write(dir.join("build"), "43")?;
+            supervise_loop(dir, &exe, "test", Duration::from_secs(3)).await?;
+            assert_eq!(fs::read(&exe)?, expected);
+            assert_eq!(fs::read_to_string(dir.join("accepted"))?, "update");
+        }
         Ok(())
     }
 }

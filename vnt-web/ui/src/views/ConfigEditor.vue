@@ -512,7 +512,7 @@ const sectionChevronClass = (expanded) =>
   <AppModal
     :show="show"
     :mask-closable="false"
-    panel-class="w-full max-w-6xl h-[85vh]"
+    panel-class="w-full max-w-[96vw] h-[90dvh]"
     @close="emit('close')"
   >
     <template #header>
@@ -580,8 +580,8 @@ const sectionChevronClass = (expanded) =>
     <template #body>
       <div v-if="!canEdit" class="p-6 text-slate-500" role="status">正在加载配置…</div>
       <!-- 表单模式 -->
-      <div v-if="canEdit" v-show="editMode === 'form'" class="h-full overflow-y-auto scrollbar-hide bg-[var(--n-bg)] p-4">
-        <div class="mx-auto max-w-4xl space-y-3">
+      <div v-if="canEdit" v-show="editMode === 'form'" class="h-full overflow-y-auto scrollbar-hide bg-[var(--n-bg)] p-4 sm:p-6">
+        <div class="w-full space-y-3">
           <!-- 基础配置 -->
           <div class="card">
             <div
@@ -1674,8 +1674,8 @@ const sectionChevronClass = (expanded) =>
       </div>
 
       <!-- 订阅配置 -->
-      <div v-if="canEdit" v-show="editMode === 'subscription'" class="h-full overflow-y-auto scrollbar-hide bg-[var(--n-bg)] p-4">
-        <div class="mx-auto max-w-4xl">
+      <div v-if="canEdit" v-show="editMode === 'subscription'" class="h-full overflow-y-auto scrollbar-hide bg-[var(--n-bg)] p-4 sm:p-6">
+        <div class="w-full">
           <div class="card">
             <div class="mb-4 flex items-start gap-3">
               <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[5px] border border-[var(--n-frost-border)] bg-[var(--n-frost-bg)] text-nord-frost">

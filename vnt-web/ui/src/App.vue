@@ -72,7 +72,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", handleKeydown));
   <div v-else class="flex h-[100dvh] min-h-0 flex-col overflow-hidden text-[var(--n-ink)]">
     <!-- 大气磨砂顶栏 -->
     <header class="z-30 shrink-0 border-b border-[var(--n-border)] bg-[var(--n-header)] backdrop-blur-md">
-      <div class="mx-auto flex h-14 w-full max-w-[1480px] items-center gap-3 px-4 sm:px-6">
+      <div class="flex h-14 w-full items-center gap-3 px-4 sm:px-6 lg:px-8">
         <button
           class="grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-transparent text-[var(--n-sub)] transition-colors hover:border-[var(--n-border)] hover:bg-[var(--n-surface)] hover:text-[var(--n-ink)] md:hidden"
           aria-label="打开导航"
@@ -200,7 +200,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", handleKeydown));
 
     <!-- 主内容区 -->
     <main class="custom-scrollbar min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
-      <div class="mx-auto w-full max-w-[1480px] px-4 py-4 sm:px-6 sm:py-5">
+      <div class="w-full px-4 py-4 sm:px-6 sm:py-5 lg:px-8">
         <router-view v-slot="{ Component }">
           <transition name="fade" mode="out-in"><component :is="Component" /></transition>
         </router-view>

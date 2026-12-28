@@ -189,7 +189,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="mx-auto max-w-6xl space-y-4">
+  <div class="w-full space-y-4">
     <Teleport to="#page-actions">
       <button class="btn-solid btn-sm" type="button" @click="openEditor(null)">
         + 新建配置

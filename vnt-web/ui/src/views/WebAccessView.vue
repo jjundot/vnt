@@ -136,7 +136,7 @@ if (bridge) onMounted(load);
 </script>
 
 <template>
-  <div class="mx-auto max-w-4xl space-y-4">
+  <div class="w-full space-y-4">
     <WebTokenSettings v-if="!bridge" />
     <div v-else-if="loading" class="card text-xs text-[var(--n-dim)]">正在读取内核设置…</div>
     <template v-else>

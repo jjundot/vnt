@@ -32,6 +32,16 @@ const compareVersions = (left, right) => {
   return 0;
 };
 
+const compareRelease = (leftTag, leftBuild, rightTag, rightBuild) => {
+  const diff = compareVersions(leftTag, rightTag);
+  if (diff !== 0) return diff;
+  const a = Number(leftBuild) || 0;
+  const b = Number(rightBuild) || 0;
+  return a === b ? 0 : a > b ? 1 : -1;
+};
+
+const formatTagBuild = (tag, build) => (Number(build) > 0 ? `${tag} (build ${build})` : tag);
+
 const openUrl = async (url) => {
   if (globalThis.__VNT_SETTINGS__?.openUrl) {
     await globalThis.__VNT_SETTINGS__.openUrl(url);
@@ -51,6 +61,8 @@ const parseManifest = (latest, requireDownloads = false) => {
   if (!downloads.length && requireDownloads) throw new Error("镜像未提供完整的下载信息");
   return {
     version: latest.tag_name.slice(1),
+    tag: latest.tag_name,
+    build: Number(latest.build) || 0,
     downloads,
     url: `${RELEASES_URL}/tag/${encodeURIComponent(latest.tag_name)}`,
   };
@@ -138,12 +150,13 @@ const reload = () => window.location.reload();
 
 const install = async (restartOnly = false) => {
   const tag = restartOnly ? null : updateInfo.value.tag;
-  const action = restartOnly ? "重启当前 Web 内核" : `将运行 Web 服务的设备升级到 ${tag}`;
+  const build = restartOnly ? 0 : Number(updateInfo.value.build) || 0;
+  const action = restartOnly ? "重启当前 Web 内核" : `将运行 Web 服务的设备升级到 ${formatTagBuild(tag, build)}`;
   if (!window.confirm(`${action}？网络会短暂中断，启动检查失败时将恢复原内核。`)) return;
   installing.value = true;
   try {
     if (restartOnly) await restartCore();
-    else await startCoreUpdate(tag);
+    else await startCoreUpdate(tag, build);
     await poll();
   } catch (error) {
     installing.value = false;
@@ -162,14 +175,22 @@ const checkUpdate = async () => {
     if (running.includes(core.value.phase)) return await poll();
     if (core.value.phase !== "unsupported") {
       message.value = "正在由内核检查更新…";
-      const tag = await checkCoreUpdate();
-      if (compareVersions(tag, core.value.current) <= 0) {
+      let tag = "";
+      let build = 0;
+      try {
+        const manifest = await getUpdateManifest();
+        tag = manifest.tag_name;
+        build = Number(manifest.build) || 0;
+      } catch {
+        tag = await checkCoreUpdate();
+      }
+      if (compareRelease(tag, build, core.value.current, core.value.build || 0) <= 0) {
         resultKind.value = "latest";
         message.value = "当前已是最新版本";
       } else {
         resultKind.value = "update";
-        updateInfo.value = { tag };
-        message.value = `发现 ${tag} · ${core.value.target} · ${core.value.mini ? "Mini" : "完整版"}`;
+        updateInfo.value = { tag, build };
+        message.value = `发现 ${formatTagBuild(tag, build)} · ${core.value.target} · ${core.value.mini ? "Mini" : "完整版"}`;
       }
       return;
     }
@@ -180,14 +201,14 @@ const checkUpdate = async () => {
     } catch {
       latest = await withMirrors(prefix => fetchRelease(prefix + MANIFEST_URL), source => { message.value = `${source} · 正在检查更新…`; });
     }
-    if (compareVersions(latest.version, currentVersion.value) <= 0) {
+    if (compareRelease(latest.version, latest.build, currentVersion.value, core.value?.build || 0) <= 0) {
       resultKind.value = "latest";
       message.value = "当前已是最新版本";
       return;
     }
     updateInfo.value = latest;
     resultKind.value = "update";
-    message.value = `发现新版本 v${latest.version}，请选择安装包下载并手动安装。`;
+    message.value = `发现新版本 ${formatTagBuild(`v${latest.version}`, latest.build)}，请选择安装包下载并手动安装。`;
   } catch (error) {
     resultKind.value = "error";
     message.value = `检查更新失败：${error?.message || error}`;
@@ -209,14 +230,16 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="mx-auto max-w-4xl space-y-4">
+  <div class="w-full space-y-4">
     <section class="nord-panel flex flex-wrap items-center justify-between gap-4 p-6">
       <div class="flex items-center gap-4">
         <img :src="vntIcon" alt="VNT" class="h-14 w-14 shrink-0 rounded-2xl shadow-sm" />
         <div class="min-w-0">
           <div class="flex items-center gap-2.5">
             <h2 class="text-lg font-bold tracking-tight text-[var(--n-ink)]">VNT Mesh Console</h2>
-            <span class="badge-blue font-mono">v{{ currentVersion }}</span>
+            <span class="badge-blue font-mono">
+              v{{ currentVersion }}<template v-if="core?.build"> #{{ core.build }}</template>
+            </span>
           </div>
           <p class="mt-1 text-sm text-[var(--n-sub)]">简单、高效的异地组网与内网穿透控制台</p>
         </div>
@@ -229,15 +252,32 @@ onMounted(async () => {
     <section class="nord-panel">
       <div class="nord-section-bar">
         <span>软件更新</span>
+        <span v-if="core && core.phase !== 'unsupported'" class="badge-gray font-mono text-[11px] font-normal">
+          {{ core.target }} · {{ core.mini ? "Mini" : "完整版" }}
+        </span>
       </div>
       <div class="p-5">
-        <div class="flex flex-wrap items-center justify-between gap-3">
-          <p class="text-[13px] text-[var(--n-sub)]">依次通过镜像和 GitHub 检查最新正式版本。</p>
-          <button v-if="core && core.phase !== 'unsupported'" class="btn-ghost btn-sm" type="button"
-            :disabled="checking || downloading || installing" @click="install(true)">重启内核</button>
-          <button class="btn-primary btn-sm" type="button" :disabled="checking || downloading || installing" @click="checkUpdate">
-            {{ checking ? "正在检查…" : "检查更新" }}
-          </button>
+        <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <p class="text-[13px] text-[var(--n-sub)]">依次通过代理镜像和 GitHub 检查最新正式版本。</p>
+          <div class="flex shrink-0 flex-wrap items-center gap-2">
+            <button
+              v-if="core && core.phase !== 'unsupported'"
+              class="btn-ghost btn-sm"
+              type="button"
+              :disabled="checking || downloading || installing"
+              @click="install(true)"
+            >
+              重启内核
+            </button>
+            <button
+              class="btn-primary btn-sm"
+              type="button"
+              :disabled="checking || downloading || installing"
+              @click="checkUpdate"
+            >
+              {{ checking ? "正在检查…" : "检查更新" }}
+            </button>
+          </div>
         </div>
 
         <div
@@ -254,8 +294,25 @@ onMounted(async () => {
           {{ message }}
         </div>
 
-        <button v-if="updateInfo?.tag && !installing" class="btn-primary btn-sm mt-3" @click="install()">立即升级内核</button>
-        <button v-if="resultKind === 'updated'" class="btn-primary btn-sm mt-3" @click="reload">刷新控制台</button>
+        <div
+          v-if="(updateInfo?.tag && !installing) || resultKind === 'updated' || updateInfo?.url"
+          class="mt-3 flex flex-wrap items-center gap-2"
+        >
+          <button v-if="updateInfo?.tag && !installing" class="btn-primary btn-sm" type="button" @click="install()">
+            立即升级内核
+          </button>
+          <button v-if="resultKind === 'updated'" class="btn-primary btn-sm" type="button" @click="reload">
+            刷新控制台
+          </button>
+          <button
+            v-if="updateInfo?.url"
+            class="btn-ghost btn-sm"
+            type="button"
+            @click="openUrl(updateInfo?.url || RELEASES_URL)"
+          >
+            GitHub 备用下载 ↗
+          </button>
+        </div>
         <div v-if="updateInfo?.downloads?.length" class="mt-3 flex flex-wrap gap-2">
           <button
             v-for="file in updateInfo.downloads"
@@ -268,14 +325,6 @@ onMounted(async () => {
             {{ file.name }}
           </button>
         </div>
-        <button
-          v-if="updateInfo?.url"
-          class="btn-ghost btn-sm mt-3"
-          type="button"
-          @click="openUrl(updateInfo?.url || RELEASES_URL)"
-        >
-          GitHub 备用下载 ↗
-        </button>
       </div>
     </section>
   </div>

@@ -54,6 +54,7 @@ test("builds sorted release manifest with valid digests and excludes itself", ()
   const digestB = `sha256:${"b".repeat(64)}`;
   const manifest = buildReleaseManifest({
     tag: "v2.0.29",
+    build: 42,
     assets: [
       { name: "release-manifest.json", size: 100, digest: digestA },
       { name: "vnt2-x86_64-unknown-linux-musl-v2.0.29.zip", size: 200, digest: digestB },
@@ -65,6 +66,7 @@ test("builds sorted release manifest with valid digests and excludes itself", ()
 
   assert.deepEqual(manifest, {
     tag_name: "v2.0.29",
+    build: 42,
     assets: [
       { name: "VNT.Desktop_2.0.29_windows_x64-setup.exe", size: 150, digest: digestA },
       { name: "vnt2-x86_64-unknown-linux-musl-v2.0.29.zip", size: 200, digest: digestB },

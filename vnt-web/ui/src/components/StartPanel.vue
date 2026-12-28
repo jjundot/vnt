@@ -87,7 +87,7 @@ const copyPreview = async () => {
       所有配置均已启动，请在左侧选择组网实例查看详情。
     </div>
 
-    <div v-else class="mx-auto max-w-xl space-y-4">
+    <div v-else class="w-full space-y-4">
       <div>
         <div class="text-base font-semibold text-[var(--n-ink)]">快速启动组网</div>
         <p class="mt-0.5 text-xs text-[var(--n-sub)]">选择已有配置文件启动新的虚拟网络实例</p>
