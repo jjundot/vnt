@@ -347,14 +347,14 @@ const keyEqualText = (keyEqual) =>
                             <dd class="mt-1 font-mono font-semibold text-[var(--n-ink)]">{{ connectionModeText(peer) }}</dd>
                           </div>
                           <div
-                            v-if="peer.online && peer.route && routeEndpoint(peer.route)"
+                            v-if="peer.online && peer.route?.addr"
                             class="rounded-xl border border-[var(--n-border-soft)] bg-[var(--n-surface)] p-3 sm:col-span-2"
                           >
                             <dt class="text-[11px] text-[var(--n-dim)]">
                               {{ peer.route.metric === 1 ? "当前直连端点" : "当前中继端点" }}
                             </dt>
                             <dd class="mt-1 break-all font-mono text-xs font-medium text-[var(--n-ink)]">
-                              {{ peer.route.protocol?.toUpperCase() }} {{ routeEndpoint(peer.route) }}
+                              {{ peer.route.addr }}
                             </dd>
                           </div>
                           <div class="rounded-xl border border-[var(--n-border-soft)] bg-[var(--n-surface)] p-3">
