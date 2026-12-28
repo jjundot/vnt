@@ -1032,6 +1032,7 @@ struct HttpRouteItem {
 
 #[derive(Serialize, Clone)]
 struct HttpRouteDetail {
+    active: bool,
     addr: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     relay_next_hop: Option<Ipv4Addr>,
@@ -3450,7 +3451,8 @@ async fn get_peers(
     };
 
     let build_route = |ip: &Ipv4Addr| -> Option<HttpRouteDetail> {
-        api.find_route(ip).map(|route| HttpRouteDetail {
+        api.selected_route(ip).map(|route| HttpRouteDetail {
+            active: true,
             addr: route.route_key().to_string(),
             relay_next_hop: api.relay_next_hop(&route),
             protocol: route.route_key().protocol().to_string(),
@@ -3599,14 +3601,15 @@ async fn get_routes(
         return Json(ApiResponse::error("VNT not running"));
     };
 
-    let table = api.route_table();
+    let table = api.displayed_routes();
     let items: Vec<HttpRouteItem> = table
         .into_iter()
         .map(|(ip, route_list)| HttpRouteItem {
             ip,
             routes: route_list
                 .into_iter()
-                .map(|v| HttpRouteDetail {
+                .map(|(v, active)| HttpRouteDetail {
+                    active,
                     addr: v.route_key().to_string(),
                     relay_next_hop: api.relay_next_hop(&v),
                     protocol: v.route_key().protocol().to_string(),

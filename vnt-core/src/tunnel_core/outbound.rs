@@ -95,6 +95,12 @@ pub(crate) struct BasicOutbound {
     broadcast_seen: BroadcastSeen,
 }
 
+enum SendPath {
+    Peer(Route),
+    Server,
+    Fallback(Route),
+}
+
 impl BasicOutbound {
     pub fn new(
         server_outbound: ServerOutbound,
@@ -143,19 +149,16 @@ impl BasicOutbound {
         Ok(())
     }
 
-    /// Sends one packet using a normal P2P route, a server which currently
-    /// advertises the destination, or one deterministic direct peer as an
-    /// opportunity-forwarding fallback. `exclude` is the physical ingress
-    /// route of a relayed packet; all RouteKeys owned by that peer are skipped.
-    pub async fn try_send_raw(
+    // Both the UI and the send path must apply the same transport, TURN and
+    // failover rules, including the active route's hysteresis.
+    fn select_path(
         &self,
         net: NetworkAddr,
         dest: Ipv4Addr,
-        packet: NetPacket<TransmissionBytes>,
         exclude: Option<&RouteKey>,
-    ) -> anyhow::Result<bool> {
+        is_data: bool,
+    ) -> Option<SendPath> {
         let policy = self.policy.load();
-        let is_data = packet.msg_type().is_ok_and(MsgType::is_overlay_data);
         let allows_relay = !is_data || policy.allows_mode(P2pConnectionMode::ClientRelay);
         let server_route = || {
             if is_data {
@@ -180,51 +183,74 @@ impl BasicOutbound {
             }),
         });
 
-        let packet = packet.into_bytes();
-        if let Some(p2p) = self.p2p_outbound.as_ref() {
-            if preferred == Some(PreferredTurn::Server) {
-                if server_route() {
-                    self.server_outbound.send_raw(dest, packet).await?;
-                    return Ok(true);
-                }
-                return Ok(false);
+        if let Some(route) = selected_p2p {
+            return Some(SendPath::Peer(route));
+        }
+        if server_route() {
+            return Some(SendPath::Server);
+        }
+        if !allows_relay || preferred == Some(PreferredTurn::Server) {
+            return None;
+        }
+        self.p2p_outbound
+            .as_ref()?
+            .routes()
+            .select_relay(dest, None, exclude, |route| {
+                !is_data || policy.allows_hop(route.route_key())
+            })
+            .map(SendPath::Fallback)
+    }
+
+    pub(crate) fn selected_route(&self, net: NetworkAddr, dest: Ipv4Addr) -> Option<Route> {
+        match self.select_path(net, dest, None, true)? {
+            SendPath::Server => None,
+            SendPath::Peer(route) | SendPath::Fallback(route) => {
+                // Relay selection can return a direct route to the next hop.
+                // Only expose an actual entry for the requested destination.
+                self.p2p_outbound
+                    .as_ref()?
+                    .routes()
+                    .route_by_key(dest, route.route_key())
             }
-            if let Some(route) = selected_p2p {
+        }
+    }
+
+    /// Sends one packet using a normal P2P route, a server which currently
+    /// advertises the destination, or one deterministic direct peer as an
+    /// opportunity-forwarding fallback. `exclude` is the physical ingress
+    /// route of a relayed packet; all RouteKeys owned by that peer are skipped.
+    pub async fn try_send_raw(
+        &self,
+        net: NetworkAddr,
+        dest: Ipv4Addr,
+        packet: NetPacket<TransmissionBytes>,
+        exclude: Option<&RouteKey>,
+    ) -> anyhow::Result<bool> {
+        let is_data = packet.msg_type().is_ok_and(MsgType::is_overlay_data);
+        let Some(path) = self.select_path(net, dest, exclude, is_data) else {
+            return Ok(false);
+        };
+        let packet = packet.into_bytes();
+        match path {
+            SendPath::Server => self.server_outbound.send_raw(dest, packet).await?,
+            SendPath::Peer(route) | SendPath::Fallback(route) => {
+                let p2p = self.p2p_outbound.as_ref().expect("selected P2P path");
                 match p2p.try_send_raw_to(packet, &route.route_key()) {
-                    Ok(()) => return Ok(true),
+                    Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        if route.is_direct() && route.route_key().protocol().is_tcp() {
+                        if matches!(path, SendPath::Peer(_))
+                            && route.is_direct()
+                            && route.route_key().protocol().is_tcp()
+                        {
                             p2p.routes().queue_full(route.route_key());
                         }
-                        // Tail-drop when a single peer tunnel queue is saturated so
-                        // one stalled peer cannot block the TUN outbound loop.
                         log::debug!("P2P tunnel queue full, dropping packet for {dest}");
-                        return Ok(true);
                     }
                     Err(error) => return Err(error.into()),
                 }
             }
         }
-        if server_route() {
-            self.server_outbound.send_raw(dest, packet).await?;
-            return Ok(true);
-        }
-        if let Some(p2p) = self.p2p_outbound.as_ref()
-            && allows_relay
-            && let Some(route) = p2p.routes().select_relay(dest, None, exclude, |route| {
-                !is_data || policy.allows_hop(route.route_key())
-            })
-        {
-            match p2p.try_send_raw_to(packet, &route.route_key()) {
-                Ok(()) => return Ok(true),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    log::debug!("P2P relay candidate queue full, dropping packet for {dest}");
-                    return Ok(true);
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(false)
+        Ok(true)
     }
 
     /// 发送到默认服务器

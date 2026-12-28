@@ -264,6 +264,17 @@ impl RouteTable {
             .ok_or_else(|| anyhow::anyhow!("route not found for {}", id))
     }
 
+    pub(crate) fn route_by_key(&self, dest: Ipv4Addr, key: RouteKey) -> Option<Route> {
+        self.inner
+            .state
+            .read()
+            .route_table
+            .get(&dest)?
+            .iter()
+            .find(|r| r.route_key() == key)
+            .copied()
+    }
+
     pub(crate) fn select_route(
         &self,
         destination: Ipv4Addr,

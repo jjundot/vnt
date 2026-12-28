@@ -136,6 +136,7 @@ pub struct NetworkManager {
     event_script: EventScript,
     enhanced_outbound: Option<EnhancedOutbound>,
     server_rpc: ServerRPC,
+    outbound: Arc<BasicOutbound>,
     server_task_group: TaskGroup,
     server_links: Arc<Mutex<ServerLinks>>,
     tun_receiver: Option<TunReceiver>,
@@ -633,6 +634,7 @@ impl NetworkManager {
             event_script,
             enhanced_outbound,
             server_rpc,
+            outbound: Arc::new(basic_outbound),
             server_task_group,
             server_links,
             tun_receiver,
@@ -953,7 +955,11 @@ impl NetworkManager {
         self.task_group.wait_all_stopped().await;
     }
     pub fn vnt_api(&self) -> VntApi {
-        VntApi::new(self.app_state.clone(), self.server_rpc.clone())
+        VntApi::new(
+            self.app_state.clone(),
+            self.server_rpc.clone(),
+            Arc::downgrade(&self.outbound),
+        )
     }
 }
 

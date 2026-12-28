@@ -449,7 +449,7 @@ watch(currentStatus, (newStatus) => {
                         <span :class="routeProto(route) === 'TCP' ? 'badge-blue' : 'badge-gray'" class="font-mono">
                           {{ routeProto(route) || "-" }}
                         </span>
-                        <span v-if="rIdx === 0" class="badge-green">首选</span>
+                        <span v-if="route.active" class="badge-green">当前使用</span>
                       </div>
                     </td>
                     <td class="font-mono text-xs tabular-nums text-[var(--n-ink)]">

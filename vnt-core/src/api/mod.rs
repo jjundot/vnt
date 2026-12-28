@@ -8,12 +8,30 @@ use crate::nat::NetInput;
 use crate::protocol::control_message::{
     ClientSimpleInfo, SubscriptionConfigAck, SubscriptionConfigEnvelope,
 };
+use crate::tunnel_core::outbound::BasicOutbound;
 use crate::tunnel_core::p2p::route_table::Route;
 use crate::tunnel_core::server::rpc::ServerRPC;
 use anyhow::Context;
 use ipnet::{IpNet, Ipv4Net};
 use rustp2p_core::nat::NatInfo;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Weak;
+
+fn display_order(mut routes: Vec<Route>, selected: Option<Route>) -> Vec<(Route, bool)> {
+    // Match the full key, including the local socket. RTT and loss change on every probe.
+    let active = selected.map(|r| r.route_key());
+    routes.sort_by_cached_key(|r| {
+        (
+            Some(r.route_key()) != active,
+            std::cmp::Reverse(r.score()),
+            r.route_key().to_string(),
+        )
+    });
+    routes
+        .into_iter()
+        .map(|r| (r, Some(r.route_key()) == active))
+        .collect()
+}
 
 #[derive(Clone, Debug)]
 pub struct ApiNodeInfo {
@@ -27,13 +45,19 @@ pub struct ApiNodeInfo {
 pub struct VntApi {
     app_state: AppState,
     server_rpc: ServerRPC,
+    outbound: Weak<BasicOutbound>,
 }
 
 impl VntApi {
-    pub(crate) fn new(app_state: AppState, server_rpc: ServerRPC) -> Self {
+    pub(crate) fn new(
+        app_state: AppState,
+        server_rpc: ServerRPC,
+        outbound: Weak<BasicOutbound>,
+    ) -> Self {
         Self {
             app_state,
             server_rpc,
+            outbound,
         }
     }
 
@@ -100,6 +124,20 @@ impl VntApi {
     pub fn is_direct(&self, ip: &Ipv4Addr) -> bool {
         self.app_state.route_table.p2p_num(ip) > 0
     }
+    /// Current local unicast selection. A server path has no selected P2P row.
+    pub fn selected_route(&self, ip: &Ipv4Addr) -> Option<Route> {
+        self.outbound
+            .upgrade()?
+            .selected_route(self.app_state.network.get()?, *ip)
+    }
+
+    pub fn displayed_routes(&self) -> Vec<(Ipv4Addr, Vec<(Route, bool)>)> {
+        self.route_table()
+            .into_iter()
+            .map(|(ip, routes)| (ip, display_order(routes, self.selected_route(&ip))))
+            .collect()
+    }
+
     /// 查找路由
     pub fn find_route(&self, ip: &Ipv4Addr) -> Option<Route> {
         self.app_state.route_table.get_route_by_id(ip).ok()
@@ -371,5 +409,49 @@ impl VntApi {
     }
     pub fn reset_all_traffic(&self) {
         self.app_state.traffic_stats.reset_all()
+    }
+}
+
+#[cfg(test)]
+mod route_display_tests {
+    use super::*;
+    use rustp2p_core::route_table::{Protocol, RouteKey};
+
+    #[test]
+    fn backups_follow_score_even_when_a_relay_outranks_a_direct_route() {
+        let route = |port, metric, rtt| {
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            Route::from(RouteKey::new(Protocol::TCP, addr, addr), metric, rtt)
+        };
+        let active = route(1, 1, 100);
+        let direct = route(2, 1, 50);
+        let relay = route(3, 2, 5);
+        assert!(relay.score() > direct.score() && direct.score() > active.score());
+        let rows = display_order(vec![direct, active, relay], Some(active));
+        assert_eq!(rows[0].0.route_key(), active.route_key());
+        assert_eq!(rows[1].0.route_key(), relay.route_key());
+        assert_eq!(rows[2].0.route_key(), direct.route_key());
+        let rows = display_order(vec![direct, relay], None);
+        assert_eq!(rows[0].0.route_key(), relay.route_key());
+    }
+
+    #[test]
+    fn active_route_precedes_faster_alternate_and_changes_only_with_selection() {
+        let addr = "[::1]:44751".parse().unwrap();
+        let tcp = Route::from(RouteKey::new(Protocol::TCP, addr, addr), 1, 40);
+        let udp = Route::from(RouteKey::new(Protocol::UDP, addr, addr), 1, 8);
+        for active in [tcp, udp] {
+            for routes in [vec![udp, tcp], vec![tcp, udp]] {
+                let rows = display_order(routes, Some(active));
+                assert_eq!(rows[0].0.route_key(), active.route_key());
+                assert!(rows[0].1 && !rows[1].1);
+            }
+        }
+        assert!(
+            display_order(vec![udp, tcp], None)
+                .iter()
+                .all(|(_, active)| !active)
+        );
+        assert!(!display_order(vec![udp], Some(tcp))[0].1);
     }
 }

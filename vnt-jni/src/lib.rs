@@ -1171,7 +1171,7 @@ pub extern "system" fn Java_com_vnt_VntApi_nativeGetClientList<'local>(
                 .map(|ip| {
                     let server_client = server_clients.get(&ip);
                     let gossip_client = gossip_clients.get(&ip);
-                    let route = api.find_route(&ip);
+                    let route = api.selected_route(&ip);
                     let has_route = route.is_some();
                     let direct = route
                         .as_ref()
@@ -1493,14 +1493,15 @@ pub extern "system" fn Java_com_vnt_VntApi_nativeGetRouteTable<'local>(
                 .get(&api_handle)
                 .context("Invalid API handle")?;
 
-            let route_table = api.route_table();
+            let route_table = api.displayed_routes();
             let json_data: Vec<_> = route_table
                 .into_iter()
                 .map(|(ip, routes)| {
                     let routes_json: Vec<_> = routes
                         .into_iter()
-                        .map(|route| {
+                        .map(|(route, active)| {
                             serde_json::json!({
+                                "active": active,
                                 "route_key": route.route_key().to_string(),
                                 "protocol": route.route_key().protocol().to_string(),
                                 "metric": route.metric(),
