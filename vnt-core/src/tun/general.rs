@@ -9,7 +9,7 @@ use futures::{SinkExt, StreamExt};
 use std::io;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use tokio::sync::mpsc::{Receiver, Sender};
 use tun_rs::AsyncDevice;
 use tun_rs::async_framed::{Decoder, DeviceFramedRead, DeviceFramedWrite, Encoder};
@@ -63,6 +63,11 @@ struct DeviceRuntime {
 }
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 struct DeviceTask {
+    #[cfg_attr(
+        any(target_os = "android", target_os = "ios", target_os = "tvos"),
+        allow(dead_code)
+    )]
+    codec: BytesCodec,
     #[cfg_attr(target_os = "android", allow(dead_code))]
     device: Arc<AsyncDevice>,
     inbound_task: SubTask,
@@ -173,6 +178,7 @@ impl DeviceIOManager {
             receiver.clone(),
             enhanced_outbound.clone(),
             device_mode,
+            mtu,
         );
         let mut state = self.device.lock().await;
         state.runtime = Some(DeviceRuntime {
@@ -394,6 +400,7 @@ impl DeviceIOManager {
         task.device
             .set_mtu(mtu)
             .map_err(|error| anyhow::anyhow!("设置MTU失败: {error}"))?;
+        task.codec.set_mtu(mtu);
         guard.mtu = Some(mtu);
         Ok(())
     }
@@ -526,6 +533,7 @@ impl DeviceIOManager {
             receiver.clone(),
             enhanced_outbound.clone(),
             device_mode,
+            update.mtu,
         );
         if replacement.inbound_task.is_running() && replacement.outbound_task.is_running() {
             let already_replaced = {
@@ -728,10 +736,12 @@ fn create(
     receiver: Arc<tokio::sync::Mutex<Receiver<TransmissionBytes>>>,
     enhanced_outbound: Arc<EnhancedOutbound>,
     device_mode: DeviceMode,
+    mtu: Option<u16>,
 ) -> DeviceTask {
-    let mut device_framed_read = DeviceFramedRead::new(device.clone(), BytesCodec::new());
+    let codec = BytesCodec::new(device_mode, mtu.unwrap_or(crate::core::DEFAULT_MTU));
+    let mut device_framed_read = DeviceFramedRead::new(device.clone(), codec.clone());
     device_framed_read.set_read_buffer_size(2048);
-    let device_framed_write = DeviceFramedWrite::new(device.clone(), BytesCodec::new());
+    let device_framed_write = DeviceFramedWrite::new(device.clone(), codec.clone());
     let outbound_device = device.clone();
     #[cfg(target_os = "android")]
     let tcp_nat = Arc::new(std::sync::Mutex::new(
@@ -785,6 +795,7 @@ fn create(
     });
 
     DeviceTask {
+        codec,
         device,
         inbound_task,
         outbound_task,
@@ -921,13 +932,33 @@ fn is_recoverable_windows_tun_error_code(code: i32) -> bool {
     )
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Default)]
-pub struct BytesCodec(());
+#[derive(Clone)]
+struct BytesCodec {
+    // Both directions share the live MTU. TAP carries Ethernet, not raw IP.
+    mtu: Option<Arc<AtomicU16>>,
+}
+
 impl BytesCodec {
-    pub fn new() -> BytesCodec {
-        BytesCodec(())
+    fn new(mode: DeviceMode, mtu: u16) -> Self {
+        Self {
+            mtu: (mode == DeviceMode::Tun).then(|| Arc::new(AtomicU16::new(mtu))),
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+    fn set_mtu(&self, mtu: u16) {
+        if let Some(current) = &self.mtu {
+            current.store(mtu, Ordering::Relaxed);
+        }
+    }
+
+    fn clamp(&self, packet: &mut [u8]) {
+        if let Some(mtu) = &self.mtu {
+            super::mss::clamp(packet, mtu.load(Ordering::Relaxed));
+        }
     }
 }
+
 impl Decoder for BytesCodec {
     type Item = TransmissionBytes;
     type Error = io::Error;
@@ -941,6 +972,7 @@ impl Decoder for BytesCodec {
                 TransmissionBytes::with_capacity(HEAD_LENGTH, needed)
             };
             bytes.put(buf)?;
+            self.clamp(bytes.as_mut());
             buf.clear();
             Ok(Some(bytes))
         } else {
@@ -952,7 +984,8 @@ impl Decoder for BytesCodec {
 impl Encoder<TransmissionBytes> for BytesCodec {
     type Error = io::Error;
 
-    fn encode(&mut self, data: TransmissionBytes, buf: &mut BytesMut) -> Result<(), io::Error> {
+    fn encode(&mut self, mut data: TransmissionBytes, buf: &mut BytesMut) -> Result<(), io::Error> {
+        self.clamp(data.as_mut());
         buf.reserve(data.len());
         buf.extend_from_slice(&data);
         Ok(())
@@ -1053,9 +1086,35 @@ mod tests {
         );
     }
 
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+    #[test]
+    fn tun_clamps_both_directions_after_mtu_change_and_skips_tap() {
+        let mut ip = [0u8; 44];
+        ip[0] = 0x45;
+        ip[3] = 44;
+        ip[9] = 6;
+        ip[32] = 0x60;
+        ip[33] = 2;
+        ip[40..].copy_from_slice(&[2, 4, 5, 180]);
+        let codec = BytesCodec::new(DeviceMode::Tun, 1380);
+        let mut read = codec.clone();
+        let mut write = codec.clone();
+        let packet = read.decode(&mut BytesMut::from(&ip[..])).unwrap().unwrap();
+        assert_eq!(&packet[42..], &1340u16.to_be_bytes());
+        codec.set_mtu(1280);
+        let mut out = BytesMut::new();
+        write.encode(packet, &mut out).unwrap();
+        assert_eq!(&out[42..], &1240u16.to_be_bytes());
+        let packet = read.decode(&mut BytesMut::from(&ip[..])).unwrap().unwrap();
+        assert_eq!(&packet[42..], &1240u16.to_be_bytes());
+        let mut tap = BytesCodec::new(DeviceMode::Tap, 1280);
+        let packet = tap.decode(&mut BytesMut::from(&ip[..])).unwrap().unwrap();
+        assert_eq!(packet.as_ref(), &ip[..]);
+    }
+
     #[test]
     fn bytes_codec_decodes_packets_larger_than_default_buffer() {
-        let mut codec = BytesCodec::new();
+        let mut codec = BytesCodec::new(DeviceMode::Tun, 1380);
         let mut buf = BytesMut::from(&vec![0x5a; 2048][..]);
         let packet = codec.decode(&mut buf).unwrap().unwrap();
         assert_eq!(packet.len(), 2048);
