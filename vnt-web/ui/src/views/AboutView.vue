@@ -54,10 +54,12 @@ const parseManifest = (latest, requireDownloads = false) => {
   if (!latest || !/^v[0-9]+[.][0-9]+[.][0-9]+$/.test(latest.tag_name) || !Array.isArray(latest.assets)) {
     throw new Error("发布清单格式无效");
   }
+  const build = Number(latest.build) || 0;
+  const suffix = build > 0 ? `?b=${build}` : "";
   const downloads = latest.assets
     .filter(({ name }) => /^(VNT[.]Desktop_[0-9.]+_windows_x64(-setup[.]exe|[.]msi)|vnt2-[a-zA-Z0-9_-]+-v[0-9.]+[.]zip)$/.test(name))
     .filter(({ size, digest }) => Number.isSafeInteger(size) && size > 0 && size <= 128 * 1024 * 1024 && /^sha256:[a-f0-9]{64}$/.test(digest))
-    .map(({ name, size, digest }) => ({ name, size, digest, url: `${RELEASES_URL}/download/${latest.tag_name}/${name}` }));
+    .map(({ name, size, digest }) => ({ name, size, digest, url: `${RELEASES_URL}/download/${latest.tag_name}/${name}${suffix}` }));
   if (!downloads.length && requireDownloads) throw new Error("镜像未提供完整的下载信息");
   return {
     version: latest.tag_name.slice(1),
@@ -69,7 +71,8 @@ const parseManifest = (latest, requireDownloads = false) => {
 };
 
 const fetchRelease = async (endpoint) => {
-  const response = await fetch(endpoint, {
+  const sep = endpoint.includes("?") ? "&" : "?";
+  const response = await fetch(`${endpoint}${sep}t=${Math.floor(Date.now() / 1000)}`, {
     signal: AbortSignal.timeout(8000),
     cache: "no-store",
     credentials: "omit",

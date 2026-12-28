@@ -190,6 +190,7 @@ async fn fetch_manifest(
     };
     let mut res = c
         .get(url)
+        .header(reqwest::header::CACHE_CONTROL, "no-cache")
         .timeout(Duration::from_secs(12))
         .send()
         .await?
