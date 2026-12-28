@@ -166,6 +166,7 @@ export const detachSubscription = (fileName) => postAction("/api/subscription/de
 
 export const getUpdateStatus = () => request("/api/update/status", { cache: "no-store", signal: AbortSignal.timeout(5000) });
 export const checkCoreUpdate = () => request("/api/update/check", { cache: "no-store" });
+export const getUpdateManifest = () => request("/api/update/manifest", { cache: "no-store" });
 export const startCoreUpdate = tag => request("/api/update/start", {
   method: "POST", headers: jsonHeaders, body: JSON.stringify({ tag }),
 });

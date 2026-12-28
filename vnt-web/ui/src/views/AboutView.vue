@@ -1,14 +1,14 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { useAppStore } from "../stores/app";
-import { getVersion, getUpdateStatus, checkCoreUpdate, startCoreUpdate, restartCore } from "../api";
+import { getVersion, getUpdateStatus, checkCoreUpdate, getUpdateManifest, startCoreUpdate, restartCore } from "../api";
 import { withMirrors, fetchAsset } from "../utils/release";
 import vntIcon from "../assets/vnt-icon.png";
 
 const PROJECT_URL = "https://github.com/jjundot/vnt";
 const RELEASES_URL = `${PROJECT_URL}/releases`;
 
-const RELEASES_API = "https://api.github.com/repos/jjundot/vnt/releases?per_page=20";
+const MANIFEST_URL = `${RELEASES_URL}/latest/download/release-manifest.json`;
 
 const app = useAppStore();
 const checking = ref(false);
@@ -40,28 +40,31 @@ const openUrl = async (url) => {
   }
 };
 
-const fetchRelease = async (endpoint) => {
-  const response = await fetch(endpoint, {
-    signal: AbortSignal.timeout(8000),
-    cache: "no-store",
-  });
-  if (!response.ok) throw new Error(`GitHub 返回 ${response.status}`);
-  const releases = (await response.json()).filter(
-    (release) => !release.draft && !release.prerelease && /^v[0-9]+[.][0-9]+[.][0-9]+$/.test(release.tag_name) && Array.isArray(release.assets),
-  );
-  releases.sort((a, b) => compareVersions(b.tag_name, a.tag_name));
-  const latest = releases[0];
-  if (!latest) throw new Error("没有找到可用的发布版本");
+const parseManifest = (latest, requireDownloads = false) => {
+  if (!latest || !/^v[0-9]+[.][0-9]+[.][0-9]+$/.test(latest.tag_name) || !Array.isArray(latest.assets)) {
+    throw new Error("发布清单格式无效");
+  }
   const downloads = latest.assets
-      .filter(({ name }) => /^(VNT[.]Desktop_[0-9.]+_windows_x64(-setup[.]exe|[.]msi)|vnt2-[a-zA-Z0-9_-]+-v[0-9.]+[.]zip)$/.test(name))
-      .filter(({ size, digest }) => Number.isSafeInteger(size) && size > 0 && size <= 128 * 1024 * 1024 && /^sha256:[a-f0-9]{64}$/.test(digest))
-      .map(({ name, size, digest }) => ({ name, size, digest, url: `${RELEASES_URL}/download/${latest.tag_name}/${name}` }));
-  if (!downloads.length && endpoint !== RELEASES_API) throw new Error("镜像未提供完整的下载信息");
+    .filter(({ name }) => /^(VNT[.]Desktop_[0-9.]+_windows_x64(-setup[.]exe|[.]msi)|vnt2-[a-zA-Z0-9_-]+-v[0-9.]+[.]zip)$/.test(name))
+    .filter(({ size, digest }) => Number.isSafeInteger(size) && size > 0 && size <= 128 * 1024 * 1024 && /^sha256:[a-f0-9]{64}$/.test(digest))
+    .map(({ name, size, digest }) => ({ name, size, digest, url: `${RELEASES_URL}/download/${latest.tag_name}/${name}` }));
+  if (!downloads.length && requireDownloads) throw new Error("镜像未提供完整的下载信息");
   return {
     version: latest.tag_name.slice(1),
     downloads,
     url: `${RELEASES_URL}/tag/${encodeURIComponent(latest.tag_name)}`,
   };
+};
+
+const fetchRelease = async (endpoint) => {
+  const response = await fetch(endpoint, {
+    signal: AbortSignal.timeout(8000),
+    cache: "no-store",
+    credentials: "omit",
+    referrerPolicy: "no-referrer",
+  });
+  if (!response.ok) throw new Error(`镜像返回 ${response.status}`);
+  return parseManifest(await response.json(), endpoint !== MANIFEST_URL);
 };
 
 const downloading = ref(false);
@@ -170,7 +173,13 @@ const checkUpdate = async () => {
       }
       return;
     }
-    const latest = await withMirrors(prefix => fetchRelease(prefix + RELEASES_API), source => { message.value = `${source} · 正在检查更新…`; });
+    let latest;
+    try {
+      message.value = "正在通过代理检查更新…";
+      latest = parseManifest(await getUpdateManifest());
+    } catch {
+      latest = await withMirrors(prefix => fetchRelease(prefix + MANIFEST_URL), source => { message.value = `${source} · 正在检查更新…`; });
+    }
     if (compareVersions(latest.version, currentVersion.value) <= 0) {
       resultKind.value = "latest";
       message.value = "当前已是最新版本";

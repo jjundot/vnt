@@ -1295,6 +1295,13 @@ async fn update_check() -> Json<ApiResponse<String>> {
     })
 }
 
+async fn update_manifest() -> Json<ApiResponse<vnt_core::updater::Release>> {
+    Json(match vnt_core::updater::manifest().await {
+        Ok(release) => ApiResponse::success(release),
+        Err(err) => ApiResponse::error(err.to_string()),
+    })
+}
+
 fn running_networks(state: &HttpAppState) -> Vec<String> {
     state
         .inner
@@ -1330,6 +1337,7 @@ fn api_router(state: HttpAppState, runtime: ServiceRuntime) -> Router {
     Router::new()
         .route("/api/version", get(get_version))
         .route("/api/update/check", get(update_check))
+        .route("/api/update/manifest", get(update_manifest))
         .route("/api/update/start", post(update_start))
         .route("/api/core/restart", post(restart_core))
         .route(
@@ -3977,6 +3985,7 @@ config_name = "local-label"
         for (method, path) in [
             ("GET", "/api/update/status"),
             ("GET", "/api/update/check"),
+            ("GET", "/api/update/manifest"),
             ("POST", "/api/update/start"),
             ("POST", "/api/core/restart"),
         ] {

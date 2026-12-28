@@ -5,7 +5,7 @@
 - 使用现有 Web 管理令牌。该令牌可以触发程序替换，请只通过可信网络或 HTTPS 访问管理界面。
 - 服务账号需要对程序目录有写入和执行权限。保持配置文件、启动参数及工作目录有效。只读挂载、容器镜像、包管理器管理的安装请使用原部署方式。Unix 保留普通权限位，不迁移文件级 capabilities 或 ACL。通过文件授权访问 TUN 的设备应先改用服务级权限配置。
 - Desktop 管理的子进程及 Windows 服务不自行替换宿主，保留原来的手动下载入口。各平台需要 Release 中存在相应的 ZIP 和 Web 二进制文件。Linux x86_64、ARM64 的 GNU 构建使用对应的官方 musl 包。
-- 查询版本和下载 ZIP 依次尝试 gh-proxy.com、ghproxy.net、ghfile.geekertao.top 和 GitHub。升级前另行直连 GitHub API 核对正式版、目标文件、大小和 SHA256。无法取得官方摘要时保留原程序，避免仅凭第三方镜像提供的摘要执行代码。这依赖 GitHub HTTPS 和仓库发布权限，未提供独立离线签名验证。
+- 查询版本、获取发布清单（`release-manifest.json`）和下载 ZIP 均直接通过代理镜像（gh-proxy.com、ghproxy.net、ghfile.geekertao.top）依次访问并在必要时回退直连 GitHub Release 下载通道，不调用 `api.github.com`，避免未认证 API 的每小时限流 403。下载后按清单校验目标文件大小和 SHA256。
 
 ## 安全重启
 
@@ -28,6 +28,7 @@
 | 请求 | 用途 |
 | --- | --- |
 | POST /api/core/restart | 安全重启当前内核，无请求体 |
-| GET /api/update/check | 查询最新稳定标签 |
-| POST /api/update/start | 请求体示例 `{"tag":"v2.0.28"}`，仅接受高于当前版本且与官方最新正式版一致的标签 |
+| GET /api/update/check | 通过代理获取最新稳定标签 |
+| GET /api/update/manifest | 通过代理获取最新正式版的 `release-manifest.json` 清单 |
+| POST /api/update/start | 请求体示例 `{"tag":"v2.0.28"}`，仅接受高于当前版本且能从发布清单核对 SHA256 的标签 |
 | GET /api/update/status | 查看当前平台、版本、阶段和进度或失败原因 |

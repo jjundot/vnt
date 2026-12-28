@@ -20,6 +20,8 @@ const MIRRORS: &[&str] = &[
     "https://ghfile.geekertao.top/",
     "",
 ];
+const RELEASES_URL: &str = "https://github.com/jjundot/vnt/releases";
+const MANIFEST_NAME: &str = "release-manifest.json";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const WORK: &str = "VNT_UPDATE_WORK";
 const LIMIT: u64 = 128 << 20;
@@ -86,18 +88,16 @@ fn version(tag: &str) -> Result<[u32; 3]> {
     Ok(values)
 }
 
-#[derive(Deserialize)]
-struct Release {
-    tag_name: String,
-    draft: bool,
-    prerelease: bool,
-    assets: Vec<Asset>,
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Release {
+    pub tag_name: String,
+    pub assets: Vec<Asset>,
 }
-#[derive(Deserialize)]
-struct Asset {
-    name: String,
-    size: u64,
-    digest: Option<String>,
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Asset {
+    pub name: String,
+    pub size: u64,
+    pub digest: Option<String>,
 }
 fn client() -> Result<reqwest::Client> {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -111,6 +111,7 @@ fn client() -> Result<reqwest::Client> {
                     Some(
                         "github.com"
                             | "release-assets.githubusercontent.com"
+                            | "objects.githubusercontent.com"
                             | "gh.dpik.top"
                             | "gh-proxy.com"
                             | "ghproxy.net"
@@ -127,38 +128,55 @@ fn client() -> Result<reqwest::Client> {
         .read_timeout(Duration::from_secs(15))
         .build()?)
 }
-async fn releases(c: &reqwest::Client, prefix: &str) -> Result<Vec<Release>> {
+fn parse_manifest(bytes: &[u8], expected_tag: Option<&str>) -> Result<Release> {
+    let release: Release = serde_json::from_slice(bytes)?;
+    let raw = release
+        .tag_name
+        .strip_prefix('v')
+        .context("发布版本号无效")?;
+    version(raw)?;
+    if let Some(tag) = expected_tag {
+        ensure!(
+            release.tag_name == tag,
+            "发布清单版本与所选版本不一致，请重新检查"
+        );
+    }
+    ensure!(!release.assets.is_empty(), "发布清单未包含安装包");
+    Ok(release)
+}
+async fn fetch_manifest(
+    c: &reqwest::Client,
+    prefix: &str,
+    tag: Option<&str>,
+) -> Result<Release> {
+    let url = match tag {
+        Some(tag) => format!("{prefix}{RELEASES_URL}/download/{tag}/{MANIFEST_NAME}"),
+        None => format!("{prefix}{RELEASES_URL}/latest/download/{MANIFEST_NAME}"),
+    };
     let mut res = c
-        .get(format!(
-            "{prefix}https://api.github.com/repos/jjundot/vnt/releases?per_page=20"
-        ))
+        .get(url)
         .timeout(Duration::from_secs(12))
         .send()
         .await?
         .error_for_status()?;
     let mut data = vec![];
     while let Some(b) = res.chunk().await? {
-        ensure!(data.len() + b.len() <= 4 << 20, "发布列表过大");
+        ensure!(data.len() + b.len() <= 1 << 20, "发布清单过大");
         data.extend_from_slice(&b);
     }
-    Ok(serde_json::from_slice(&data)?)
+    parse_manifest(&data, tag)
 }
-fn stable(list: Vec<Release>) -> Result<Release> {
-    list.into_iter()
-        .filter(|r| !r.draft && !r.prerelease)
-        .filter_map(|r| Some((version(r.tag_name.strip_prefix('v')?).ok()?, r)))
-        .max_by_key(|(v, _)| *v)
-        .map(|(_, r)| r)
-        .context("找不到正式版")
-}
-pub async fn check() -> Result<String> {
+pub async fn manifest() -> Result<Release> {
     let c = client()?;
     for prefix in MIRRORS {
-        if let Ok(r) = releases(&c, prefix).await.and_then(stable) {
-            return Ok(r.tag_name);
+        if let Ok(r) = fetch_manifest(&c, prefix, None).await {
+            return Ok(r);
         }
     }
-    bail!("镜像和官方源均无法获取版本")
+    bail!("代理和直连源均无法获取发布清单")
+}
+pub async fn check() -> Result<String> {
+    Ok(manifest().await?.tag_name)
 }
 
 async fn download(
@@ -217,16 +235,14 @@ fn extract(dir: &Path, mini: bool) -> Result<()> {
 }
 async fn prepare(tag: String, mini: bool, active: Vec<String>) -> Result<()> {
     let c = client()?;
-    // Mirrors are never the trust anchor for a native executable.
-    let r = stable(
-        releases(&c, "")
-            .await
-            .context("无法从 GitHub 独立验证版本，已取消升级")?,
-    )?;
-    ensure!(
-        r.tag_name == tag,
-        "官方最新版本与所选版本不一致，请重新检查"
-    );
+    let mut manifest_res = None;
+    for prefix in MIRRORS {
+        if let Ok(r) = fetch_manifest(&c, prefix, Some(&tag)).await {
+            manifest_res = Some(r);
+            break;
+        }
+    }
+    let r = manifest_res.context("无法获取该版本的发布清单，已取消升级")?;
     let name = format!("vnt2-{}-{tag}.zip", target());
     let asset = r
         .assets
@@ -237,21 +253,23 @@ async fn prepare(tag: String, mini: bool, active: Vec<String>) -> Result<()> {
         .digest
         .as_deref()
         .and_then(|s| s.strip_prefix("sha256:"))
-        .context("官方未提供 SHA256")?;
+        .context("发布清单未提供 SHA256")?;
     ensure!(
-        digest.len() == 64 && (1..=LIMIT).contains(&asset.size),
+        digest.len() == 64
+            && digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && (1..=LIMIT).contains(&asset.size),
         "发布信息无效"
     );
     let dir = trial::workspace()?;
     let archive = dir.join("package.zip");
     for (i, prefix) in MIRRORS.iter().enumerate() {
         report("downloading", format!("正在连接线路 {}", i + 1));
-        let url = format!("{prefix}https://github.com/jjundot/vnt/releases/download/{tag}/{name}");
+        let url = format!("{prefix}{RELEASES_URL}/download/{tag}/{name}");
         if download(&c, url, asset.size, digest, &archive)
             .await
             .is_ok()
         {
-            report("verifying", "已核对官方摘要，正在解压");
+            report("verifying", "已核对文件摘要，正在解压");
             let path = dir.clone();
             tokio::task::spawn_blocking(move || extract(&path, mini)).await??;
             fs::remove_file(archive)?;
@@ -266,7 +284,7 @@ pub fn start(tag: String, active: Vec<String>) -> Result<()> {
         version(tag.strip_prefix('v').context("版本无效")?)? > version(VERSION)?,
         "只能升级到更高版本"
     );
-    reserve("核对官方版本和摘要")?;
+    reserve("获取版本清单和摘要")?;
     tokio::spawn(async move {
         if let Err(e) = prepare(tag, mini, active).await {
             if let Ok(dir) = trial::workspace() {
@@ -337,20 +355,37 @@ async fn perform_restart(
 mod tests {
     use super::*;
     #[test]
-    fn strict_versions_and_sorting() {
+    fn strict_versions_and_manifest_validation() {
         for invalid in ["1.0", "1.0.0-rc1", "1.0.01", "../x", "1.+1.0"] {
             assert!(version(invalid).is_err());
         }
-        let releases = [("v2.0.9", false), ("v2.0.11", true), ("v2.0.10", false)]
-            .into_iter()
-            .map(|(tag, prerelease)| Release {
-                tag_name: tag.into(),
-                draft: false,
-                prerelease,
-                assets: vec![],
-            })
-            .collect();
-        assert_eq!(stable(releases).unwrap().tag_name, "v2.0.10");
+        let body = serde_json::json!({
+            "tag_name": "v2.0.29",
+            "assets": [{
+                "name": "vnt2-x86_64-unknown-linux-musl-v2.0.29.zip",
+                "size": 1024,
+                "digest": format!("sha256:{}", "a".repeat(64)),
+            }]
+        })
+        .to_string();
+        assert_eq!(
+            parse_manifest(body.as_bytes(), None).unwrap().tag_name,
+            "v2.0.29"
+        );
+        assert_eq!(
+            parse_manifest(body.as_bytes(), Some("v2.0.29"))
+                .unwrap()
+                .tag_name,
+            "v2.0.29"
+        );
+        assert!(parse_manifest(body.as_bytes(), Some("v2.0.28")).is_err());
+        assert!(
+            parse_manifest(br#"{"tag_name":"v2.0.29","assets":[]}"#, None).is_err()
+        );
+        assert!(
+            parse_manifest(br#"{"tag_name":"v2.0.29-rc1","assets":[{"name":"a","size":1,"digest":null}]}"#, None)
+                .is_err()
+        );
     }
 
     #[test]

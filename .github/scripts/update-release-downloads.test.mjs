@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   buildDownloadSection,
+  buildReleaseManifest,
   mergeDownloadSection,
 } from "./update-release-downloads.mjs";
 
@@ -46,4 +47,27 @@ test("replaces an existing release download section", () => {
   const merged = mergeDownloadSection(`Release notes\n\n${oldSection}\n`, "new links");
 
   assert.equal(merged, "Release notes\n\nnew links\n");
+});
+
+test("builds sorted release manifest with valid digests and excludes itself", () => {
+  const digestA = `sha256:${"a".repeat(64)}`;
+  const digestB = `sha256:${"b".repeat(64)}`;
+  const manifest = buildReleaseManifest({
+    tag: "v2.0.29",
+    assets: [
+      { name: "release-manifest.json", size: 100, digest: digestA },
+      { name: "vnt2-x86_64-unknown-linux-musl-v2.0.29.zip", size: 200, digest: digestB },
+      { name: "VNT.Desktop_2.0.29_windows_x64-setup.exe", size: 150, digest: digestA },
+      { name: "broken.zip", size: 100, digest: "sha256:short" },
+      { name: "empty.zip", size: 0, digest: digestA },
+    ],
+  });
+
+  assert.deepEqual(manifest, {
+    tag_name: "v2.0.29",
+    assets: [
+      { name: "VNT.Desktop_2.0.29_windows_x64-setup.exe", size: 150, digest: digestA },
+      { name: "vnt2-x86_64-unknown-linux-musl-v2.0.29.zip", size: 200, digest: digestB },
+    ],
+  });
 });

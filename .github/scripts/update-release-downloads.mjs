@@ -54,6 +54,27 @@ const DOWNLOADS = [
   })),
 ];
 
+export function buildReleaseManifest({ tag, assets }) {
+  const entries = (assets || [])
+    .filter(
+      (asset) =>
+        asset &&
+        asset.name &&
+        asset.name !== "release-manifest.json" &&
+        Number.isSafeInteger(asset.size) &&
+        asset.size > 0 &&
+        typeof asset.digest === "string" &&
+        /^sha256:[a-f0-9]{64}$/.test(asset.digest),
+    )
+    .map(({ name, size, digest }) => ({ name, size, digest }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  return {
+    tag_name: tag,
+    assets: entries,
+  };
+}
+
 export function buildDownloadSection({ version, tag, releaseUrl, assetNames }) {
   const rows = DOWNLOADS.flatMap((download) => {
     const filename = download.filename({ version, tag });
@@ -114,6 +135,24 @@ function main() {
       { encoding: "utf8", env: process.env, windowsHide: true },
     ),
   );
+
+  const manifest = buildReleaseManifest({ tag, assets: release.assets || [] });
+  if (manifest.assets.length > 0) {
+    const manifestFile = join(
+      process.env.RUNNER_TEMP || tmpdir(),
+      "release-manifest.json",
+    );
+    try {
+      writeFileSync(manifestFile, `${JSON.stringify(manifest, null, 2)}\n`);
+      execFileSync(
+        "gh",
+        ["release", "upload", tag, manifestFile, "--clobber", "--repo", repository],
+        { stdio: "inherit", env: process.env, windowsHide: true },
+      );
+    } finally {
+      if (existsSync(manifestFile)) unlinkSync(manifestFile);
+    }
+  }
 
   const assetNames = new Set(release.assets.map((asset) => asset.name));
   const releaseUrl = `${serverUrl}/${repository}/releases/download/${tag}`;
