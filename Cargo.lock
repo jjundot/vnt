@@ -128,6 +128,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "arbitrary"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
+dependencies = [
+ "derive_arbitrary",
+]
+
+[[package]]
 name = "arc-swap"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1171,6 +1180,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 dependencies = [
  "serde_core",
+]
+
+[[package]]
+name = "derive_arbitrary"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b034bd7d5f032402a2479444dcc6f74e36a03f31854d41680fb240ef682a1ac"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -6152,7 +6172,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vnt-core"
-version = "2.0.27"
+version = "2.0.28"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -6198,6 +6218,7 @@ dependencies = [
  "socket2",
  "subtle",
  "tcp_ip",
+ "tempfile",
  "time",
  "tokio",
  "tokio-rustls",
@@ -6212,11 +6233,12 @@ dependencies = [
  "winapi",
  "windows-sys 0.61.2",
  "zerocopy",
+ "zip",
 ]
 
 [[package]]
 name = "vnt-desktop"
-version = "2.0.27"
+version = "2.0.28"
 dependencies = [
  "anyhow",
  "log",
@@ -6237,7 +6259,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-ipc"
-version = "2.0.27"
+version = "2.0.28"
 dependencies = [
  "anyhow",
  "cli-table",
@@ -6256,7 +6278,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-jni"
-version = "2.0.27"
+version = "2.0.28"
 dependencies = [
  "anyhow",
  "hex",
@@ -6276,7 +6298,7 @@ dependencies = [
 
 [[package]]
 name = "vnt-web"
-version = "2.0.27"
+version = "2.0.28"
 dependencies = [
  "anyhow",
  "axum",
@@ -6303,7 +6325,7 @@ dependencies = [
 
 [[package]]
 name = "vnt2"
-version = "2.0.27"
+version = "2.0.28"
 dependencies = [
  "anyhow",
  "clap",
@@ -7406,6 +7428,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "zip"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1dcb24d0152526ae49b9b96c1dcf71850ca1e0b882e4e28ed898a93c41334744"
+dependencies = [
+ "arbitrary",
+ "crc32fast",
+ "crossbeam-utils",
+ "flate2",
+ "indexmap 2.14.2",
+ "memchr",
+ "zopfli",
+]
+
+[[package]]
 name = "zlib-rs"
 version = "0.6.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7416,6 +7453,18 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zopfli"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaf7fc5d30c28483d93805c4a5e12b05bbb52407fa67c5f8bd552374cd01fb11"
+dependencies = [
+ "bumpalo",
+ "crc32fast",
+ "log",
+ "simd-adler32",
+]
 
 [[package]]
 name = "zvariant"

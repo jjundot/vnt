@@ -32,9 +32,7 @@ use vnt_core::api::VntApi;
 use vnt_core::context::config::{
     Config as CoreConfig, DeviceMode, PeerAddress, PunchRule, TurnRule, VirtualIp,
 };
-use vnt_core::core::{
-    DEFAULT_MTU, ReloadImpact, RouteControlStatus, inspect_reload_configs,
-};
+use vnt_core::core::{DEFAULT_MTU, ReloadImpact, RouteControlStatus, inspect_reload_configs};
 use vnt_core::geoip::GeoIpStatus;
 use vnt_core::log_manager::{LogEntry, LogManager};
 use vnt_core::managed_config::Subscription;
@@ -1157,6 +1155,7 @@ include!(concat!(env!("OUT_DIR"), "/web-assets.rs"));
 /// VNT 业务服务。独立 Web 程序与需要进程内嵌入的调用方共用同一组 handler。
 #[derive(Clone)]
 pub struct VntService {
+    state: Option<HttpAppState>,
     router: Router,
 }
 
@@ -1209,6 +1208,7 @@ impl VntService {
         }
 
         Ok(Self {
+            state: Some(state.clone()),
             router: api_router(state, runtime),
         })
     }
@@ -1254,6 +1254,17 @@ impl VntService {
     ) -> anyhow::Result<tokio::task::JoinHandle<anyhow::Result<()>>> {
         let listener = TcpListener::bind(addr).await?;
         let actual_addr = listener.local_addr()?;
+        if let Some(state) = self.state.clone() {
+            vnt_core::updater::heartbeat(move |names| {
+                let inner = state.inner.lock();
+                names.iter().all(|name| {
+                    inner
+                        .instances
+                        .get(name)
+                        .is_some_and(|i| i.status == VntStatus::Running)
+                })
+            });
+        }
         let app = http_router(self.router.clone(), token, token_file);
         log::info!("HTTP API Listening on http://{}", actual_addr);
         Ok(tokio::spawn(async move {
@@ -1271,11 +1282,60 @@ pub fn generate_access_token() -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateRequest {
+    tag: String,
+}
+
+async fn update_check() -> Json<ApiResponse<String>> {
+    Json(match vnt_core::updater::check().await {
+        Ok(tag) => ApiResponse::success(tag),
+        Err(err) => ApiResponse::error(err.to_string()),
+    })
+}
+
+fn running_networks(state: &HttpAppState) -> Vec<String> {
+    state
+        .inner
+        .lock()
+        .instances
+        .iter()
+        .filter(|(_, inst)| inst.status == VntStatus::Running)
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+async fn restart_core(State(state): State<HttpAppState>) -> Json<ApiResponse<()>> {
+    Json(match vnt_core::updater::restart(running_networks(&state)) {
+        Ok(()) => ApiResponse::success(()),
+        Err(err) => ApiResponse::error(err.to_string()),
+    })
+}
+
+async fn update_start(
+    State(state): State<HttpAppState>,
+    Json(req): Json<UpdateRequest>,
+) -> Json<ApiResponse<()>> {
+    let active = running_networks(&state);
+    Json(match vnt_core::updater::start(req.tag, active) {
+        Ok(()) => ApiResponse::success(()),
+        Err(err) => ApiResponse::error(err.to_string()),
+    })
+}
+
 fn api_router(state: HttpAppState, runtime: ServiceRuntime) -> Router {
     let get_runtime =
         move || async move { Json(ApiResponse::success(runtime.as_str().to_string())) };
     Router::new()
         .route("/api/version", get(get_version))
+        .route("/api/update/check", get(update_check))
+        .route("/api/update/start", post(update_start))
+        .route("/api/core/restart", post(restart_core))
+        .route(
+            "/api/update/status",
+            get(|| async { Json(ApiResponse::success(vnt_core::updater::status())) }),
+        )
         .route("/api/runtime", get(get_runtime))
         .route("/api/info", get(get_info))
         .route("/api/peers", get(get_peers))
@@ -2337,7 +2397,11 @@ async fn reload_vnt_handler(
             .vnt
             .as_ref()
             .and_then(|v| v.start_config.subscription.clone())
-            .or_else(|| inst.start_config.as_ref().and_then(|c| c.subscription.clone()));
+            .or_else(|| {
+                inst.start_config
+                    .as_ref()
+                    .and_then(|c| c.subscription.clone())
+            });
         let prev_name = inst
             .vnt
             .as_ref()
@@ -3875,6 +3939,7 @@ config_name = "local-label"
     #[tokio::test]
     async fn test_ipc_request_uses_in_process_router() {
         let service = VntService {
+            state: None,
             router: api_router(new_test_state(), ServiceRuntime::StandaloneWeb),
         };
         let response = service.request("GET", "/api/version", None).await.unwrap();
@@ -3890,6 +3955,7 @@ config_name = "local-label"
         assert_eq!(response["data"], "standalone_web");
 
         let desktop_service = VntService {
+            state: None,
             router: api_router(new_test_state(), ServiceRuntime::DesktopWeb),
         };
         let response = desktop_service
@@ -3908,6 +3974,26 @@ config_name = "local-label"
             token.clone(),
             None,
         );
+        for (method, path) in [
+            ("GET", "/api/update/status"),
+            ("GET", "/api/update/check"),
+            ("POST", "/api/update/start"),
+            ("POST", "/api/core/restart"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+
         let unauthorized = app
             .clone()
             .oneshot(

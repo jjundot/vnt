@@ -33,3 +33,6 @@ pub(crate) mod runtime_config;
 pub mod internal_bench {
     pub use crate::tunnel_core::p2p::route_table::{Route, RouteTable};
 }
+
+#[cfg(feature = "updater")]
+pub mod updater;

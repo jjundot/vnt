@@ -1,4 +1,8 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!(
+        "cargo:rustc-env=VNT_BUILD_TARGET={}",
+        std::env::var("TARGET")?
+    );
     let mut config = prost_build::Config::new();
 
     match protoc_bin_vendored::protoc_bin_path() {

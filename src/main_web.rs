@@ -97,6 +97,8 @@ fn main() {
     }
 }
 
+static SESSION_TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 fn run() -> anyhow::Result<()> {
     let args = Args::parse();
 
@@ -107,11 +109,15 @@ fn run() -> anyhow::Result<()> {
         }
     }
 
+    if args.desktop_config.is_none() {
+        vnt_core::updater::enable(cfg!(feature = "mini"))?;
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("创建异步运行时失败")?
-        .block_on(run_server(args, None, || Ok(())))
+        .block_on(run_server(args, None, || Ok(())))?;
+    vnt_core::updater::supervise(SESSION_TOKEN.get().context("缺少管理会话")?)
 }
 
 pub(crate) async fn run_server(
@@ -149,6 +155,7 @@ pub(crate) async fn run_server(
     let token = args
         .token
         .or(pinned)
+        .or_else(vnt_core::updater::inherited_token)
         .unwrap_or_else(vnt_web::generate_access_token);
     if reused_pinned_token {
         log::info!("Web access is using the pinned token");
@@ -157,6 +164,7 @@ pub(crate) async fn run_server(
         log::info!("Web access URL: {}", web_access_url(addr, &token));
     }
 
+    let _ = SESSION_TOKEN.set(token.clone());
     let service = vnt_web::VntService::new(args.conf).await?;
     let cancellation = CancellationToken::new();
     let mut handle = service
@@ -178,6 +186,7 @@ pub(crate) async fn run_server(
             bail!("管理接口意外退出");
         }
         result = shutdown => result?,
+        _ = vnt_core::updater::switching() => {},
     }
     cancellation.cancel();
     if let Ok(result) = tokio::time::timeout(std::time::Duration::from_secs(3), &mut handle).await {

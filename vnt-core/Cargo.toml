@@ -1,10 +1,11 @@
 [package]
 name = "vnt-core"
-version = "2.0.27"
+version = "2.0.28"
 edition = "2024"
 license = "Apache-2.0"
 
 [features]
+updater = ["dep:reqwest", "dep:zip", "dep:tempfile"]
 default = ["quic", "wss", "dynamic-http", "route-manager", "fec", "builtin-geoip"]
 quic = ["dep:quinn", "dep:rcgen"]
 wss = ["dep:tokio-tungstenite", "dep:tungstenite"]
@@ -16,6 +17,8 @@ builtin-geoip = []
 internal-bench = []
 
 [dependencies]
+zip = { version = "2.4.2", default-features = false, features = ["deflate"], optional = true }
+tempfile = { version = "3", optional = true }
 
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true, features = ["codec"] }

@@ -65,6 +65,8 @@ VNT组网可使用VNT桌面客户端、`vnt2_web`和`vnt2_cli`。
 - 界面展示:
 ![](web.png)
 
+在「关于 → 软件更新」中，可以对当前连接的独立 Web 服务执行[在线升级和启动失败回滚](docs/web-update.md)。
+
 #### 用 vnt2_cli 组网
 
 ```bash

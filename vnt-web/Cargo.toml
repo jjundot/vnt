@@ -1,6 +1,6 @@
 [package]
 name = "vnt-web"
-version = "2.0.27"
+version = "2.0.28"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -14,7 +14,7 @@ fec = ["vnt-core/fec"]
 builtin-geoip = ["vnt-core/builtin-geoip"]
 
 [dependencies]
-vnt-core.workspace = true
+vnt-core = { workspace = true, features = ["updater"] }
 tokio = { workspace = true, features = ["full"] }
 axum = "0.8.8"
 tower-http = { version = "0.7", features = ["cors"] }
