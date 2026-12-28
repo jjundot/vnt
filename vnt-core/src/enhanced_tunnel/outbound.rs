@@ -99,10 +99,11 @@ impl EnhancedOutbound {
     }
 
     #[cfg(target_os = "android")]
-    pub(crate) fn try_handle_android_tun_outbound(&self, packet: &[u8]) -> bool {
-        self.android_tun_dns
-            .get()
-            .is_some_and(|bridge| bridge.try_handle_tun_outbound(packet))
+    pub(crate) async fn try_handle_android_tun_outbound(&self, packet: &[u8]) -> bool {
+        match self.android_tun_dns.get() {
+            Some(bridge) => bridge.try_handle_tun_outbound(packet).await,
+            None => false,
+        }
     }
 
     pub async fn ipv4_outbound(&self, data: TransmissionBytes) {

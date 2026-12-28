@@ -853,7 +853,7 @@ async fn out_device_loop(
             }
         } else {
             #[cfg(target_os = "android")]
-            if enhanced_outbound.try_handle_android_tun_outbound(bytes_mut.as_ref()) {
+            if enhanced_outbound.try_handle_android_tun_outbound(bytes_mut.as_ref()).await {
                 continue;
             }
             #[cfg(target_os = "android")]

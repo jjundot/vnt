@@ -595,6 +595,9 @@ impl ServerTurnManager {
         reverse_proxy
             .sync(&mut self.transport_client, data_handler.network_addr())
             .await?;
+        data_handler
+            .handle_subnet_sync(&mut self.transport_client)
+            .await?;
         let mut path_changes = self.policy.subscribe_peer();
         let mut time = crate::utils::time::now_ts_ms();
         let mut ping_interval = tokio::time::interval(Duration::from_secs(5));

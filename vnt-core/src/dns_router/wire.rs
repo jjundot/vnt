@@ -2,6 +2,8 @@ use std::net::Ipv4Addr;
 
 pub const QTYPE_A: u16 = 1;
 pub const QTYPE_AAAA: u16 = 28;
+pub const QTYPE_SVCB: u16 = 64;
+pub const QTYPE_HTTPS: u16 = 65;
 pub const QCLASS_IN: u16 = 1;
 
 pub const RCODE_NOERROR: u8 = 0;

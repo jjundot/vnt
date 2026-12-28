@@ -1,31 +1,31 @@
-//! Non-root Android in-TUN Split DNS interception, in-tunnel overseas DNS forwarding,
-//! and external IPv6 administrative rejection.
-//!
-//! When Android runs without root, `VpnService` routes a dedicated virtual DNS IP
-//! (`198.18.0.2/32`) into the TUN descriptor. Queries sent by Android's resolver to
-//! `198.18.0.2:53` are intercepted directly in the TUN outbound loop, answered by the
-//! in-process `SplitDnsRuntime`, and written back to TUN. Overseas upstream queries
-//! are injected directly into VNT's `EnhancedOutbound` (bypassing Android's
-//! `addDisallowedApplication` VPN exclusion) and matched on tunnel inbound.
+//! Non-root Android in-TUN Split DNS interception (UDP + TCP), in-tunnel overseas DNS
+//! forwarding, userspace direct-bypass NAT for `geoip:cn` / `direct_route` (keeping
+//! Android `VpnService.Builder` `LinkProperties` lightweight), and external IPv6 rejection.
 
 use crate::context::SharedNetworkAddr;
 use crate::dns_router::DnsGatewayOverrides;
 use crate::dns_router::server::SplitDnsQueryHandler;
 use crate::enhanced_tunnel::outbound::EnhancedOutbound;
+use crate::geoip::GeoIpManager;
 use crate::protocol::transmission::TransmissionBytes;
-use arc_swap::ArcSwapOption;
+use crate::utils::task_control::{SubTask, TaskGroup};
+use arc_swap::{ArcSwap, ArcSwapOption};
+use ipnet::Ipv4Net;
 use parking_lot::Mutex;
 use pnet_packet::Packet;
 use pnet_packet::ip::IpNextHeaderProtocols;
 use pnet_packet::ipv4::{Ipv4Packet, MutableIpv4Packet, checksum as ipv4_checksum};
 use pnet_packet::udp::{MutableUdpPacket, UdpPacket, ipv4_checksum as udp_checksum};
+use rustp2p_core::socket::LocalInterface;
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tcp_ip::{IpStack, IpStackConfig, IpStackRecv, IpStackSend};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::Sender;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, oneshot};
 
 /// Dedicated RFC 2544 virtual DNS IP routed into Android TUN in non-root Smart mode.
 pub const ANDROID_TUN_DNS_IP: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
@@ -35,13 +35,62 @@ const MAX_CONCURRENT_TUN_DNS_QUERIES: usize = 128;
 const IPPROTO_UDP: u8 = 17;
 const PACKET_HEADROOM: usize = 64;
 const PACKET_TAILROOM: usize = 64;
+const DIRECT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const DIRECT_UDP_GC_INTERVAL: Duration = Duration::from_secs(60);
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) struct DirectBypassRules {
+    geoip: GeoIpManager,
+    direct_cidrs: Vec<Ipv4Net>,
+    force_tunnel: Vec<Ipv4Net>,
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+impl DirectBypassRules {
+    pub(crate) fn new(
+        geoip: GeoIpManager,
+        direct_cidrs: Vec<Ipv4Net>,
+        force_tunnel: Vec<Ipv4Net>,
+    ) -> Self {
+        Self {
+            geoip,
+            direct_cidrs,
+            force_tunnel,
+        }
+    }
+
+    pub(crate) fn should_bypass(&self, dest: Ipv4Addr) -> bool {
+        if dest == ANDROID_TUN_DNS_IP
+            || dest.is_loopback()
+            || dest.is_multicast()
+            || dest.is_broadcast()
+            || dest.is_unspecified()
+        {
+            return false;
+        }
+        if self.force_tunnel.iter().any(|net| net.contains(&dest)) {
+            return false;
+        }
+        self.geoip.contains(dest) || self.direct_cidrs.iter().any(|net| net.contains(&dest))
+    }
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+struct AndroidDirectBypass {
+    mtu: u16,
+    ip_stack_send: Arc<IpStackSend>,
+    rules: Arc<ArcSwap<DirectBypassRules>>,
+    task_group: TaskGroup,
+}
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) struct AndroidTunDnsBridge {
     network: SharedNetworkAddr,
     outbound: OnceLock<EnhancedOutbound>,
     tun_sender: OnceLock<Sender<TransmissionBytes>>,
-    dns_handler: ArcSwapOption<SplitDnsQueryHandler>,
+    dns_handler: Arc<ArcSwapOption<SplitDnsQueryHandler>>,
+    direct_bypass: ArcSwapOption<AndroidDirectBypass>,
+    direct_bypass_lock: AsyncMutex<()>,
     reject_external_ipv6: AtomicBool,
     pending_count: AtomicUsize,
     pending: Mutex<HashMap<(u16, Ipv4Addr), oneshot::Sender<Vec<u8>>>>,
@@ -69,7 +118,9 @@ impl AndroidTunDnsBridge {
             network,
             outbound: OnceLock::new(),
             tun_sender: OnceLock::new(),
-            dns_handler: ArcSwapOption::empty(),
+            dns_handler: Arc::new(ArcSwapOption::empty()),
+            direct_bypass: ArcSwapOption::empty(),
+            direct_bypass_lock: AsyncMutex::new(()),
             reject_external_ipv6: AtomicBool::new(false),
             pending_count: AtomicUsize::new(0),
             pending: Mutex::new(HashMap::new()),
@@ -92,6 +143,60 @@ impl AndroidTunDnsBridge {
 
     pub(crate) fn set_reject_external_ipv6(&self, reject: bool) {
         self.reject_external_ipv6.store(reject, Ordering::Release);
+    }
+
+    /// Starts or updates the in-process userspace NAT stack used in Android non-root Smart
+    /// mode to forward `geoip:cn` / `direct_route` traffic directly out the physical network
+    /// and handle TCP DNS fallback on `198.18.0.2:53`, avoiding thousands of Android VPN routes.
+    pub(crate) async fn enable_direct_bypass(
+        &self,
+        parent_task_group: &TaskGroup,
+        mtu: u16,
+        rules: DirectBypassRules,
+        physical_interface: Option<LocalInterface>,
+    ) -> anyhow::Result<()> {
+        let _guard = self.direct_bypass_lock.lock().await;
+        if let Some(existing) = self.direct_bypass.load().as_ref()
+            && existing.mtu == mtu
+            && !existing.task_group.is_stopped()
+        {
+            existing.rules.store(Arc::new(rules));
+            return Ok(());
+        }
+        let Some(tun_sender) = self.tun_sender.get().cloned() else {
+            return Ok(());
+        };
+        if let Some(old) = self.direct_bypass.swap(None) {
+            old.task_group.stop_and_join().await;
+        }
+        let child_group = parent_task_group.child_scope();
+        let ip_stack_config = IpStackConfig::builder().mtu(mtu).build();
+        let (ip_stack, ip_stack_send, ip_stack_recv) = tcp_ip::ip_stack(ip_stack_config)?;
+        start_direct_tcp_and_dns(
+            &child_group,
+            &ip_stack,
+            self.dns_handler.clone(),
+            physical_interface.clone(),
+        )
+        .await?;
+        start_direct_udp(&child_group, &ip_stack, physical_interface).await?;
+        child_group.spawn(async move {
+            direct_stack_recv_task(ip_stack_recv, tun_sender).await;
+        });
+        self.direct_bypass.store(Some(Arc::new(AndroidDirectBypass {
+            mtu,
+            ip_stack_send: Arc::new(ip_stack_send),
+            rules: Arc::new(ArcSwap::from_pointee(rules)),
+            task_group: child_group,
+        })));
+        Ok(())
+    }
+
+    pub(crate) async fn disable_direct_bypass(&self) {
+        let _guard = self.direct_bypass_lock.lock().await;
+        if let Some(old) = self.direct_bypass.swap(None) {
+            old.task_group.stop_and_join().await;
+        }
     }
 
     fn alloc_port(&self) -> u16 {
@@ -194,15 +299,15 @@ impl AndroidTunDnsBridge {
     }
 
     /// Inspects an outbound packet read from the Android TUN descriptor.
-    /// Returns `true` if the packet was intercepted (either answered by in-process
-    /// Split DNS or rejected as external IPv6 in non-root Full mode).
-    pub(crate) fn try_handle_tun_outbound(&self, packet: &[u8]) -> bool {
+    /// Returns `true` if the packet was intercepted (in-process Split DNS UDP/TCP,
+    /// direct-bypass CN traffic, or external IPv6 rejection in non-root Full mode).
+    pub(crate) async fn try_handle_tun_outbound(&self, packet: &[u8]) -> bool {
         let Some(&first) = packet.first() else {
             return false;
         };
         let version = first >> 4;
         if version == 4 {
-            return self.try_handle_tun_dns_ipv4(packet);
+            return self.try_handle_tun_ipv4(packet).await;
         }
         if version == 6 && self.reject_external_ipv6.load(Ordering::Acquire) {
             return self.try_reject_external_ipv6(packet);
@@ -210,22 +315,48 @@ impl AndroidTunDnsBridge {
         false
     }
 
-    fn try_handle_tun_dns_ipv4(&self, packet: &[u8]) -> bool {
-        let handler = self.dns_handler.load();
-        let Some(handler) = handler.as_ref() else {
-            return false;
-        };
+    async fn try_handle_tun_ipv4(&self, packet: &[u8]) -> bool {
         let Some(ipv4) = Ipv4Packet::new(packet) else {
             return false;
         };
-        if ipv4.get_destination() != ANDROID_TUN_DNS_IP {
-            return false;
+        let dest = ipv4.get_destination();
+        if dest == ANDROID_TUN_DNS_IP {
+            let handler = self.dns_handler.load();
+            if handler.is_none() {
+                return false;
+            }
+            match ipv4.get_next_level_protocol() {
+                IpNextHeaderProtocols::Udp => {
+                    return self.handle_tun_dns_udp(&ipv4, Arc::clone(handler.as_ref().unwrap()));
+                }
+                IpNextHeaderProtocols::Tcp => {
+                    if let Some(bypass) = self.direct_bypass.load().as_ref() {
+                        let _ = bypass.ip_stack_send.send_ip_packet(packet).await;
+                    }
+                    return true;
+                }
+                _ => return true,
+            }
         }
-        if ipv4.get_next_level_protocol() != IpNextHeaderProtocols::Udp {
-            // Non-UDP packets (e.g. TCP fallback/ICMP) to the virtual DNS IP are
-            // dropped locally instead of leaking into the overlay.
+        if let Some(bypass) = self.direct_bypass.load().as_ref()
+            && bypass.rules.load().should_bypass(dest)
+        {
+            if matches!(
+                ipv4.get_next_level_protocol(),
+                IpNextHeaderProtocols::Tcp | IpNextHeaderProtocols::Udp
+            ) {
+                let _ = bypass.ip_stack_send.send_ip_packet(packet).await;
+            }
             return true;
         }
+        false
+    }
+
+    fn handle_tun_dns_udp(
+        &self,
+        ipv4: &Ipv4Packet<'_>,
+        handler: Arc<SplitDnsQueryHandler>,
+    ) -> bool {
         let Some(udp) = UdpPacket::new(ipv4.payload()) else {
             return true;
         };
@@ -241,7 +372,6 @@ impl AndroidTunDnsBridge {
         let client_ip = ipv4.get_source();
         let client_port = udp.get_source();
         let req = udp.payload().to_vec();
-        let handler = Arc::clone(handler);
         tokio::spawn(async move {
             let _permit = permit;
             if let Some(resp) = handler.handle_packet(IpAddr::V4(client_ip), &req).await
@@ -274,6 +404,243 @@ impl AndroidTunDnsBridge {
         }
         true
     }
+}
+
+async fn direct_stack_recv_task(
+    mut ip_stack_recv: IpStackRecv,
+    tun_sender: Sender<TransmissionBytes>,
+) {
+    loop {
+        let mut bytes = TransmissionBytes::new_offset_zeroed(PACKET_HEADROOM);
+        let len = match ip_stack_recv.recv(&mut bytes).await {
+            Ok(len) => len,
+            Err(error) => {
+                log::debug!("android direct bypass stack recv stopped: {error}");
+                break;
+            }
+        };
+        if len == 0 || bytes.set_len(len).is_err() {
+            continue;
+        }
+        if tun_sender.send(bytes).await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn start_direct_tcp_and_dns(
+    task_group: &TaskGroup,
+    ip_stack: &IpStack,
+    dns_handler: Arc<ArcSwapOption<SplitDnsQueryHandler>>,
+    physical_interface: Option<LocalInterface>,
+) -> anyhow::Result<()> {
+    let mut tcp_listener = tcp_ip::tcp::TcpListener::bind_all(ip_stack.clone()).await?;
+    let group = task_group.clone();
+    task_group.spawn(async move {
+        let dns_target = SocketAddr::V4(SocketAddrV4::new(ANDROID_TUN_DNS_IP, 53));
+        loop {
+            let (stream, _) = match tcp_listener.accept().await {
+                Ok(v) => v,
+                Err(error) => {
+                    log::debug!("android direct tcp listener stopped: {error}");
+                    break;
+                }
+            };
+            let (Ok(dst), Ok(src)) = (stream.local_addr(), stream.peer_addr()) else {
+                continue;
+            };
+            if dst == dns_target {
+                let dns_handler = dns_handler.clone();
+                group.spawn(async move {
+                    handle_tun_dns_tcp_stream(stream, src.ip(), dns_handler).await;
+                });
+            } else {
+                let physical_interface = physical_interface.clone();
+                group.spawn(async move {
+                    if let Err(error) =
+                        forward_direct_tcp(stream, dst, physical_interface.as_ref()).await
+                    {
+                        log::debug!("android direct tcp {src}->{dst} ended: {error}");
+                    }
+                });
+            }
+        }
+    });
+    Ok(())
+}
+
+async fn handle_tun_dns_tcp_stream(
+    mut stream: tcp_ip::tcp::TcpStream,
+    peer_ip: IpAddr,
+    dns_handler: Arc<ArcSwapOption<SplitDnsQueryHandler>>,
+) {
+    loop {
+        let exchange = async {
+            let len = usize::from(stream.read_u16().await?);
+            if len == 0 || len > 16 * 1024 {
+                return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
+            }
+            let mut req = vec![0u8; len];
+            stream.read_exact(&mut req).await?;
+            let handler = dns_handler
+                .load_full()
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
+            let resp = handler
+                .handle_packet(peer_ip, &req)
+                .await
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+            let resp_len = u16::try_from(resp.len())
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+            stream.write_u16(resp_len).await?;
+            stream.write_all(&resp).await?;
+            stream.flush().await
+        };
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(10), exchange).await,
+            Ok(Ok(()))
+        ) {
+            break;
+        }
+    }
+}
+
+async fn forward_direct_tcp(
+    mut inner_stream: tcp_ip::tcp::TcpStream,
+    dst: SocketAddr,
+    physical_interface: Option<&LocalInterface>,
+) -> anyhow::Result<()> {
+    let mut outbound = crate::utils::socket::connect_tcp(dst, physical_interface).await?;
+    let _ = outbound.set_nodelay(true);
+    tokio::io::copy_bidirectional(&mut inner_stream, &mut outbound).await?;
+    Ok(())
+}
+
+struct DirectUdpEntry {
+    socket: Arc<tokio::net::UdpSocket>,
+    last_active: Instant,
+    inbound_task: SubTask,
+}
+
+type DirectUdpTable = Arc<AsyncMutex<HashMap<(SocketAddr, SocketAddr), DirectUdpEntry>>>;
+
+async fn start_direct_udp(
+    task_group: &TaskGroup,
+    ip_stack: &IpStack,
+    physical_interface: Option<LocalInterface>,
+) -> anyhow::Result<()> {
+    let inner_socket = Arc::new(tcp_ip::udp::UdpSocket::bind_all(ip_stack.clone()).await?);
+    let nat_table: DirectUdpTable = Arc::new(AsyncMutex::new(HashMap::new()));
+    let group = task_group.clone();
+    let gc_table = nat_table.clone();
+    task_group.spawn(async move {
+        let mut buf = vec![0u8; 65536];
+        loop {
+            let (len, src, dst) = match inner_socket.recv_from_to(&mut buf).await {
+                Ok(v) => v,
+                Err(error) => {
+                    log::debug!("android direct udp socket stopped: {error}");
+                    break;
+                }
+            };
+            if let Err(error) = forward_direct_udp(
+                &group,
+                &inner_socket,
+                &nat_table,
+                src,
+                dst,
+                &buf[..len],
+                physical_interface.as_ref(),
+            )
+            .await
+            {
+                log::debug!("android direct udp {src}->{dst} error: {error}");
+            }
+        }
+    });
+    task_group.spawn(async move {
+        let mut interval = tokio::time::interval(DIRECT_UDP_GC_INTERVAL);
+        loop {
+            interval.tick().await;
+            let now = Instant::now();
+            let expired_tasks = {
+                let mut table = gc_table.lock().await;
+                let expired_keys: Vec<_> = table
+                    .iter()
+                    .filter(|(_, entry)| now.duration_since(entry.last_active) >= DIRECT_UDP_IDLE_TIMEOUT)
+                    .map(|(key, _)| *key)
+                    .collect();
+                let mut tasks = Vec::with_capacity(expired_keys.len());
+                for key in expired_keys {
+                    if let Some(entry) = table.remove(&key) {
+                        tasks.push(entry.inbound_task);
+                    }
+                }
+                tasks
+            };
+            for task in expired_tasks {
+                task.stop().await;
+            }
+        }
+    });
+    Ok(())
+}
+
+async fn forward_direct_udp(
+    task_group: &TaskGroup,
+    inner: &Arc<tcp_ip::udp::UdpSocket>,
+    nat: &DirectUdpTable,
+    src: SocketAddr,
+    dst: SocketAddr,
+    payload: &[u8],
+    physical_interface: Option<&LocalInterface>,
+) -> anyhow::Result<()> {
+    let key = (src, dst);
+    let socket = {
+        let mut table = nat.lock().await;
+        if let Some(entry) = table.get_mut(&key) {
+            entry.last_active = Instant::now();
+            entry.socket.clone()
+        } else {
+            let bind_addr = SocketAddr::from(([0, 0, 0, 0], 0));
+            let sock = crate::utils::socket::bind_udp(bind_addr, physical_interface)?;
+            sock.connect(dst).await?;
+            let sock = Arc::new(sock);
+            let inner_clone = inner.clone();
+            let nat_clone = nat.clone();
+            let sock_clone = sock.clone();
+            let inbound_task = task_group.spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                loop {
+                    let Ok(len) = sock_clone.recv(&mut buf).await else {
+                        break;
+                    };
+                    if inner_clone.send_from_to(&buf[..len], dst, src).await.is_err() {
+                        break;
+                    }
+                    if let Some(entry) = nat_clone.lock().await.get_mut(&(src, dst)) {
+                        entry.last_active = Instant::now();
+                    }
+                }
+                let mut table = nat_clone.lock().await;
+                if let Some(entry) = table.get(&(src, dst))
+                    && Arc::ptr_eq(&entry.socket, &sock_clone)
+                {
+                    table.remove(&(src, dst));
+                }
+            });
+            table.insert(
+                key,
+                DirectUdpEntry {
+                    socket: sock.clone(),
+                    last_active: Instant::now(),
+                    inbound_task,
+                },
+            );
+            sock
+        }
+    };
+    socket.send(payload).await?;
+    Ok(())
 }
 
 pub(crate) fn build_ipv4_udp_packet(
@@ -462,5 +829,32 @@ mod tests {
         assert_eq!(&bytes[24..40], &src.octets());
         // Verifying checksum over reply including checksum field must yield 0.
         assert_eq!(icmpv6_checksum(&dst, &src, &bytes[40..]), 0);
+    }
+
+    #[tokio::test]
+    async fn direct_bypass_rules_bypass_cn_and_keep_overlay_and_overseas_in_tunnel() {
+        let dir = std::env::temp_dir().join(format!("vnt-android-bypass-{}", uuid::Uuid::new_v4()));
+        let geoip = GeoIpManager::new_with_options(None, Some(0), None, dir.clone(), 1, 100);
+        geoip.initialize().await;
+        let rules = DirectBypassRules::new(
+            geoip,
+            vec!["9.9.9.9/32".parse().unwrap()],
+            vec![
+                "192.168.226.0/24".parse().unwrap(),
+                "1.1.1.1/32".parse().unwrap(),
+                "8.8.8.8/32".parse().unwrap(),
+                "198.18.0.2/32".parse().unwrap(),
+            ],
+        );
+        // Mainland CN public IP & explicit direct CIDR bypass locally.
+        assert!(rules.should_bypass(Ipv4Addr::new(223, 5, 5, 5)));
+        assert!(rules.should_bypass(Ipv4Addr::new(9, 9, 9, 9)));
+        // Overseas IPs, overseas DNS, virtual DNS, and VNT overlay stay in tunnel.
+        assert!(!rules.should_bypass(Ipv4Addr::new(1, 1, 1, 1)));
+        assert!(!rules.should_bypass(Ipv4Addr::new(8, 8, 8, 8)));
+        assert!(!rules.should_bypass(Ipv4Addr::new(104, 244, 42, 1)));
+        assert!(!rules.should_bypass(ANDROID_TUN_DNS_IP));
+        assert!(!rules.should_bypass(Ipv4Addr::new(192, 168, 226, 69)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

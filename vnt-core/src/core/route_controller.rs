@@ -286,6 +286,11 @@ impl RouteController {
     }
 
     #[cfg(target_os = "android")]
+    pub(crate) fn physical_interface(&self) -> Option<LocalInterface> {
+        self.inner.physical_interface.clone()
+    }
+
+    #[cfg(target_os = "android")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_android_tun_dns(
         &self,

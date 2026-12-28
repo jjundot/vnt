@@ -187,6 +187,8 @@ impl NetworkManager {
     }
 
     pub async fn stop(self) {
+        #[cfg(target_os = "android")]
+        self.android_tun_dns.disable_direct_bypass().await;
         self.route_controller.stop_split_dns();
         #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
         {

@@ -4,9 +4,9 @@ import { useAppStore } from "../stores/app";
 import { getVersion } from "../api";
 import vntIcon from "../assets/vnt-icon.png";
 
-const PROJECT_URL = "https://github.com/vnt-dev/vnt";
+const PROJECT_URL = "https://github.com/jjundot/vnt";
 const RELEASES_URL = `${PROJECT_URL}/releases`;
-const RELEASES_API = "https://api.github.com/repos/vnt-dev/vnt/releases?per_page=20";
+const RELEASES_API = "https://api.github.com/repos/jjundot/vnt/releases?per_page=20";
 
 const app = useAppStore();
 const checking = ref(false);

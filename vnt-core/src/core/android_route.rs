@@ -55,16 +55,21 @@ impl AndroidRoutePlan {
             .collect();
         let default = routes.iter().find(|r| r.net.prefix_len() == 0);
         if split_dns || mode == Some(RoutePolicyMode::Full) {
-            ensure!(
-                default.is_some_and(|r| {
-                    let gateway = r.target_ip;
+            if let Some(default) = default {
+                let gateway = default.target_ip;
+                ensure!(
                     virtual_ip.network().contains(&gateway)
                         && gateway != virtual_ip.ip()
                         && gateway != virtual_ip.network().network()
-                        && gateway != virtual_ip.network().broadcast()
-                }),
-                "智能分流或全局模式需要有效的 0.0.0.0/0,远端 VNT 网关"
-            );
+                        && gateway != virtual_ip.network().broadcast(),
+                    "智能分流或全局模式需要有效的 0.0.0.0/0,远端 VNT 网关"
+                );
+            } else {
+                ensure!(
+                    config.auto_sync_subnet,
+                    "智能分流或全局模式需要有效的 0.0.0.0/0,远端 VNT 网关"
+                );
+            }
         }
         let overseas_dns = effective_overseas_dns(&config.overseas_dns, &config.dns);
         let tun_dns_ip = (split_dns && !hotspot).then_some(ANDROID_TUN_DNS_IP);
@@ -92,13 +97,19 @@ impl AndroidRoutePlan {
             Vec::new()
         };
         let full = if mode == Some(RoutePolicyMode::Full)
+            || (mode == Some(RoutePolicyMode::Smart) && !hotspot)
             || policies.iter().any(|p| p.mode == LanMode::Full)
         {
             cidr_set::compute_complement_cidrs(direct, force)
         } else {
             Vec::new()
         };
+        // On non-root Android Smart mode, keep `plan.vpn` lightweight (`full`: ~20 CIDRs
+        // instead of 4,000+ geoip:cn exclude prefixes) so Android `LinkProperties` never
+        // overflows Binder IPC (`TransactionTooLargeException` / `DeadSystemRuntimeException`).
+        // `geoip:cn` and `direct_route` traffic is bypassed in userspace inside `AndroidTunDnsBridge`.
         let vpn = match mode {
+            Some(RoutePolicyMode::Smart) if !hotspot => full.clone(),
             Some(RoutePolicyMode::Smart) => smart.clone(),
             Some(RoutePolicyMode::Full) => full.clone(),
             Some(RoutePolicyMode::Direct | RoutePolicyMode::Lan) => lan.clone(),
@@ -137,12 +148,26 @@ impl super::NetworkManager {
         let virtual_ip = pending
             .and_then(|change| change.config.ip)
             .unwrap_or(VirtualIp::new(current.ip, current.prefix_len)?);
+        let config = pending.map_or(self.config.as_ref(), |change| &change.config);
+        let needs_default_exit = matches!(
+            mode,
+            Some(RoutePolicyMode::Smart | RoutePolicyMode::Full)
+        ) || (hotspot && !config.lan_policies.is_empty());
         let routes = match pending {
             Some(change) => change.routes.clone(),
-            None if start_dns => self.app_state.subnet_route.applied_routes(),
-            None => self.current_routes(),
+            None => {
+                let applied = self.app_state.subnet_route.applied_routes();
+                if start_dns
+                    && !applied.is_empty()
+                    && (!needs_default_exit || applied.iter().any(|r| r.net.prefix_len() == 0))
+                {
+                    applied
+                } else {
+                    let current = self.current_routes();
+                    if !current.is_empty() { current } else { applied }
+                }
+            }
         };
-        let config = pending.map_or(self.config.as_ref(), |change| &change.config);
         let controller = &self.route_controller;
         let geoip = controller.geoip();
         if mode == Some(RoutePolicyMode::Smart) || hotspot && !config.lan_policies.is_empty() {
@@ -179,6 +204,7 @@ impl super::NetworkManager {
                 };
                 if hotspot {
                     self.android_tun_dns.set_dns_handler(None);
+                    self.android_tun_dns.disable_direct_bypass().await;
                     plan.dns_port = Some(
                         controller
                             .start_android_dns(
@@ -201,9 +227,39 @@ impl super::NetworkManager {
                         plan.policies.clone(),
                         self.android_tun_dns.clone(),
                     );
+                    let mtu = config.mtu.unwrap_or(super::DEFAULT_MTU);
+                    let direct_cidrs: Vec<Ipv4Net> = config
+                        .direct_route
+                        .iter()
+                        .filter_map(|r| match r {
+                            DirectRouteRule::Cidr(net) => Some(*net),
+                            DirectRouteRule::GeoIpCn => None,
+                        })
+                        .collect();
+                    let force_tunnel: Vec<Ipv4Net> = plan
+                        .lan
+                        .iter()
+                        .copied()
+                        .chain(plan.overseas_dns.iter().map(|ip| Ipv4Net::new_assert(*ip, 32)))
+                        .chain(plan.tun_dns_ip.map(|ip| Ipv4Net::new_assert(ip, 32)))
+                        .collect();
+                    let bypass_rules = crate::core::android_tun_dns::DirectBypassRules::new(
+                        geoip.clone(),
+                        direct_cidrs,
+                        force_tunnel,
+                    );
+                    self.android_tun_dns
+                        .enable_direct_bypass(
+                            &self.task_group,
+                            mtu,
+                            bypass_rules,
+                            controller.physical_interface(),
+                        )
+                        .await?;
                 }
             } else {
                 self.android_tun_dns.set_dns_handler(None);
+                self.android_tun_dns.disable_direct_bypass().await;
                 controller.stop_split_dns();
             }
         }
@@ -255,8 +311,12 @@ mod tests {
         assert!(plan.split_dns);
         assert_eq!(plan.tun_dns_ip, Some(ANDROID_TUN_DNS_IP));
         assert!(!plan.block_ipv6);
+        // Non-root Smart keeps `plan.vpn` lightweight (equal to `full`), while `plan.smart`
+        // preserves the kernel-level geoip:cn complement for hotspot policy routing.
+        assert_eq!(plan.vpn, plan.full);
         for address in ["10.26.0.2", "1.2.3.2", "1.1.1.1", "8.8.8.8", "198.18.0.2"] {
-            assert!(includes(&plan.vpn, address), "{address}");
+            assert!(includes(&plan.vpn, address), "vpn {address}");
+            assert!(includes(&plan.smart, address), "smart {address}");
         }
         let full_plan = AndroidRoutePlan::build(
             &config,
@@ -282,9 +342,10 @@ mod tests {
             "100.64.1.1",
             "9.9.9.9",
         ] {
-            assert!(!includes(&plan.vpn, address), "{address}");
+            assert!(!includes(&plan.smart, address), "smart {address}");
         }
-        for address in ["192.168.31.128", "10.99.0.1", "172.16.5.5", "100.64.1.1"] {
+        for address in ["192.168.8.1", "192.168.31.128", "10.99.0.1", "172.16.5.5", "100.64.1.1", "9.9.9.9"] {
+            assert!(!includes(&plan.vpn, address), "vpn {address}");
             assert!(!includes(&full_plan.vpn, address), "full {address}");
         }
         assert!(includes(&full_plan.vpn, "10.26.0.2"));
@@ -349,5 +410,35 @@ mod tests {
                 .is_err()
             );
         }
+        // When auto_sync_subnet is enabled, startup must succeed before the server delivers
+        // the synced 0.0.0.0/0 exit route; self-referential 0.0.0.0/0 is still rejected.
+        let auto_sync_cfg = Config {
+            auto_sync_subnet: true,
+            ..Config::default()
+        };
+        assert!(
+            AndroidRoutePlan::build(
+                &auto_sync_cfg,
+                &[],
+                virtual_ip(),
+                Some(RoutePolicyMode::Smart),
+                false,
+                &[],
+                &cn(),
+            )
+            .is_ok()
+        );
+        assert!(
+            AndroidRoutePlan::build(
+                &auto_sync_cfg,
+                &["0.0.0.0/0,10.26.0.8".parse().unwrap()],
+                virtual_ip(),
+                Some(RoutePolicyMode::Smart),
+                false,
+                &[],
+                &cn(),
+            )
+            .is_err()
+        );
     }
 }

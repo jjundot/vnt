@@ -1,7 +1,9 @@
 use crate::dns_router::cache::{CacheScope, DnsCache, DomainVerdict};
 use crate::dns_router::geosite::GeoSiteManager;
 use crate::dns_router::rules::{DomainRuleClass, is_bogus_or_non_public_ipv4};
-use crate::dns_router::wire::{self, ParsedQuery, QTYPE_A, QTYPE_AAAA, RCODE_NOERROR, RCODE_SERVFAIL};
+use crate::dns_router::wire::{
+    self, ParsedQuery, QTYPE_A, QTYPE_AAAA, QTYPE_HTTPS, QTYPE_SVCB, RCODE_NOERROR, RCODE_SERVFAIL,
+};
 use crate::dns_router::{DnsGatewayOverrides, DnsQueryLogEntry, DnsRouterMode, SplitDnsStats};
 use crate::geoip::GeoIpManager;
 use crate::utils::atomic64::AtomicU64;
@@ -791,6 +793,14 @@ fn record_query_log(
     });
 }
 
+/// Record types that carry IPv6 addresses (`AAAA`) or IPv6 connection hints (`HTTPS`/`SVCB`
+/// `ipv6hint` + `alpn=h3`), which allow dual-stack clients (e.g. Android Cronet) to bypass
+/// an IPv4-only tunnel over direct physical IPv6.
+#[inline]
+fn is_overseas_ipv6_leak_qtype(qtype: u16) -> bool {
+    matches!(qtype, QTYPE_AAAA | QTYPE_SVCB | QTYPE_HTTPS)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_dns_packet(
     peer_ip: IpAddr,
@@ -852,7 +862,7 @@ async fn handle_dns_packet(
     let overseas_gateway = scope_gateway(cache_scope, cfg);
     let (action, resp) = match cache_scope {
         CacheScope::FullTunnel(_) => {
-            if parsed.qtype == QTYPE_AAAA {
+            if is_overseas_ipv6_leak_qtype(parsed.qtype) {
                 metrics.ipv6_blocked.fetch_add(1, Ordering::Relaxed);
                 let empty = wire::build_empty_response(req, &parsed, RCODE_NOERROR);
                 cache.insert_response(
@@ -931,9 +941,9 @@ async fn handle_smart_split(
                 .await,
             )
         }
-        // Stage 2: Explicit overseas / poisoned domains -> Overseas DNS via tunnel, block AAAA.
+        // Stage 2: Explicit overseas / poisoned domains -> Overseas DNS via tunnel, block AAAA/HTTPS/SVCB.
         DomainRuleClass::Overseas => {
-            if parsed.qtype == QTYPE_AAAA {
+            if is_overseas_ipv6_leak_qtype(parsed.qtype) {
                 metrics.ipv6_blocked.fetch_add(1, Ordering::Relaxed);
                 let empty = wire::build_empty_response(req, parsed, RCODE_NOERROR);
                 cache.insert_response(
@@ -1076,7 +1086,7 @@ async fn handle_stage3_unknown(
         None => probe_unknown_domain_verdict(&parsed.qname, cfg, scope, geoip, cache).await,
     };
 
-    if parsed.qtype == QTYPE_AAAA && verdict == DomainVerdict::Overseas {
+    if is_overseas_ipv6_leak_qtype(parsed.qtype) && verdict == DomainVerdict::Overseas {
         metrics.ipv6_blocked.fetch_add(1, Ordering::Relaxed);
         let empty = wire::build_empty_response(req, parsed, RCODE_NOERROR);
         cache.insert_response(
@@ -1574,14 +1584,21 @@ mod tests {
             let metrics = Metrics::default();
 
             let client = IpAddr::V4(Ipv4Addr::new(192, 168, 60, 50));
-            let req = wire::build_simple_query(0x1357, "www.youtube.com", QTYPE_AAAA).unwrap();
-            let resp = handle_dns_packet(client, &req, &cfg, &rules, &geoip, &cache, &metrics, None)
-                .await
-                .unwrap();
-            let parsed = wire::parse_response(&resp).unwrap();
-            assert_eq!(parsed.rcode, RCODE_NOERROR);
-            assert!(!parsed.has_any_answer);
-            assert_eq!(metrics.ipv6_blocked.load(Ordering::Relaxed), 1);
+            for (tx_id, domain, qtype) in [
+                (0x1357, "www.youtube.com", QTYPE_AAAA),
+                (0x1358, "api.x.com", QTYPE_HTTPS),
+                (0x1359, "x.com", QTYPE_SVCB),
+            ] {
+                let req = wire::build_simple_query(tx_id, domain, qtype).unwrap();
+                let resp =
+                    handle_dns_packet(client, &req, &cfg, &rules, &geoip, &cache, &metrics, None)
+                        .await
+                        .unwrap();
+                let parsed = wire::parse_response(&resp).unwrap();
+                assert_eq!(parsed.rcode, RCODE_NOERROR);
+                assert!(!parsed.has_any_answer);
+            }
+            assert_eq!(metrics.ipv6_blocked.load(Ordering::Relaxed), 3);
             let _ = std::fs::remove_dir_all(&dir);
         });
     }
