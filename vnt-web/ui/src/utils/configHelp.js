@@ -27,7 +27,7 @@ export const configHelp = {
     param: "server",
     summary: "用于注册、发现对端和中继的可选服务器地址。",
     usage: "固定虚拟 IP 时服务器只提供后台增强能力，可配置多个地址用于容错，也可完全省略。无服务器时至少配置一个可直连节点作为网络种子。",
-    format: "主机:端口（默认 tcp://）、quic://主机:端口、tcp://主机:端口、wss://域名/路径、dynamic://域名，或 dynamic://http(s)://接口地址。",
+    format: "主机:端口（默认 tcp://）、quic://主机:端口、tcp://主机:端口、wss://主机:端口[/路径]、ws://主机:端口[/路径][?host=伪装域名]（内置加密，默认 Host speedtest.cn、路径 /speed/doAnalsLoad.do）、dynamic://域名，或 dynamic://http(s)://接口地址。",
     example: "quic://1.2.3.4:29872",
     notes: ["dynamic://域名 会读取 DNS TXT 记录；dynamic://http(s)://接口地址 会读取接口返回的换行分隔服务器地址列表。"],
   },
@@ -209,6 +209,13 @@ export const configHelp = {
     usage: "客户端只接受与此指纹一致的服务器证书，可安全使用自签名证书。服务器更换证书后需要同步更新。",
     format: "64 位十六进制 SHA-256 指纹，不含冒号。",
     example: "3bdd8675606837cdf95d5e13445606315762315a78555f9da652940a25feaec1",
+  },
+  ws_host: {
+    param: "ws_host",
+    summary: "使用 ws:// 连接服务器时 HTTP Upgrade 请求伪装的 Host 域名。",
+    usage: "仅作用于明文 ws:// 传输的 HTTP Host 请求头，不影响实际连接的服务器 IP/端口和内层证书验签。默认值为 speedtest.cn；单条 ws:// 地址中的 ?host= 参数优先级更高。",
+    format: "域名或主机名；留空则使用默认 speedtest.cn。",
+    example: "speedtest.cn",
   },
   input: {
     param: "input / -i",

@@ -537,6 +537,8 @@ pub struct StartConfig {
     pub p2p_transports: Option<Vec<vnt_core::context::config::P2pTransport>>,
     pub p2p_connection_modes: Option<Vec<vnt_core::context::config::P2pConnectionMode>>,
     pub cert_mode: Option<String>,
+    #[serde(default)]
+    pub ws_host: Option<String>,
     pub network_code: String,
     pub device_id: Option<String>,
     pub device_name: Option<String>,
@@ -3458,6 +3460,10 @@ fn convert_config(cfg: StartConfig) -> anyhow::Result<CoreConfig> {
         outbound_interface: cfg.outbound_interface,
         password: cfg.password,
         cert_mode,
+        ws_host: cfg
+            .ws_host
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()),
         input: cfg.input,
         direct_route: cfg.direct_route,
         geoip_url: cfg.geoip_url,
@@ -4207,6 +4213,7 @@ config_name = "local-label"
             p2p_transports: None,
             p2p_connection_modes: None,
             cert_mode: None,
+            ws_host: None,
             network_code: "test".to_string(),
             device_id: Some("device-a".to_string()),
             device_name: None,

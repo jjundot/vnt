@@ -1,5 +1,8 @@
 use crate::protocol::transmission::TransmissionBytes;
 use crate::tunnel_core::server::transport::config::ConnectConfig;
+use crate::tunnel_core::server::transport::ws_crypto::{
+    DEFAULT_WS_HOST, DEFAULT_WS_PATH, FrameCipher, client_handshake,
+};
 use anyhow::{Context, bail};
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
@@ -10,6 +13,7 @@ use tokio_rustls::{TlsConnector, client::TlsStream};
 use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
 
 type WssStream = WebSocketStream<TlsStream<TcpStream>>;
+type PlainWsStream = WebSocketStream<TcpStream>;
 
 #[derive(Default)]
 pub struct WssTransport {
@@ -48,6 +52,18 @@ impl WssTransport {
             .await
             .context("send to server failed")
     }
+    pub async fn send_batch(&mut self, batch: &[Bytes]) -> anyhow::Result<()> {
+        let Some(framed) = self.stream.as_mut() else {
+            bail!("Not connected");
+        };
+        for buf in batch {
+            framed
+                .feed(Message::Binary(buf.clone()))
+                .await
+                .context("send to server failed")?;
+        }
+        framed.flush().await.context("flush to server failed")
+    }
     pub async fn next(&mut self) -> anyhow::Result<TransmissionBytes> {
         let Some(framed) = self.stream.as_mut() else {
             bail!("Not connected");
@@ -61,6 +77,94 @@ impl WssTransport {
             match message {
                 Message::Binary(buf) => {
                     return Ok(TransmissionBytes::from(buf));
+                }
+                Message::Close(_) => {
+                    bail!("Disconnected");
+                }
+                _ => {
+                    continue;
+                }
+            }
+        }
+    }
+}
+
+struct EncryptedWsInner {
+    stream: PlainWsStream,
+    send_cipher: FrameCipher,
+    recv_cipher: FrameCipher,
+}
+
+#[derive(Default)]
+pub struct WsTransport {
+    inner: Option<EncryptedWsInner>,
+}
+
+impl WsTransport {
+    pub fn new() -> Self {
+        Default::default()
+    }
+    pub fn disconnect(&mut self) {
+        self.inner = None;
+    }
+    pub async fn graceful_disconnect(&mut self) {
+        if let Some(mut inner) = self.inner.take() {
+            let _ = inner.stream.close(None).await;
+            let _ = inner.stream.get_mut().shutdown().await;
+        }
+    }
+    pub async fn connect(&mut self, config: &ConnectConfig) -> anyhow::Result<()> {
+        if self.inner.is_some() {
+            bail!("Already connected");
+        }
+        let (stream, send_cipher, recv_cipher) = connect_ws(config).await?;
+        self.inner = Some(EncryptedWsInner {
+            stream,
+            send_cipher,
+            recv_cipher,
+        });
+        Ok(())
+    }
+    pub async fn send(&mut self, buf: Bytes) -> anyhow::Result<()> {
+        let Some(inner) = self.inner.as_mut() else {
+            bail!("Not connected");
+        };
+        let encrypted = inner.send_cipher.encrypt(&buf)?;
+        inner
+            .stream
+            .send(Message::Binary(encrypted))
+            .await
+            .context("send to server failed")
+    }
+    pub async fn send_batch(&mut self, batch: &[Bytes]) -> anyhow::Result<()> {
+        let Some(inner) = self.inner.as_mut() else {
+            bail!("Not connected");
+        };
+        for buf in batch {
+            let encrypted = inner.send_cipher.encrypt(buf)?;
+            inner
+                .stream
+                .feed(Message::Binary(encrypted))
+                .await
+                .context("send to server failed")?;
+        }
+        inner.stream.flush().await.context("flush to server failed")
+    }
+    pub async fn next(&mut self) -> anyhow::Result<TransmissionBytes> {
+        let Some(inner) = self.inner.as_mut() else {
+            bail!("Not connected");
+        };
+        loop {
+            let message = inner
+                .stream
+                .next()
+                .await
+                .context("EOF")?
+                .context("receive from server failed")?;
+            match message {
+                Message::Binary(buf) => {
+                    let plain = inner.recv_cipher.decrypt_bytes(buf)?;
+                    return Ok(TransmissionBytes::from(plain));
                 }
                 Message::Close(_) => {
                     bail!("Disconnected");
@@ -87,7 +191,7 @@ pub async fn connect_wss(config: &ConnectConfig) -> anyhow::Result<WssStream> {
     if let Err(e) = tcp_stream.set_nodelay(true) {
         log::error!("Failed to set TCP_NODELAY: {}", e);
     }
-    let url = wss_url(&server_name, server_addr.port());
+    let url = wss_url(&server_name, server_addr.port(), config.ws_path());
 
     let dns_name = server_name
         .try_into()
@@ -105,28 +209,164 @@ pub async fn connect_wss(config: &ConnectConfig) -> anyhow::Result<WssStream> {
     Ok(ws_stream)
 }
 
+pub async fn connect_ws(
+    config: &ConnectConfig,
+) -> anyhow::Result<(PlainWsStream, FrameCipher, FrameCipher)> {
+    let server_addr = config.server_addr();
+    let server_name = config.server_name().clone();
+
+    let tcp_stream =
+        crate::utils::socket::connect_tcp(server_addr, config.default_interface.as_ref())
+            .await
+            .context("Failed to establish underlying TCP connection")?;
+    if let Err(e) = tcp_stream.set_nodelay(true) {
+        log::error!("Failed to set TCP_NODELAY: {}", e);
+    }
+    set_ws_tcp_notsent_lowat(&tcp_stream);
+    let url = ws_url(config.ws_host(), config.ws_path());
+
+    let (mut ws_stream, _response) = client_async(url, tcp_stream)
+        .await
+        .context("Failed to perform plain WebSocket handshake")?;
+
+    let (send_cipher, recv_cipher) =
+        client_handshake(&mut ws_stream, &config.cert_mode, &server_name)
+            .await
+            .context("Failed to perform encrypted WebSocket handshake")?;
+
+    Ok((ws_stream, send_cipher, recv_cipher))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn set_ws_tcp_notsent_lowat(stream: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    const LOWAT_BYTES: libc::c_int = 64 * 1024;
+    // SAFETY: valid TCP socket fd and properly sized c_int option value.
+    let rc = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_NOTSENT_LOWAT,
+            (&LOWAT_BYTES as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        log::debug!(
+            "TCP_NOTSENT_LOWAT unavailable on ws socket: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn set_ws_tcp_notsent_lowat(_stream: &TcpStream) {}
+
 /// Build the WebSocket URL authority from the configured server name.
 ///
 /// `ConnectConfig::server_name` intentionally stores IPv6 literals without
 /// brackets so it can be used as a TLS `ServerName`. URLs, however, require
 /// brackets around an IPv6 host and must include the configured port.
-fn wss_url(server_name: &str, port: u16) -> String {
+fn format_ws_authority(server_name: &str, port: u16) -> String {
     let host = if server_name.contains(':') {
         format!("[{server_name}]")
     } else {
         server_name.to_owned()
     };
-    format!("wss://{host}:{port}")
+    format!("{host}:{port}")
+}
+
+fn wss_url(server_name: &str, port: u16, path: Option<&str>) -> String {
+    let authority = format_ws_authority(server_name, port);
+    match path {
+        Some(path) if !path.is_empty() => format!("wss://{authority}{path}"),
+        _ => format!("wss://{authority}"),
+    }
+}
+
+fn ws_url(host: Option<&str>, path: Option<&str>) -> String {
+    let effective_host = match host.map(str::trim) {
+        Some(host) if !host.is_empty() => host,
+        _ => DEFAULT_WS_HOST,
+    };
+    let effective_path = match path {
+        Some(path) if !path.is_empty() => path,
+        _ => DEFAULT_WS_PATH,
+    };
+    format!("ws://{effective_host}{effective_path}")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::wss_url;
+    use super::{ws_url, wss_url};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_tungstenite::{
+        accept_hdr_async, client_async,
+        tungstenite::handshake::server::{Request, Response},
+    };
 
     #[test]
     fn url_preserves_port_and_brackets_ipv6_literal() {
-        assert_eq!(wss_url("example.com", 8443), "wss://example.com:8443");
-        assert_eq!(wss_url("192.0.2.1", 8443), "wss://192.0.2.1:8443");
-        assert_eq!(wss_url("2001:db8::1", 8443), "wss://[2001:db8::1]:8443");
+        assert_eq!(wss_url("example.com", 8443, None), "wss://example.com:8443");
+        assert_eq!(wss_url("192.0.2.1", 8443, None), "wss://192.0.2.1:8443");
+        assert_eq!(
+            wss_url("2001:db8::1", 8443, None),
+            "wss://[2001:db8::1]:8443"
+        );
+        assert_eq!(
+            wss_url("example.com", 8443, Some("/custom")),
+            "wss://example.com:8443/custom"
+        );
+    }
+
+    #[test]
+    fn plain_ws_url_uses_default_disguise_host_and_path_or_overrides() {
+        assert_eq!(
+            ws_url(None, None),
+            "ws://speedtest.cn/speed/doAnalsLoad.do"
+        );
+        assert_eq!(
+            ws_url(None, Some("/custom/ws")),
+            "ws://speedtest.cn/custom/ws"
+        );
+        assert_eq!(
+            ws_url(Some("alt.example.com"), None),
+            "ws://alt.example.com/speed/doAnalsLoad.do"
+        );
+        assert_eq!(
+            ws_url(Some("alt.example.com"), Some("/custom/ws")),
+            "ws://alt.example.com/custom/ws"
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_ws_upgrade_sends_speedtest_cn_host_and_default_path() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut seen_host = String::new();
+            let mut seen_path = String::new();
+            let _ws = accept_hdr_async(tcp, |req: &Request, resp: Response| {
+                seen_host = req
+                    .headers()
+                    .get("host")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                seen_path = req.uri().path().to_owned();
+                Ok(resp)
+            })
+            .await
+            .unwrap();
+            (seen_host, seen_path)
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (_ws, _) = client_async(ws_url(None, None), tcp).await.unwrap();
+        let (seen_host, seen_path) = server.await.unwrap();
+        assert_eq!(seen_host, "speedtest.cn");
+        assert_eq!(seen_path, "/speed/doAnalsLoad.do");
     }
 }

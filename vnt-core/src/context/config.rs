@@ -770,6 +770,8 @@ pub struct Config {
     pub p2p_transports: Option<Vec<P2pTransport>>,
     pub p2p_connection_modes: Option<Vec<P2pConnectionMode>>,
     pub cert_mode: CertValidationMode,
+    /// `ws://` 明文 WebSocket 握手默认伪装的 HTTP Host 域名；留空默认 `speedtest.cn`。
+    pub ws_host: Option<String>,
     pub network_code: String,
     pub device_id: String,
     pub device_name: String,
@@ -970,6 +972,15 @@ impl Config {
         }
         if self.cert_mode != CertValidationMode::default() {
             table.insert("cert_mode".into(), self.cert_mode.to_string().into());
+        }
+        if let Some(ws_host) = self
+            .ws_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            && ws_host != crate::tunnel_core::server::transport::config::DEFAULT_WS_HOST
+        {
+            table.insert("ws_host".into(), ws_host.into());
         }
         if let Some(password) = &self.password {
             table.insert("password".into(), password.clone().into());
@@ -1202,9 +1213,34 @@ impl Config {
         Ok(())
     }
 
+    pub fn effective_ws_host(&self) -> &str {
+        self.ws_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(crate::tunnel_core::server::transport::config::DEFAULT_WS_HOST)
+    }
+
+    fn check_ws_host(&self) -> anyhow::Result<()> {
+        if let Some(ws_host) = self
+            .ws_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            if ws_host.bytes().any(|b| b.is_ascii_whitespace())
+                || ws_host.contains(['/', '?', '#', '@'])
+            {
+                bail!("invalid ws_host '{ws_host}'");
+            }
+        }
+        Ok(())
+    }
+
     pub fn check(&self) -> anyhow::Result<()> {
         parse_lan_policies(&self.lan_policies, self.ip)?;
         self.check_transport_features()?;
+        self.check_ws_host()?;
         self.check_tunnel_addr()?;
         #[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
         if self.device_mode == DeviceMode::Tap {
@@ -1291,6 +1327,7 @@ impl Config {
     ) -> ConnectRegConfig {
         ConnectRegConfig {
             server_addr: self.server_addr[index].clone(),
+            ws_host: self.ws_host.clone(),
             cert_mode: self.cert_mode.clone(),
             network_code: self.network_code.clone(),
             device_id: self.device_id.clone(),

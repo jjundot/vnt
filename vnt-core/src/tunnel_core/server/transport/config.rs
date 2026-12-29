@@ -11,9 +11,12 @@ use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
 
+pub const DEFAULT_WS_HOST: &str = "speedtest.cn";
+
 #[derive(Debug, Clone)]
 pub(crate) struct ConnectRegConfig {
     pub server_addr: ProtocolAddress,
+    pub ws_host: Option<String>,
     pub cert_mode: CertValidationMode,
     pub network_code: String,
     pub device_id: String,
@@ -33,6 +36,10 @@ pub(crate) struct ConnectConfig {
     pub protocol_type: ProtocolType,
     pub server_addr: SocketAddr,
     pub server_domain: String,
+    #[cfg_attr(not(feature = "wss"), allow(dead_code))]
+    pub ws_host: Option<String>,
+    #[cfg_attr(not(feature = "wss"), allow(dead_code))]
+    pub ws_path: Option<String>,
     pub cert_mode: CertValidationMode,
     pub default_interface: Option<LocalInterface>,
 }
@@ -41,6 +48,7 @@ pub enum ProtocolType {
     Quic,
     #[default]
     TlsTcp,
+    Ws,
     Wss,
     Dynamic,
 }
@@ -50,6 +58,8 @@ impl ProtocolType {
         match self {
             #[cfg(not(feature = "quic"))]
             Self::Quic => Some("QUIC"),
+            #[cfg(not(feature = "wss"))]
+            Self::Ws => Some("WS"),
             #[cfg(not(feature = "wss"))]
             Self::Wss => Some("WSS"),
             _ => None,
@@ -86,6 +96,7 @@ impl fmt::Display for ProtocolAddress {
         let prefix = match self.protocol_type {
             ProtocolType::Quic => "quic://",
             ProtocolType::TlsTcp => "tcp://",
+            ProtocolType::Ws => "ws://",
             ProtocolType::Wss => "wss://",
             ProtocolType::Dynamic => "dynamic://",
         };
@@ -96,12 +107,15 @@ pub fn parse_server(val: &str) -> Result<(ProtocolType, String), String> {
     let trimmed = val.trim();
     let lower = trimmed.to_lowercase();
     // 前缀匹配不区分大小写；返回的地址保留原始大小写，
-    // 因为 dynamic://http(s):// 的 URL 路径/查询串是区分大小写的
+    // 因为 dynamic://http(s):// 及 ws(s):// 的 URL 路径/查询串是区分大小写的
     if lower.starts_with("quic://") {
         return Ok((ProtocolType::Quic, trimmed[7..].to_string()));
     }
     if lower.starts_with("tcp://") {
         return Ok((ProtocolType::TlsTcp, trimmed[6..].to_string()));
+    }
+    if lower.starts_with("ws://") {
+        return Ok((ProtocolType::Ws, trimmed[5..].to_string()));
     }
     if lower.starts_with("wss://") {
         return Ok((ProtocolType::Wss, trimmed[6..].to_string()));
@@ -174,7 +188,6 @@ impl ConnectRegConfig {
                 entries
                     .into_iter()
                     .map(|x| {
-                        let x = x.to_lowercase();
                         let (protocol_type, domain) = parse_dynamic_txt(&x);
                         (protocol_type, domain.to_owned())
                     })
@@ -191,8 +204,24 @@ impl ConnectRegConfig {
                 );
                 continue;
             }
+            let (authority, ws_host, ws_path) =
+                if matches!(protocol_type, ProtocolType::Ws | ProtocolType::Wss) {
+                    let (authority, url_host, path) = split_ws_authority_host_path(&server_domain);
+                    let configured_host = self
+                        .ws_host
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned);
+                    let effective_host = url_host.or(configured_host).or_else(|| {
+                        (protocol_type == ProtocolType::Ws).then(|| DEFAULT_WS_HOST.to_string())
+                    });
+                    (authority, effective_host, path)
+                } else {
+                    (server_domain.as_str(), None, None)
+                };
             // DNS 只负责解析 IP，端口由调用方从地址中解析后自行拼装
-            let (host, port) = match crate::utils::addr::split_host_port(&server_domain) {
+            let (host, port) = match crate::utils::addr::split_host_port(authority) {
                 Ok(v) => v,
                 Err(error) => {
                     log::warn!("invalid server address {server_domain:?}: {error:#}");
@@ -216,6 +245,8 @@ impl ConnectRegConfig {
                 protocol_type,
                 server_addr: SocketAddr::new(ip, port),
                 server_domain: host.to_owned(),
+                ws_host: ws_host.clone(),
+                ws_path: ws_path.clone(),
                 cert_mode: self.cert_mode.clone(),
                 default_interface: self.default_interface.clone(),
             }));
@@ -229,24 +260,43 @@ impl ConnectRegConfig {
         Ok(connect_configs)
     }
 }
-/// 解析动态 DNS TXT 记录中的协议前缀。
-/// 注意 wss:// 必须映射到 Wss（此前错映射为 TlsTcp，导致动态发现模式下
-/// WSS 实际不可用）。
+/// 解析动态 DNS TXT 记录或 HTTP 列表中的协议前缀。
+/// 协议前缀按不区分大小写匹配，地址及路径部分保留原始大小写。
 fn parse_dynamic_txt(txt: &str) -> (ProtocolType, &str) {
-    if let Some(v) = txt.strip_prefix("udp://") {
-        (ProtocolType::Quic, v)
-    } else if let Some(v) = txt.strip_prefix("quic://") {
-        (ProtocolType::Quic, v)
-    } else if let Some(v) = txt.strip_prefix("tcp://") {
-        (ProtocolType::TlsTcp, v)
-    } else if let Some(v) = txt.strip_prefix("ws://") {
-        (ProtocolType::TlsTcp, v)
-    } else if let Some(v) = txt.strip_prefix("wss://") {
-        (ProtocolType::Wss, v)
+    let lower = txt.to_ascii_lowercase();
+    if lower.starts_with("udp://") {
+        (ProtocolType::Quic, &txt[6..])
+    } else if lower.starts_with("quic://") {
+        (ProtocolType::Quic, &txt[7..])
+    } else if lower.starts_with("tcp://") {
+        (ProtocolType::TlsTcp, &txt[6..])
+    } else if lower.starts_with("ws://") {
+        (ProtocolType::Ws, &txt[5..])
+    } else if lower.starts_with("wss://") {
+        (ProtocolType::Wss, &txt[6..])
     } else {
         (ProtocolType::TlsTcp, txt)
     }
 }
+fn split_ws_authority_host_path(input: &str) -> (&str, Option<String>, Option<String>) {
+    let (before_query, query) = match input.split_once('?') {
+        Some((before, q)) => (before, Some(q)),
+        None => (input, None),
+    };
+    let (authority, path) = match before_query.find('/') {
+        Some(pos) => (&before_query[..pos], Some(before_query[pos..].to_owned())),
+        None => (before_query, None),
+    };
+    let ws_host = query.and_then(|q| {
+        q.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            (k.eq_ignore_ascii_case("host") && !v.trim().is_empty())
+                .then(|| v.trim().to_owned())
+        })
+    });
+    (authority, ws_host, path)
+}
+
 impl ConnectConfig {
     pub(crate) fn data_transport(&self) -> crate::context::config::P2pTransport {
         crate::context::config::P2pTransport::from_endpoint(
@@ -254,12 +304,19 @@ impl ConnectConfig {
         )
     }
 
-
     pub fn server_addr(&self) -> SocketAddr {
         self.server_addr
     }
     pub fn server_name(&self) -> &String {
         &self.server_domain
+    }
+    #[cfg(feature = "wss")]
+    pub fn ws_host(&self) -> Option<&str> {
+        self.ws_host.as_deref()
+    }
+    #[cfg(feature = "wss")]
+    pub fn ws_path(&self) -> Option<&str> {
+        self.ws_path.as_deref()
     }
 }
 
@@ -288,6 +345,7 @@ mod tests {
             });
         let config = ConnectRegConfig {
             server_addr: ProtocolAddress::default(),
+            ws_host: None,
             cert_mode: CertValidationMode::default(),
             network_code: "test".to_string(),
             device_id: "device".to_string(),
@@ -346,7 +404,11 @@ mod tests {
         );
         assert_eq!(
             parse_dynamic_txt("ws://example.com:80"),
-            (ProtocolType::TlsTcp, "example.com:80")
+            (ProtocolType::Ws, "example.com:80")
+        );
+        assert_eq!(
+            parse_dynamic_txt("WS://example.com:80/speed/doAnalsLoad.do"),
+            (ProtocolType::Ws, "example.com:80/speed/doAnalsLoad.do")
         );
         assert_eq!(
             parse_dynamic_txt("example.com:29872"),
@@ -375,6 +437,39 @@ mod tests {
         assert_eq!(
             parse_server("TCP://Example.com:29872"),
             Ok((ProtocolType::TlsTcp, "Example.com:29872".to_string()))
+        );
+        assert_eq!(
+            parse_server("WS://Example.com:29872/speed/doAnalsLoad.do"),
+            Ok((
+                ProtocolType::Ws,
+                "Example.com:29872/speed/doAnalsLoad.do".to_string()
+            ))
+        );
+        assert_eq!(
+            ProtocolAddress::from_str("ws://127.0.0.1:29872")
+                .unwrap()
+                .to_string(),
+            "ws://127.0.0.1:29872"
+        );
+        assert_eq!(
+            split_ws_authority_host_path("1.2.3.4:50069"),
+            ("1.2.3.4:50069", None, None)
+        );
+        assert_eq!(
+            split_ws_authority_host_path("1.2.3.4:50069/custom?host=alt.example.com"),
+            (
+                "1.2.3.4:50069",
+                Some("alt.example.com".to_string()),
+                Some("/custom".to_string())
+            )
+        );
+        assert_eq!(
+            split_ws_authority_host_path("[2001:db8::1]:50069?host=alt.example.com"),
+            (
+                "[2001:db8::1]:50069",
+                Some("alt.example.com".to_string()),
+                None
+            )
         );
     }
 }

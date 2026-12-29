@@ -5,7 +5,7 @@ use crate::tunnel_core::server::transport::config::{ConnectConfig, ProtocolType}
 use crate::tunnel_core::server::transport::quic::QuicTransport;
 use crate::tunnel_core::server::transport::tcp::TlsTcpTransport;
 #[cfg(feature = "wss")]
-use crate::tunnel_core::server::transport::wss::WssTransport;
+use crate::tunnel_core::server::transport::wss::{WsTransport, WssTransport};
 use anyhow::{Context, bail};
 use bytes::Bytes;
 use std::time::Duration;
@@ -15,6 +15,8 @@ pub mod config;
 pub(crate) mod quic;
 pub(crate) mod tcp;
 #[cfg(feature = "wss")]
+pub(crate) mod ws_crypto;
+#[cfg(feature = "wss")]
 pub(crate) mod wss;
 
 #[derive(Default)]
@@ -22,6 +24,8 @@ pub(crate) enum TransportClient {
     #[cfg(feature = "quic")]
     Quic(QuicTransport),
     TlsTcp(TlsTcpTransport),
+    #[cfg(feature = "wss")]
+    Ws(WsTransport),
     #[cfg(feature = "wss")]
     Wss(WssTransport),
     #[default]
@@ -38,6 +42,8 @@ impl TransportClient {
             TransportClient::Quic(c) => c.disconnect(),
             TransportClient::TlsTcp(c) => c.disconnect(),
             #[cfg(feature = "wss")]
+            TransportClient::Ws(c) => c.disconnect(),
+            #[cfg(feature = "wss")]
             TransportClient::Wss(c) => c.disconnect(),
             TransportClient::Pending => {}
         };
@@ -48,6 +54,8 @@ impl TransportClient {
             #[cfg(feature = "quic")]
             TransportClient::Quic(client) => client.disconnect(),
             TransportClient::TlsTcp(client) => client.graceful_disconnect().await,
+            #[cfg(feature = "wss")]
+            TransportClient::Ws(client) => client.graceful_disconnect().await,
             #[cfg(feature = "wss")]
             TransportClient::Wss(client) => client.graceful_disconnect().await,
             TransportClient::Pending => {}
@@ -69,6 +77,8 @@ impl TransportClient {
             TransportClient::Quic(c) => c.connect(config).await?,
             TransportClient::TlsTcp(c) => c.connect(config).await?,
             #[cfg(feature = "wss")]
+            TransportClient::Ws(c) => c.connect(config).await?,
+            #[cfg(feature = "wss")]
             TransportClient::Wss(c) => c.connect(config).await?,
             TransportClient::Pending => match config.protocol_type {
                 #[cfg(feature = "quic")]
@@ -84,6 +94,14 @@ impl TransportClient {
                     transport.connect(config).await?;
                     *self = TransportClient::TlsTcp(transport);
                 }
+                #[cfg(feature = "wss")]
+                ProtocolType::Ws => {
+                    let mut transport = WsTransport::new();
+                    transport.connect(config).await?;
+                    *self = TransportClient::Ws(transport);
+                }
+                #[cfg(not(feature = "wss"))]
+                ProtocolType::Ws => bail!("WS is disabled in this build"),
                 #[cfg(feature = "wss")]
                 ProtocolType::Wss => {
                     let mut transport = WssTransport::new();
@@ -106,9 +124,31 @@ impl TransportClient {
             TransportClient::Quic(c) => c.send(buf).await,
             TransportClient::TlsTcp(c) => c.send(buf).await,
             #[cfg(feature = "wss")]
+            TransportClient::Ws(c) => c.send(buf).await,
+            #[cfg(feature = "wss")]
             TransportClient::Wss(c) => c.send(buf).await,
             TransportClient::Pending => {
                 bail!("Not connected");
+            }
+        }
+    }
+    pub async fn send_batch(&mut self, batch: &[Bytes]) -> anyhow::Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        if batch.len() == 1 {
+            return self.send(batch[0].clone()).await;
+        }
+        match self {
+            #[cfg(feature = "wss")]
+            TransportClient::Ws(c) => c.send_batch(batch).await,
+            #[cfg(feature = "wss")]
+            TransportClient::Wss(c) => c.send_batch(batch).await,
+            _ => {
+                for buf in batch {
+                    self.send(buf.clone()).await?;
+                }
+                Ok(())
             }
         }
     }
@@ -117,6 +157,8 @@ impl TransportClient {
             #[cfg(feature = "quic")]
             TransportClient::Quic(c) => c.next().await,
             TransportClient::TlsTcp(c) => c.next().await,
+            #[cfg(feature = "wss")]
+            TransportClient::Ws(c) => c.next().await,
             #[cfg(feature = "wss")]
             TransportClient::Wss(c) => c.next().await,
 

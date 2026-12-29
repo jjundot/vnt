@@ -855,6 +855,9 @@ fn instance_rebuild_fields(current: &Config, target: &Config) -> Vec<String> {
     if current.cert_mode != target.cert_mode {
         fields.push("cert_mode".to_string());
     }
+    if current.effective_ws_host() != target.effective_ws_host() {
+        fields.push("ws_host".to_string());
+    }
     if current.network_code != target.network_code {
         fields.push("network_code".to_string());
     }

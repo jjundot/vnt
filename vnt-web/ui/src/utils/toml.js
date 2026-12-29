@@ -58,6 +58,7 @@ export const emptyFormData = () => ({
   outbound_interface: "",
   password: "",
   cert_mode: "skip",
+  ws_host: "speedtest.cn",
   fingerprint: "",
   udp_stun: [],
   tcp_stun: [],
@@ -384,6 +385,9 @@ device_mode = "tun"
 #   finger   使用证书指纹验证，服务端启动时日志会输出指纹，
 #            例如 finger:3bdd8675606837cdf95d5e13445606315762315a78555f9da652940a25feaec1
 # cert_mode = "skip"
+
+# ws:// 明文 WebSocket 握手默认伪装的 HTTP Host 域名
+# ws_host = "speedtest.cn"
 
 # --- 其他配置 ---
 # 自定义stun地址，分别用于udp打洞和tcp打洞，需要单独配置，不设置则用默认stun

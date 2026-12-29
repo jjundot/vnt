@@ -213,6 +213,7 @@ impl Subscription {
             let server_addr = ProtocolAddress::from_str(endpoint).map_err(anyhow::Error::msg)?;
             let resolver = ConnectRegConfig {
                 server_addr,
+                ws_host: None,
                 cert_mode: cert_mode.clone(),
                 network_code: self.join_id.clone(),
                 device_id: self.join_id.clone(),
@@ -345,6 +346,7 @@ async fn run_subscription_connection(
         ProtocolAddress::from_str(&subscription.server).map_err(anyhow::Error::msg)?;
     let resolver = ConnectRegConfig {
         server_addr,
+        ws_host: None,
         cert_mode,
         network_code: subscription.join_id.clone(),
         device_id: subscription.join_id.clone(),
@@ -563,6 +565,9 @@ fn parse_envelope_config(update: &SubscriptionConfigEnvelope) -> EnvelopeConfig 
         // 设备模式/映射表）。event_script 服务端禁止下发，保持本地配置
         password: parse_envelope_string(&table, "password").filter(|value| !value.is_empty()),
         cert_mode: parse_typed(&table, "cert_mode").unwrap_or_default(),
+        ws_host: parse_envelope_string(&table, "ws_host")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()),
         outbound_interface: parse_envelope_string(&table, "outbound_interface")
             .filter(|value| !value.is_empty()),
         tunnel_addr: parse_typed_list(&table, "tunnel_addr"),

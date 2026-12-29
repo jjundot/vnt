@@ -89,6 +89,7 @@ pub struct FileConfig {
     pub outbound_interface: Option<String>,
     pub password: Option<String>,
     pub cert_mode: Option<String>,
+    pub ws_host: Option<String>,
     pub udp_stun: Option<Vec<String>>,
     pub tcp_stun: Option<Vec<String>>,
     pub tunnel_addr: Option<Vec<SocketAddr>>,
@@ -402,6 +403,9 @@ pub struct Args {
     /// 服务端证书验证
     #[clap(long)]
     pub cert_mode: Option<CertValidationMode>,
+    /// ws:// 明文 WebSocket 握手伪装的 HTTP Host 域名（默认 speedtest.cn）
+    #[clap(long)]
+    pub ws_host: Option<String>,
     /// 虚拟网卡名称
     #[clap(long)]
     pub tun_name: Option<String>,
@@ -588,6 +592,7 @@ fn build_from_args_and_file(args: Args, file: FileConfig) -> anyhow::Result<(Con
             .or_else(|| file.outbound_interface.clone()),
         password: args.password.or_else(|| file.password.clone()),
         cert_mode,
+        ws_host: args.ws_host.or_else(|| file.ws_host.clone()),
         input,
         direct_route,
         geoip_url: args.geoip_url.or_else(|| file.geoip_url.clone()),
@@ -700,6 +705,7 @@ fn build_from_args_only(args: Args) -> anyhow::Result<(Config, CtrlConfig)> {
         cert_mode: args
             .cert_mode
             .unwrap_or(CertValidationMode::InsecureSkipVerification),
+        ws_host: args.ws_host,
         output: args.output,
         auto_sync_subnet: args.auto_sync_subnet,
         no_nat: args.no_nat,
@@ -784,6 +790,7 @@ fn build_from_file_only(file: FileConfig) -> anyhow::Result<(Config, CtrlConfig)
         outbound_interface: file.outbound_interface.clone(),
         password: file.password.clone(),
         cert_mode,
+        ws_host: file.ws_host.clone(),
         output: file.output.unwrap_or_default(),
         auto_sync_subnet: file.auto_sync_subnet.unwrap_or(false),
         no_nat: file.no_nat.unwrap_or(false),
@@ -1062,6 +1069,8 @@ overseas_dns = ["1.1.1.1", "8.8.8.8", "208.67.222.222"]
 #   finger   使用证书指纹验证，服务端启动时日志会输出指纹，
 #            例如 finger:3bdd8675606837cdf95d5e13445606315762315a78555f9da652940a25feaec1
 # cert_mode = "skip"
+# ws:// 明文 WebSocket 握手默认伪装的 HTTP Host 域名
+# ws_host = "speedtest.cn"
 
 # --- 事件脚本 (可选) ---
 # 指定一个外部脚本/命令，以下事件发生时会被调用（事件名和参数通过命令行传入）：
@@ -1079,9 +1088,9 @@ overseas_dns = ["1.1.1.1", "8.8.8.8", "208.67.222.222"]
 "#,
             version = VERSION,
             server_protocols = match (cfg!(feature = "quic"), cfg!(feature = "wss")) {
-                (true, true) => "quic / tcp / wss / dynamic",
+                (true, true) => "quic / tcp / wss / ws / dynamic",
                 (true, false) => "quic / tcp / dynamic",
-                (false, true) => "tcp / wss / dynamic",
+                (false, true) => "tcp / wss / ws / dynamic",
                 (false, false) => "tcp / dynamic",
             },
             example_protocol = if cfg!(feature = "quic") { "quic" } else { "tcp" },

@@ -249,7 +249,7 @@ public class VntConfig {
 
         /**
          * 添加服务器地址（必填）
-         * @param server 服务器地址，格式：tcp://host:port 或 wss://host:port
+         * @param server 服务器地址，格式：tcp://host:port、quic://host:port、wss://host:port 或 ws://host:port（默认伪装 Host speedtest.cn、路径 /speed/doAnalsLoad.do）
          */
         public Builder addServer(String server) {
             this.servers.add(server);

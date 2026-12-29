@@ -606,19 +606,34 @@ impl ServerTurnManager {
             Duration::from_secs(10),
         );
         subnet_sync_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut send_batch = Vec::with_capacity(16);
         loop {
             tokio::select! {
                 Some((buf,expired)) = receiver.recv() => {
-                    if expired < Instant::now(){
-                        continue;
+                    let now = Instant::now();
+                    send_batch.clear();
+                    let push_valid = |batch: &mut Vec<Bytes>, buf: Bytes, expired: Instant| {
+                        if expired < now {
+                            return;
+                        }
+                        if let Ok(packet) = NetPacket::new(&buf)
+                            && packet.msg_type().is_ok_and(MsgType::is_overlay_data)
+                            && !data_handler.allows_relay_data(self.data_transport)
+                        {
+                            return;
+                        }
+                        batch.push(buf);
+                    };
+                    push_valid(&mut send_batch, buf, expired);
+                    while send_batch.len() < 16 {
+                        match receiver.try_recv() {
+                            Ok((next_buf, next_expired)) => {
+                                push_valid(&mut send_batch, next_buf, next_expired);
+                            }
+                            Err(_) => break,
+                        }
                     }
-                    if let Ok(packet) = NetPacket::new(&buf)
-                        && packet.msg_type().is_ok_and(MsgType::is_overlay_data)
-                        && !data_handler.allows_relay_data(self.data_transport)
-                    {
-                        continue;
-                    }
-                    self.transport_client.send(buf).await?;
+                    self.transport_client.send_batch(&send_batch).await?;
                 }
                 rs = self.transport_client.next() => {
                     time = crate::utils::time::now_ts_ms();

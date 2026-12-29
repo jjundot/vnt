@@ -1813,6 +1813,8 @@ fn parse_config_from_json(json_str: &str, managed: bool) -> anyhow::Result<Confi
         #[serde(default)]
         cert_mode: Option<String>,
         #[serde(default)]
+        ws_host: Option<String>,
+        #[serde(default)]
         no_punch: bool,
         #[serde(default)]
         allow_client_relay: Option<bool>,
@@ -2057,6 +2059,10 @@ fn parse_config_from_json(json_str: &str, managed: bool) -> anyhow::Result<Confi
         outbound_interface: cfg.outbound_interface,
         password: cfg.password,
         cert_mode,
+        ws_host: cfg
+            .ws_host
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()),
         input: cfg.input,
         direct_route: cfg.direct_route,
         geoip_url: cfg.geoip_url,

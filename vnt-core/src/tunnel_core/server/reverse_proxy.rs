@@ -129,6 +129,35 @@ async fn connect(
         #[cfg(not(feature = "quic"))]
         ProtocolType::Quic => anyhow::bail!("QUIC is disabled in this build"),
         #[cfg(feature = "wss")]
+        ProtocolType::Ws => {
+            let (socket, mut send_cipher, mut recv_cipher) =
+                timeout_at(deadline, transport::wss::connect_ws(config)).await??;
+            let (send, recv) = socket.split();
+            let send = send.with(move |bytes: Bytes| {
+                let result = send_cipher
+                    .encrypt(&bytes)
+                    .map(Message::Binary)
+                    .map_err(|e| tungstenite::Error::Io(std::io::Error::other(e)));
+                std::future::ready(result)
+            });
+            let recv = recv.filter_map(move |item| {
+                let result = match item {
+                    Ok(Message::Binary(bytes)) => Some(
+                        recv_cipher
+                            .decrypt_bytes(bytes)
+                            .map_err(|e| tungstenite::Error::Io(std::io::Error::other(e))),
+                    ),
+                    Ok(Message::Close(_)) => Some(Err(tungstenite::Error::ConnectionClosed)),
+                    Ok(_) => None,
+                    Err(error) => Some(Err(error)),
+                };
+                std::future::ready(result)
+            });
+            run(send, recv, offer, policy, deadline).await
+        }
+        #[cfg(not(feature = "wss"))]
+        ProtocolType::Ws => anyhow::bail!("WS is disabled in this build"),
+        #[cfg(feature = "wss")]
         ProtocolType::Wss => {
             let socket = timeout_at(deadline, transport::wss::connect_wss(config)).await??;
             let (send, recv) = socket.split();

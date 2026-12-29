@@ -658,7 +658,7 @@ const sectionChevronClass = (expanded) =>
                 <label class="mb-2 flex flex-wrap items-center text-sm font-medium text-slate-600 dark:text-slate-300">
                   服务器地址
                   <ConfigHelp :help="configHelp.server" />
-                  <span class="text-xs text-slate-500 ml-2">默认 tcp://；支持 quic://、wss://、dynamic://（DNS TXT 或 HTTP(S)）</span>
+                  <span class="text-xs text-slate-500 ml-2">默认 tcp://；支持 quic://、wss://、ws://（默认 speedtest.cn/speed/doAnalsLoad.do）、dynamic://（DNS TXT 或 HTTP(S)）</span>
                 </label>
                 <div class="space-y-2">
                   <div v-for="(server, idx) in formData.server" :key="idx" class="flex gap-2">
@@ -1277,6 +1277,12 @@ const sectionChevronClass = (expanded) =>
                       服务端证书校验模式 <ConfigHelp :help="configHelp.cert_mode" />
                     </label>
                     <AppSelect v-model="formData.cert_mode" :options="certificateModeOptions" aria-label="服务端证书校验模式" />
+                  </div>
+                  <div>
+                    <label class="mb-2 flex items-center text-sm font-medium text-slate-600 dark:text-slate-300">
+                      WS 伪装域名 <ConfigHelp :help="configHelp.ws_host" />
+                    </label>
+                    <input v-model="formData.ws_host" type="text" placeholder="speedtest.cn" class="input font-mono" />
                   </div>
                 </div>
                 <div v-if="formData.cert_mode === 'finger'">
