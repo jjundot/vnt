@@ -1,4 +1,5 @@
 use crate::protocol::transmission::TransmissionBytes;
+use crate::tls::verifier::CertValidationMode;
 use crate::tunnel_core::server::transport::config::ConnectConfig;
 use crate::tunnel_core::server::transport::ws_crypto::{
     DEFAULT_WS_HOST, DEFAULT_WS_PATH, FrameCipher, client_handshake,
@@ -10,7 +11,28 @@ use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsConnector, client::TlsStream};
-use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
+use tokio_tungstenite::{
+    WebSocketStream, client_async_with_config,
+    tungstenite::{
+        Message,
+        client::IntoClientRequest,
+        http::{HeaderValue, Request},
+        protocol::WebSocketConfig as TungsteniteWebSocketConfig,
+    },
+};
+
+const MAX_WS_MESSAGE_SIZE: usize = 1024 * 1024;
+const MAX_WS_FRAME_SIZE: usize = 1024 * 1024;
+const MAX_WS_WRITE_BUFFER_SIZE: usize = 2 * 1024 * 1024;
+const DISGUISED_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+fn ws_protocol_config() -> TungsteniteWebSocketConfig {
+    let mut config = TungsteniteWebSocketConfig::default();
+    config.max_message_size = Some(MAX_WS_MESSAGE_SIZE);
+    config.max_frame_size = Some(MAX_WS_FRAME_SIZE);
+    config.max_write_buffer_size = MAX_WS_WRITE_BUFFER_SIZE;
+    config
+}
 
 type WssStream = WebSocketStream<TlsStream<TcpStream>>;
 type PlainWsStream = WebSocketStream<TcpStream>;
@@ -180,6 +202,14 @@ impl WsTransport {
 pub async fn connect_wss(config: &ConnectConfig) -> anyhow::Result<WssStream> {
     let server_addr = config.server_addr();
     let server_name = config.server_name().clone();
+    if matches!(
+        config.cert_mode,
+        CertValidationMode::InsecureSkipVerification
+    ) {
+        log::warn!(
+            "SECURITY WARNING: connecting to wss://{server_addr} with cert_mode=skip disables server certificate verification and is vulnerable to active MITM; configure cert_mode=finger:<sha256> or standard"
+        );
+    }
 
     let rustls_config = config.cert_mode.create_tls_client_config()?;
     let connector = TlsConnector::from(Arc::new(rustls_config));
@@ -202,9 +232,10 @@ pub async fn connect_wss(config: &ConnectConfig) -> anyhow::Result<WssStream> {
         .await
         .context("Failed to perform TLS handshake")?;
 
-    let (ws_stream, _response) = client_async(url, tls_stream)
-        .await
-        .context("Failed to perform WebSocket handshake")?;
+    let (ws_stream, _response) =
+        client_async_with_config(url, tls_stream, Some(ws_protocol_config()))
+            .await
+            .context("Failed to perform WebSocket handshake")?;
 
     Ok(ws_stream)
 }
@@ -214,6 +245,14 @@ pub async fn connect_ws(
 ) -> anyhow::Result<(PlainWsStream, FrameCipher, FrameCipher)> {
     let server_addr = config.server_addr();
     let server_name = config.server_name().clone();
+    if matches!(
+        config.cert_mode,
+        CertValidationMode::InsecureSkipVerification
+    ) {
+        log::warn!(
+            "SECURITY WARNING: connecting to ws://{server_addr} with cert_mode=skip disables server certificate verification and is vulnerable to active MITM; configure cert_mode=finger:<sha256> or standard"
+        );
+    }
 
     let tcp_stream =
         crate::utils::socket::connect_tcp(server_addr, config.default_interface.as_ref())
@@ -223,11 +262,12 @@ pub async fn connect_ws(
         log::error!("Failed to set TCP_NODELAY: {}", e);
     }
     set_ws_tcp_notsent_lowat(&tcp_stream);
-    let url = ws_url(config.ws_host(), config.ws_path());
+    let request = build_plain_ws_request(config.ws_host(), config.ws_path())?;
 
-    let (mut ws_stream, _response) = client_async(url, tcp_stream)
-        .await
-        .context("Failed to perform plain WebSocket handshake")?;
+    let (mut ws_stream, _response) =
+        client_async_with_config(request, tcp_stream, Some(ws_protocol_config()))
+            .await
+            .context("Failed to perform plain WebSocket handshake")?;
 
     let (send_cipher, recv_cipher) =
         client_handshake(&mut ws_stream, &config.cert_mode, &server_name)
@@ -296,12 +336,41 @@ fn ws_url(host: Option<&str>, path: Option<&str>) -> String {
     format!("ws://{effective_host}{effective_path}")
 }
 
+fn build_plain_ws_request(host: Option<&str>, path: Option<&str>) -> anyhow::Result<Request<()>> {
+    let effective_host = match host.map(str::trim) {
+        Some(host) if !host.is_empty() => host,
+        _ => DEFAULT_WS_HOST,
+    };
+    let url = ws_url(Some(effective_host), path);
+    let mut request = url
+        .into_client_request()
+        .context("Invalid plain WebSocket upgrade URL")?;
+    let headers = request.headers_mut();
+    headers.insert(
+        "user-agent",
+        HeaderValue::from_static(DISGUISED_USER_AGENT),
+    );
+    if let Ok(origin) = HeaderValue::from_str(&format!("http://{effective_host}")) {
+        headers.insert("origin", origin);
+    }
+    headers.insert("cache-control", HeaderValue::from_static("no-cache"));
+    headers.insert("pragma", HeaderValue::from_static("no-cache"));
+    headers.insert(
+        "accept-language",
+        HeaderValue::from_static("zh-CN,zh;q=0.9,en;q=0.8"),
+    );
+    Ok(request)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ws_url, wss_url};
+    use super::{
+        MAX_WS_FRAME_SIZE, MAX_WS_MESSAGE_SIZE, MAX_WS_WRITE_BUFFER_SIZE, build_plain_ws_request,
+        ws_protocol_config, ws_url, wss_url,
+    };
     use tokio::net::{TcpListener, TcpStream};
     use tokio_tungstenite::{
-        accept_hdr_async, client_async,
+        accept_hdr_async, client_async_with_config,
         tungstenite::handshake::server::{Request, Response},
     };
 
@@ -348,6 +417,8 @@ mod tests {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut seen_host = String::new();
             let mut seen_path = String::new();
+            let mut seen_ua = String::new();
+            let mut seen_origin = String::new();
             let _ws = accept_hdr_async(tcp, |req: &Request, resp: Response| {
                 seen_host = req
                     .headers()
@@ -356,17 +427,42 @@ mod tests {
                     .unwrap_or_default()
                     .to_owned();
                 seen_path = req.uri().path().to_owned();
+                seen_ua = req
+                    .headers()
+                    .get("user-agent")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                seen_origin = req
+                    .headers()
+                    .get("origin")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
                 Ok(resp)
             })
             .await
             .unwrap();
-            (seen_host, seen_path)
+            (seen_host, seen_path, seen_ua, seen_origin)
         });
 
         let tcp = TcpStream::connect(addr).await.unwrap();
-        let (_ws, _) = client_async(ws_url(None, None), tcp).await.unwrap();
-        let (seen_host, seen_path) = server.await.unwrap();
+        let request = build_plain_ws_request(None, None).unwrap();
+        let (_ws, _) = client_async_with_config(request, tcp, Some(ws_protocol_config()))
+            .await
+            .unwrap();
+        let (seen_host, seen_path, seen_ua, seen_origin) = server.await.unwrap();
         assert_eq!(seen_host, "speedtest.cn");
         assert_eq!(seen_path, "/speed/doAnalsLoad.do");
+        assert!(seen_ua.contains("Chrome/"));
+        assert_eq!(seen_origin, "http://speedtest.cn");
+    }
+
+    #[test]
+    fn ws_protocol_config_caps_message_and_frame_sizes() {
+        let cfg = ws_protocol_config();
+        assert_eq!(cfg.max_message_size, Some(MAX_WS_MESSAGE_SIZE));
+        assert_eq!(cfg.max_frame_size, Some(MAX_WS_FRAME_SIZE));
+        assert_eq!(cfg.max_write_buffer_size, MAX_WS_WRITE_BUFFER_SIZE);
     }
 }
