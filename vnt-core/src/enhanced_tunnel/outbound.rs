@@ -255,7 +255,7 @@ impl EnhancedOutboundInner {
 
         if let Some(peer) =
             learned_unicast_peer(&self.mac_table, frame.destination, net.ip, |peer| {
-                self.hybrid_outbound.has_route(peer)
+                self.hybrid_outbound.has_route(net, peer)
             })
         {
             self.hybrid_outbound

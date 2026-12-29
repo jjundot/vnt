@@ -552,3 +552,243 @@ async fn ipv6_windows_kernel_ping_and_udp() {
     }
     drop(guards);
 }
+
+fn ipv4_udp(source: Ipv4Addr, destination: Ipv4Addr, payload: &[u8]) -> TransmissionBytes {
+    let total_len = (20 + 8 + payload.len()) as u16;
+    let udp_len = (8 + payload.len()) as u16;
+    let mut pkt = vec![0u8; total_len as usize];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+    pkt[8] = 64;
+    pkt[9] = 17; // UDP
+    pkt[12..16].copy_from_slice(&source.octets());
+    pkt[16..20].copy_from_slice(&destination.octets());
+    let mut sum = 0u32;
+    for chunk in pkt[..20].chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let checksum = !(sum as u16);
+    pkt[10..12].copy_from_slice(&checksum.to_be_bytes());
+    pkt[20..22].copy_from_slice(&40000u16.to_be_bytes());
+    pkt[22..24].copy_from_slice(&40001u16.to_be_bytes());
+    pkt[24..26].copy_from_slice(&udp_len.to_be_bytes());
+    pkt[28..].copy_from_slice(payload);
+    let mut data = TransmissionBytes::with_capacity(HEAD_LENGTH, HEAD_LENGTH + pkt.len());
+    data.put(&pkt).unwrap();
+    data
+}
+
+#[tokio::test]
+async fn denied_client_discovers_alternate_relay_and_honors_turn_failover() {
+    // 4-node serverless topology:
+    // - R1 (10.26.0.2): relay node whose client_relay_allow excludes A <-> B
+    // - R2 (10.26.0.3): relay node that allows A <-> B
+    // - A  (10.26.0.8): connects only to R1 and R2 (no direct link to B)
+    // - B  (10.26.0.9): connects only to R1 and R2 (no direct link to A)
+    let sockets = (0..4)
+        .map(|_| loop {
+            let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            if let Ok(tcp) = TcpListener::bind(udp.local_addr().unwrap()) {
+                break (udp, tcp);
+            }
+        })
+        .collect::<Vec<_>>();
+    let ports = sockets
+        .iter()
+        .map(|(udp, _)| udp.local_addr().unwrap().port())
+        .collect::<Vec<_>>();
+    drop(sockets);
+
+    let ips = [
+        Ipv4Addr::new(10, 26, 0, 2), // R1 (denies A/B)
+        Ipv4Addr::new(10, 26, 0, 3), // R2 (allows A/B)
+        Ipv4Addr::new(10, 26, 0, 8), // A
+        Ipv4Addr::new(10, 26, 0, 9), // B
+    ];
+    let network_code = format!("relay-acl-test-{}", ports[0]);
+    let mut managers = Vec::new();
+    let mut guards = Vec::new();
+    let mut receivers = Vec::new();
+
+    for (index, &ip) in ips.iter().enumerate() {
+        let peers = match index {
+            0 | 1 => vec![],
+            2 | 3 => vec![
+                format!("tcp://127.0.0.1:{}", ports[0]).parse().unwrap(),
+                format!("tcp://127.0.0.1:{}", ports[1]).parse().unwrap(),
+            ],
+            _ => unreachable!(),
+        };
+        let client_relay_allow = if index == 0 {
+            // R1 only allows 10.26.1.0/24 <-> any; A (10.26.0.8) & B (10.26.0.9) are denied.
+            vec!["10.26.1.0/24,0.0.0.0/0,both".parse().unwrap()]
+        } else {
+            Vec::new()
+        };
+        let config = Config {
+            network_code: network_code.clone(),
+            device_id: format!("relay-acl-{index}"),
+            device_name: format!("relay-acl-{index}"),
+            ip: Some(format!("{ip}/24").parse().unwrap()),
+            device_mode: DeviceMode::Tun,
+            password: Some("relay-acl-pass".to_string()),
+            no_punch: true,
+            no_broadcast: true,
+            allow_client_relay: Some(index <= 1),
+            client_relay_allow,
+            tunnel_addr: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, ports[index]))],
+            peer_address: peers,
+            ..Config::default()
+        };
+        let owner = TaskGroupManager::new();
+        let (group, guard) = owner.create_task().unwrap();
+        let (routes, routes_rx) = tokio::sync::watch::channel(vec![]);
+        let mut manager = NetworkManager::create_network(
+            Box::new(config),
+            group,
+            Arc::new(InstanceLog::new("relay-acl-test")),
+            routes,
+        )
+        .await
+        .unwrap();
+        manager.current_network().await.unwrap();
+        receivers.push(manager.tun_receiver.take().unwrap().receiver);
+        managers.push(manager);
+        guards.push((owner, guard, routes_rx));
+    }
+
+    // Wait until A and B both have direct tunnels to R1 and R2.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let direct_ok = managers[2].vnt_api().find_route(&ips[0]).is_some()
+                && managers[2].vnt_api().find_route(&ips[1]).is_some()
+                && managers[3].vnt_api().find_route(&ips[0]).is_some()
+                && managers[3].vnt_api().find_route(&ips[1]).is_some()
+                && managers[0].vnt_api().find_route(&ips[2]).is_some()
+                && managers[0].vnt_api().find_route(&ips[3]).is_some()
+                && managers[1].vnt_api().find_route(&ips[2]).is_some()
+                && managers[1].vnt_api().find_route(&ips[3]).is_some();
+            if direct_ok {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("A and B should establish direct tunnels to R1 and R2");
+
+    // Trigger immediate Gossip announcements from R1 (denied) and R2 (allowed) via policy update.
+    {
+        let mut p1 = (**managers[0].runtime_policy.load()).clone();
+        p1.client_relay_allow = Arc::new(vec!["10.26.1.0/24,10.26.2.0/24,both".parse().unwrap()]);
+        managers[0].runtime_policy.store(p1);
+        let mut p2 = (**managers[1].runtime_policy.load()).clone();
+        p2.client_relay_allow = Arc::new(vec!["0.0.0.0/0,0.0.0.0/0,both".parse().unwrap()]);
+        managers[1].runtime_policy.store(p2);
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if managers[2].vnt_api().find_route(&ips[3]).is_some()
+                && managers[3].vnt_api().find_route(&ips[2]).is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("A and B should discover each other via allowed relay R2");
+
+    // 1. Default routing: A automatically uses R2 (never learns unusable R1 path) and reaches B.
+    let a_route_to_b = managers[2].vnt_api().selected_route(&ips[3]).unwrap();
+    let r2_route = managers[2].vnt_api().find_route(&ips[1]).unwrap();
+    assert_eq!(
+        a_route_to_b.route_key(),
+        r2_route.route_key(),
+        "A should route to B via allowed relay R2, not denied relay R1"
+    );
+
+    let send_and_expect = |manager_idx: usize, src: Ipv4Addr, dst: Ipv4Addr, msg: &'static [u8]| {
+        let out = managers[manager_idx].enhanced_outbound.clone().unwrap();
+        async move {
+            out.ipv4_outbound(ipv4_udp(src, dst, msg)).await;
+        }
+    };
+    send_and_expect(2, ips[2], ips[3], b"auto-via-r2").await;
+    let received = tokio::time::timeout(Duration::from_secs(3), receivers[3].recv())
+        .await
+        .expect("B must receive packet relayed via R2")
+        .unwrap();
+    assert!(received.ends_with(b"auto-via-r2"));
+
+    // 2. Non-strict turn pointing at denied relay R1:
+    //    First packet hits R1 -> R1 replies DestinationUnreachable -> A suppresses (B, R1)
+    //    and automatically falls back to R2 so subsequent traffic stays available!
+    {
+        let mut policy = (**managers[2].runtime_policy.load()).clone();
+        policy.turn = Arc::new(vec!["10.26.0.9,10.26.0.2".parse().unwrap()]);
+        managers[2].runtime_policy.store(policy);
+    }
+    send_and_expect(2, ips[2], ips[3], b"probe-denied-r1").await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            send_and_expect(2, ips[2], ips[3], b"fallback-to-r2").await;
+            if let Ok(Some(pkt)) =
+                tokio::time::timeout(Duration::from_millis(200), receivers[3].recv()).await
+            {
+                if pkt.ends_with(b"fallback-to-r2") {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("A must automatically fail over to R2 after R1 rejects relay");
+
+    // 3. Multi-relay priority strict turn [R1, R2, strict]:
+    //    Clear suppression so A tries R1 again, gets rejected, and fails over to priority #2 (R2).
+    managers[2].app_state.route_table.clear_suppressed_path(ips[3], ips[0]);
+    {
+        let mut policy = (**managers[2].runtime_policy.load()).clone();
+        policy.turn = Arc::new(vec!["10.26.0.9,10.26.0.2,10.26.0.3,strict".parse().unwrap()]);
+        managers[2].runtime_policy.store(policy);
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            send_and_expect(2, ips[2], ips[3], b"priority-failover-r2").await;
+            if let Ok(Some(pkt)) =
+                tokio::time::timeout(Duration::from_millis(200), receivers[3].recv()).await
+            {
+                if pkt.ends_with(b"priority-failover-r2") {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("strict multi-relay turn [R1, R2, strict] must fail over from denied R1 to R2");
+
+    // 4. Strict turn with ONLY denied relay [R1, strict]:
+    //    After R1 rejects, A must NOT fall back to R2.
+    {
+        let mut policy = (**managers[2].runtime_policy.load()).clone();
+        policy.turn = Arc::new(vec!["10.26.0.9,10.26.0.2,strict".parse().unwrap()]);
+        managers[2].runtime_policy.store(policy);
+    }
+    send_and_expect(2, ips[2], ips[3], b"strict-blocked").await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(400), receivers[3].recv())
+            .await
+            .is_err(),
+        "strict turn with only denied relay R1 must not fall back to R2"
+    );
+
+    for manager in managers {
+        manager.stop().await;
+    }
+    drop(guards);
+}

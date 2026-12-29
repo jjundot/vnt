@@ -30,7 +30,8 @@ use tower::ServiceExt;
 use tower_http::cors::{Any, CorsLayer};
 use vnt_core::api::VntApi;
 use vnt_core::context::config::{
-    Config as CoreConfig, DeviceMode, PeerAddress, PunchRule, TurnRule, VirtualIp,
+    ClientRelayAllowRule, Config as CoreConfig, DeviceMode, PeerAddress, PunchRule, TurnRule,
+    VirtualIp,
 };
 use vnt_core::core::{DEFAULT_MTU, ReloadImpact, RouteControlStatus, inspect_reload_configs};
 use vnt_core::geoip::GeoIpStatus;
@@ -546,6 +547,8 @@ pub struct StartConfig {
     #[serde(default)]
     pub no_punch: bool,
     pub allow_client_relay: Option<bool>,
+    #[serde(default)]
+    pub client_relay_allow: Vec<String>,
     #[serde(default)]
     pub no_broadcast: bool,
     #[serde(default)]
@@ -3168,7 +3171,7 @@ async fn save_config(
     }
 
     if subscription.is_some() {
-        // 订阅配置不要求本地提供身份/IP，但本地 DNS 仍需与启动时同样校验。
+        // 订阅配置不要求本地提供身份/IP，但本地 DNS 与中继白名单仍需与启动时同样校验。
         let dns = table
             .get("dns")
             .cloned()
@@ -3181,6 +3184,26 @@ async fn save_config(
             return Json(ApiResponse::error(format!(
                 "Invalid DNS configuration: {error}"
             )));
+        }
+        if let Some(allow_value) = table.get("client_relay_allow").cloned() {
+            let validated = allow_value
+                .try_into::<Vec<String>>()
+                .map_err(anyhow::Error::from)
+                .and_then(|values| {
+                    values
+                        .iter()
+                        .map(|value| {
+                            value.parse::<ClientRelayAllowRule>().map_err(|error| {
+                                anyhow!("invalid client_relay_allow rule '{}': {}", value, error)
+                            })
+                        })
+                        .collect::<anyhow::Result<Vec<_>>>()
+                });
+            if let Err(error) = validated {
+                return Json(ApiResponse::error(format!(
+                    "Invalid client_relay_allow configuration: {error}"
+                )));
+            }
         }
     }
 
@@ -3348,6 +3371,16 @@ fn convert_config(cfg: StartConfig) -> anyhow::Result<CoreConfig> {
         })
         .collect::<anyhow::Result<_>>()?;
 
+    let client_relay_allow: Vec<ClientRelayAllowRule> = cfg
+        .client_relay_allow
+        .iter()
+        .map(|value| {
+            value
+                .parse()
+                .map_err(|error| anyhow!("invalid client_relay_allow rule '{}': {}", value, error))
+        })
+        .collect::<anyhow::Result<_>>()?;
+
     let punch_model: Vec<PunchRule> = cfg
         .punch_model
         .iter()
@@ -3413,6 +3446,7 @@ fn convert_config(cfg: StartConfig) -> anyhow::Result<CoreConfig> {
         ip: cfg.ip,
         no_punch: cfg.no_punch,
         allow_client_relay: cfg.allow_client_relay,
+        client_relay_allow,
         no_broadcast: cfg.no_broadcast,
         allow_ikev2: cfg.allow_ikev2,
         allow_wireguard: cfg.allow_wireguard,
@@ -4182,6 +4216,7 @@ config_name = "local-label"
             password: None,
             no_punch: false,
             allow_client_relay: None,
+            client_relay_allow: Vec::new(),
             no_broadcast: false,
             allow_ikev2: false,
             allow_wireguard: false,
@@ -4400,13 +4435,26 @@ ip = "10.26.0.2"
     fn test_convert_config_keeps_turn_rules() {
         let mut config = new_test_config();
         config.turn = vec![
-            "10.26.0.0/16,10.26.0.2".to_string(),
-            "10.26.1.9,10.26.0.3".to_string(),
+            "10.26.0.0/16,10.26.0.2,10.26.0.3".to_string(),
+            "10.26.1.9,10.26.0.3,strict".to_string(),
+        ];
+        config.client_relay_allow = vec![
+            "10.26.1.0/24".to_string(),
+            "10.26.2.0/24,10.26.3.0/24".to_string(),
         ];
         let core = convert_config(config).unwrap();
         assert_eq!(core.turn.len(), 2);
-        assert_eq!(core.turn[0].to_string(), "10.26.0.0/16,10.26.0.2");
-        assert_eq!(core.turn[1].to_string(), "10.26.1.9,10.26.0.3");
+        assert_eq!(core.turn[0].to_string(), "10.26.0.0/16,10.26.0.2,10.26.0.3");
+        assert_eq!(core.turn[1].to_string(), "10.26.1.9,10.26.0.3,strict");
+        assert_eq!(core.client_relay_allow.len(), 2);
+        assert_eq!(
+            core.client_relay_allow[0].to_string(),
+            "10.26.1.0/24,0.0.0.0/0,both"
+        );
+        assert_eq!(
+            core.client_relay_allow[1].to_string(),
+            "10.26.2.0/24,10.26.3.0/24"
+        );
     }
 
     #[test]

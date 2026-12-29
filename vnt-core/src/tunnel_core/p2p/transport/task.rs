@@ -208,43 +208,63 @@ pub(crate) async fn node_announcement_task(
     identity: SharedNodeIdentity,
     policy: RuntimePolicyStore,
 ) {
+    let mut relay_changes = policy.subscribe_relay();
     loop {
         tokio::select! {
             _ = tokio::time::sleep(node_announcement_interval(outbound.is_any_server_connected())) => {}
             _ = identity.changed() => {}
+            changed = relay_changes.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
         }
         let Some(ip) = network.ip() else {
             continue;
         };
         let identity = identity.get();
+        let current_policy = policy.load();
+        let direct_peers = route_table.direct_peer_ips();
+        if current_policy.allow_client_relay && !current_policy.client_relay_allow.is_empty() {
+            let mut sent = 0usize;
+            for peer_ip in &direct_peers {
+                let allowed_peers = direct_peers
+                    .iter()
+                    .copied()
+                    .filter(|candidate| {
+                        *candidate != *peer_ip
+                            && current_policy.allows_client_relay_packet(*peer_ip, *candidate)
+                    })
+                    .collect();
+                let payload = NodeAnnouncement {
+                    identity: identity.with_ip(ip),
+                    direct_peer_ips: sample_direct_peer_ips(allowed_peers),
+                }
+                .encode();
+                match build_encrypted_node_announcement(ip, &payload, &outbound) {
+                    Ok(packet) => {
+                        outbound.graph_first_seen(MsgType::NodeAnnouncement, ip, packet.seq());
+                        if outbound.send_direct_p2p_to(*peer_ip, &packet) {
+                            sent += 1;
+                        }
+                    }
+                    Err(error) => log::debug!("failed to build node announcement: {error}"),
+                }
+            }
+            log::trace!("filtered node announcement sent to {sent} direct peers");
+            continue;
+        }
         let payload = NodeAnnouncement {
             identity: identity.with_ip(ip),
-            direct_peer_ips: if policy.load().allow_client_relay {
-                sample_direct_peer_ips(route_table.direct_peer_ips())
+            direct_peer_ips: if current_policy.allow_client_relay {
+                sample_direct_peer_ips(direct_peers)
             } else {
                 Vec::new()
             },
         }
         .encode();
-        let packet = (|| -> anyhow::Result<_> {
-            let mut packet = NetPacket::new(TransmissionBytes::zeroed_size(
-                HEAD_LENGTH + payload.len(),
-                outbound.encrypt_reserve(),
-            ))?;
-            packet.set_msg_type(MsgType::NodeAnnouncement);
-            packet.set_ttl(15);
-            packet.set_src_id(ip.into());
-            packet.set_dest_id(Ipv4Addr::BROADCAST.into());
-            packet.set_payload(&payload)?;
-            Ok(packet)
-        })();
-        match packet {
-            Ok(mut packet) => {
-                if let Err(error) = outbound.encrypt_in_place(&mut packet) {
-                    log::debug!("failed to encrypt node announcement: {error}");
-                    continue;
-                }
-                let packet = packet.into_bytes();
+        match build_encrypted_node_announcement(ip, &payload, &outbound) {
+            Ok(packet) => {
                 outbound.graph_first_seen(MsgType::NodeAnnouncement, ip, packet.seq());
                 // Topology discovery is P2P-only. VNTS does not understand or
                 // relay NodeAnnouncement packets.
@@ -254,6 +274,24 @@ pub(crate) async fn node_announcement_task(
             Err(error) => log::debug!("failed to build node announcement: {error}"),
         }
     }
+}
+
+fn build_encrypted_node_announcement(
+    ip: Ipv4Addr,
+    payload: &[u8],
+    outbound: &BasicOutbound,
+) -> anyhow::Result<NetPacket<bytes::Bytes>> {
+    let mut packet = NetPacket::new(TransmissionBytes::zeroed_size(
+        HEAD_LENGTH + payload.len(),
+        outbound.encrypt_reserve(),
+    ))?;
+    packet.set_msg_type(MsgType::NodeAnnouncement);
+    packet.set_ttl(15);
+    packet.set_src_id(ip.into());
+    packet.set_dest_id(Ipv4Addr::BROADCAST.into());
+    packet.set_payload(payload)?;
+    outbound.encrypt_in_place(&mut packet)?;
+    Ok(packet.into_bytes())
 }
 
 fn node_announcement_interval(has_connected_server: bool) -> Duration {
@@ -457,6 +495,10 @@ pub async fn ping_all(
         let vec = route_table.route_table();
 
         for (id, mut list) in vec {
+            list.retain(|r| r.is_direct() || !route_table.is_route_suppressed(id, &r.route_key()));
+            if list.is_empty() {
+                continue;
+            }
             let selected = {
                 let current = policy.load();
                 route_table

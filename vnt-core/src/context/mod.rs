@@ -563,9 +563,15 @@ impl ServerInfoCollection {
         self.client_simple_list
             .read()
             .iter()
-            .filter(|v| v.online && v.client_type == ClientType::Vnt)
+            .filter(|v| v.online && v.client_type == ClientType::Vnt && !v.no_punch)
             .map(|c| c.ip)
             .collect()
+    }
+    pub fn is_peer_punch_disabled(&self, ip: &Ipv4Addr) -> bool {
+        self.client_simple_list
+            .read()
+            .iter()
+            .any(|client| client.ip == *ip && client.online && client.no_punch)
     }
     pub fn client_ips(&self) -> Vec<ClientSimpleInfo> {
         self.client_simple_list.read().clone()
@@ -674,15 +680,18 @@ impl ServerInfoCollection {
         let client_simple_map = merged_client_simple_map(&guard);
 
         let mut guard = self.client_simple_list.write();
-        let previous_online: HashMap<Ipv4Addr, bool> =
-            guard.iter().map(|info| (info.ip, info.online)).collect();
+        let previous_state: HashMap<Ipv4Addr, (bool, bool)> = guard
+            .iter()
+            .map(|info| (info.ip, (info.online, info.no_punch)))
+            .collect();
         let mut changed = Vec::new();
         for (ip, info) in &client_simple_map {
-            if previous_online.get(ip).copied().unwrap_or(false) != info.online {
+            let prev = previous_state.get(ip).copied().unwrap_or((false, false));
+            if prev.0 != info.online || (info.online && prev.1 != info.no_punch) {
                 changed.push(*ip);
             }
         }
-        for (ip, was_online) in previous_online {
+        for (ip, (was_online, _)) in previous_state {
             if was_online && !client_simple_map.contains_key(&ip) {
                 changed.push(ip);
             }
@@ -847,6 +856,7 @@ fn merged_client_simple_map(
         for snapshot in server.client_map.values() {
             if let Some(client) = clients.get_mut(&snapshot.ip) {
                 let was_online = client.online;
+                let was_no_punch = client.no_punch;
                 let prefer_snapshot = (snapshot.online && !was_online)
                     || (snapshot.online == was_online
                         && snapshot.client_type as i32 > client.client_type as i32);
@@ -854,6 +864,13 @@ fn merged_client_simple_map(
                     *client = snapshot.clone();
                 }
                 client.online = was_online || snapshot.online;
+                client.no_punch = if snapshot.online && was_online {
+                    was_no_punch || snapshot.no_punch
+                } else if snapshot.online {
+                    snapshot.no_punch
+                } else {
+                    was_no_punch
+                };
             } else {
                 clients.insert(snapshot.ip, snapshot.clone());
             }
@@ -1002,6 +1019,7 @@ mod client_status_tests {
                     ip: peer,
                     online,
                     client_type: ClientType::Vnt,
+                    no_punch: false,
                 }],
                 is_all: true,
                 time: 0,
@@ -1074,6 +1092,7 @@ mod client_status_tests {
                         ip,
                         online: true,
                         client_type,
+                        no_punch: false,
                     }],
                     is_all: true,
                     time: 0,
@@ -1086,6 +1105,57 @@ mod client_status_tests {
         assert_eq!(servers.client_type(&wireguard), Some(ClientType::Wireguard));
         assert!(!servers.client_online_ips().contains(&ikev2));
         assert!(!servers.client_online_ips().contains(&wireguard));
+    }
+
+    #[test]
+    fn no_punch_vnt_peers_are_excluded_from_punch_targets_and_changes_reset_backoff() {
+        let servers = ServerInfoCollection::default();
+        servers.update_server(vec![(0, ProtocolAddress::default())]);
+        servers.set_server_connected(0, true);
+        let self_ip = Ipv4Addr::new(10, 26, 0, 1);
+        let relay_only_peer = Ipv4Addr::new(10, 26, 0, 5);
+
+        let changed = servers.update_client_simple_list(
+            0,
+            self_ip,
+            ClientSimpleInfoList {
+                data_version: 1,
+                list: vec![ClientSimpleInfo {
+                    ip: relay_only_peer,
+                    online: true,
+                    client_type: ClientType::Vnt,
+                    no_punch: true,
+                }],
+                is_all: true,
+                time: 0,
+            },
+            0,
+        );
+        assert_eq!(changed, vec![relay_only_peer]);
+        assert!(servers.exists_online_client_ip(&relay_only_peer));
+        assert!(servers.is_peer_punch_disabled(&relay_only_peer));
+        assert!(!servers.client_online_ips().contains(&relay_only_peer));
+
+        // Re-enabling punching triggers a change notification so backoff resets.
+        let changed = servers.update_client_simple_list(
+            0,
+            self_ip,
+            ClientSimpleInfoList {
+                data_version: 2,
+                list: vec![ClientSimpleInfo {
+                    ip: relay_only_peer,
+                    online: true,
+                    client_type: ClientType::Vnt,
+                    no_punch: false,
+                }],
+                is_all: false,
+                time: 0,
+            },
+            0,
+        );
+        assert_eq!(changed, vec![relay_only_peer]);
+        assert!(!servers.is_peer_punch_disabled(&relay_only_peer));
+        assert!(servers.client_online_ips().contains(&relay_only_peer));
     }
 
     #[test]
@@ -1135,6 +1205,7 @@ mod client_status_tests {
                     ip: peer,
                     client_type: ClientType::Vnt,
                     online: true,
+                    no_punch: false,
                 }],
                 is_all: true,
                 time: 0,
@@ -1150,6 +1221,7 @@ mod client_status_tests {
                     ip: peer,
                     client_type: ClientType::Wireguard,
                     online: true,
+                    no_punch: false,
                 }],
                 is_all: true,
                 time: 0,
@@ -1383,6 +1455,7 @@ impl AppState {
         self.nat_info.get().map(|info| PunchInfo {
             nat_info: self.network.filter_punch_candidates(info),
             punch_model,
+            punch_disabled: false,
         })
     }
     pub fn get_nat_info(&self) -> Option<NatInfo> {

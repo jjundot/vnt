@@ -28,7 +28,7 @@ pub(crate) async fn refresh_ipv6_candidate(
             _ = timer.tick() => {},
             _ = underlay.changed() => {},
         }
-        if policy.load().no_punch {
+        if policy.load().punch_disabled_globally() {
             continue;
         }
         // UDP connect selects the active IPv6 source without sending any
@@ -63,7 +63,7 @@ pub async fn my_nat_info(
     let mut changes = policy.subscribe_stun();
     let mut punch_changes = policy.subscribe_punch();
     loop {
-        if policy.load().no_punch {
+        if policy.load().punch_disabled_globally() {
             if punch_changes.changed().await.is_err() {
                 return;
             }
@@ -160,7 +160,7 @@ pub async fn query_udp_public_addr_loop(
     let mut changes = policy.subscribe_stun();
     let mut punch_changes = policy.subscribe_punch();
     loop {
-        if policy.load().no_punch {
+        if policy.load().punch_disabled_globally() {
             let attempt = app_context.nat_info.udp_stun_attempt();
             app_context.nat_info.udp_stun_result(attempt, "disabled");
             if punch_changes.changed().await.is_err() {
@@ -263,7 +263,7 @@ pub(crate) async fn query_tcp_public_addr_loop(
     let mut changes = policy.subscribe_stun();
     let mut punch_changes = policy.subscribe_punch();
     loop {
-        if policy.load().no_punch {
+        if policy.load().punch_disabled_globally() {
             if punch_changes.changed().await.is_err() {
                 return;
             }

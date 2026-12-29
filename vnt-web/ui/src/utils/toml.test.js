@@ -207,3 +207,24 @@ test("domestic and overseas DNS default to three servers each and save edits cle
   assert.deepEqual(reparsed.domestic_dns, loaded.domestic_dns);
   assert.deepEqual(reparsed.overseas_dns, loaded.overseas_dns);
 });
+
+test("turn priority rules and client_relay_allow round-trip cleanly", () => {
+  const form = emptyFormData();
+  form.turn = [
+    "10.26.0.0/16,10.26.0.2,10.26.0.3",
+    "10.26.1.0/24,10.26.0.2,strict",
+  ];
+  form.client_relay_allow = [
+    "10.26.1.0/24,0.0.0.0/0,both",
+    "10.26.2.0/24,10.26.3.0/24",
+  ];
+  const toml = formToToml(form);
+  assert.match(toml, /turn = \["10\.26\.0\.0\/16,10\.26\.0\.2,10\.26\.0\.3", "10\.26\.1\.0\/24,10\.26\.0\.2,strict"\]/);
+  assert.match(toml, /client_relay_allow = \["10\.26\.1\.0\/24,0\.0\.0\.0\/0,both", "10\.26\.2\.0\/24,10\.26\.3\.0\/24"\]/);
+  const parsed = parseTomlToForm(toml);
+  assert.deepEqual(parsed.turn, form.turn);
+  assert.deepEqual(parsed.client_relay_allow, form.client_relay_allow);
+
+  parsed.client_relay_allow = [];
+  assert.doesNotMatch(formToToml(parsed, toml), /client_relay_allow/);
+});

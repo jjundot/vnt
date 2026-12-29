@@ -339,25 +339,44 @@ pub fn decode_nat_info(msg: proto::NatInfo) -> anyhow::Result<rustp2p_core::nat:
 pub struct PunchInfo {
     pub nat_info: rustp2p_core::nat::NatInfo,
     pub punch_model: PunchPolicySet,
+    pub punch_disabled: bool,
 }
 
 impl PunchInfo {
+    pub fn disabled() -> Self {
+        Self {
+            nat_info: rustp2p_core::nat::NatInfo::default(),
+            punch_model: PunchPolicySet::empty(),
+            punch_disabled: true,
+        }
+    }
+
     pub fn from_slice(buf: &[u8]) -> anyhow::Result<Self> {
         let msg = proto::PunchInfo::decode(buf)?;
         let Some(nat_info) = msg.nat_info else {
             bail!("Punched info decode failed.");
         };
         let nat_info = decode_nat_info(nat_info)?;
-        let punch_model = decode_punch_model(msg.punch_model);
+        let punch_disabled = (msg.punch_model & PUNCH_MODEL_DISABLED) != 0;
+        let punch_model = if punch_disabled {
+            PunchPolicySet::empty()
+        } else {
+            decode_punch_model(msg.punch_model)
+        };
         Ok(Self {
             nat_info,
             punch_model,
+            punch_disabled,
         })
     }
     pub fn encode(&self) -> BytesMut {
         let message = proto::PunchInfo {
             nat_info: Some(encode_nat_info(&self.nat_info)),
-            punch_model: encode_punch_model(&self.punch_model),
+            punch_model: if self.punch_disabled {
+                PUNCH_MODEL_DISABLED
+            } else {
+                encode_punch_model(&self.punch_model)
+            },
         };
         message.encode_bytes_mut()
     }
@@ -367,6 +386,10 @@ const IPV4_TCP: u32 = 1 << 0;
 const IPV4_UDP: u32 = 1 << 1;
 const IPV6_TCP: u32 = 1 << 2;
 const IPV6_UDP: u32 = 1 << 3;
+/// High bit indicating the sender refuses P2P punching. Legacy clients only
+/// inspect bits 0..3 and treat a non-zero value with none of those bits set as
+/// an empty PunchPolicySet, so they also skip punching cleanly.
+const PUNCH_MODEL_DISABLED: u32 = 1 << 4;
 
 fn encode_punch_model(model: &PunchPolicySet) -> u32 {
     let mut bits = 0;
@@ -578,6 +601,20 @@ mod tests {
             PunchPolicy::IPv6Udp,
         ] {
             assert!(!unknown_only.is_match(policy));
+        }
+
+        let disabled_wire = PunchInfo::disabled().encode();
+        let decoded = PunchInfo::from_slice(&disabled_wire).unwrap();
+        assert!(decoded.punch_disabled);
+        let legacy_decoded = decode_punch_model(PUNCH_MODEL_DISABLED);
+        for policy in [
+            PunchPolicy::IPv4Tcp,
+            PunchPolicy::IPv4Udp,
+            PunchPolicy::IPv6Tcp,
+            PunchPolicy::IPv6Udp,
+        ] {
+            assert!(!decoded.punch_model.is_match(policy));
+            assert!(!legacy_decoded.is_match(policy));
         }
     }
 }

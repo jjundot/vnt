@@ -1,4 +1,3 @@
-use crate::context::config::allow_punch;
 use crate::context::nat::PunchBackoff;
 use crate::context::{NetworkAddr, NetworkRoute, PacketLossStats, PeerInfoMap};
 use crate::crypto::PacketCrypto;
@@ -343,7 +342,7 @@ impl P2pInboundHandler {
                 return Ok(());
             }
             // 帮忙转发数据包
-            if self.policy.load().allow_client_relay
+            if self.policy.load().allows_client_relay_packet(src_ip, dest_ip)
                 && ttl >= 1
                 && self
                     .basic_outbound
@@ -435,10 +434,13 @@ impl P2pInboundHandler {
         tunnel: &TunnelWriteHalf,
         mut net_packet: NetPacket<TransmissionBytes>,
     ) -> anyhow::Result<()> {
-        if net_packet.msg_type()? != MsgType::Quic {
+        let msg_type = net_packet.msg_type()?;
+        if msg_type != MsgType::Quic {
             self.packet_crypto.decrypt_in_place(&mut net_packet)?;
             let source = Ipv4Addr::from(net_packet.src_id());
-            if let Some(next_hop) = self.route_table.route_owner(&route_key) {
+            if let Some(next_hop) = self.route_table.route_owner(&route_key)
+                && (source == next_hop || msg_type == MsgType::Pong)
+            {
                 self.route_table.clear_suppressed_path(source, next_hop);
             }
         }
@@ -575,10 +577,29 @@ impl P2pInboundHandler {
                 );
             }
             MsgType::PunchStart1 => {
-                if !allow_punch(&self.policy.load().turn, &ctx.src_ip) {
+                if !self.policy.load().allows_punch_with(ctx.src_ip) {
+                    let payload = PunchInfo::disabled().encode();
+                    let mut response = NetPacket::new(TransmissionBytes::zeroed_size(
+                        HEAD_LENGTH + payload.len(),
+                        self.packet_crypto.encrypt_reserve(),
+                    ))?;
+                    response.set_msg_type(MsgType::PunchStart2);
+                    response.set_ttl(GOSSIP_TTL);
+                    response.set_src_id(net.ip.into());
+                    response.set_dest_id(ctx.src_ip.into());
+                    response.set_payload(&payload)?;
+                    let _ = self
+                        .basic_outbound
+                        .send_encrypted_packet(*net, ctx.src_ip, response)
+                        .await;
                     return Ok(());
                 }
                 let peer_info = PunchInfo::from_slice(net_packet.payload())?;
+                if peer_info.punch_disabled {
+                    self.punch_backoff.mark_peer_punch_disabled(ctx.src_ip);
+                    return Ok(());
+                }
+                self.punch_backoff.clear_peer_punch_disabled(ctx.src_ip);
                 self.peer_map.update_nat_info(
                     ctx.src_ip,
                     peer_info.nat_info.clone(),
@@ -605,10 +626,15 @@ impl P2pInboundHandler {
                 }
             }
             MsgType::PunchStart2 => {
-                if !allow_punch(&self.policy.load().turn, &ctx.src_ip) {
+                let peer_info = PunchInfo::from_slice(net_packet.payload())?;
+                if peer_info.punch_disabled {
+                    log::info!("对端 {} 禁用 P2P 打洞，停止向其发起打洞", ctx.src_ip);
+                    self.punch_backoff.mark_peer_punch_disabled(ctx.src_ip);
                     return Ok(());
                 }
-                let peer_info = PunchInfo::from_slice(net_packet.payload())?;
+                if !self.policy.load().allows_punch_with(ctx.src_ip) {
+                    return Ok(());
+                }
                 self.peer_map.update_nat_info(
                     ctx.src_ip,
                     peer_info.nat_info.clone(),
@@ -617,8 +643,8 @@ impl P2pInboundHandler {
                 self.puncher.punch_uncheck(ctx.src_ip, peer_info)?;
             }
             MsgType::PunchReq => {
-                if !allow_punch(&self.policy.load().turn, &ctx.src_ip) {
-                    log::debug!("ignore configured turn target PunchReq from {}", ctx.src_ip);
+                if !self.policy.load().allows_punch_with(ctx.src_ip) {
+                    log::debug!("ignore PunchReq from {}: punching disabled", ctx.src_ip);
                     return Ok(());
                 }
                 if !valid_punch_source(net, ctx.src_ip) {
@@ -662,8 +688,8 @@ impl P2pInboundHandler {
                 tunnel.send(packet.into_bytes().into_buffer()).await?;
             }
             MsgType::PunchRes => {
-                if !allow_punch(&self.policy.load().turn, &ctx.src_ip) {
-                    log::debug!("ignore configured turn target PunchRes from {}", ctx.src_ip);
+                if !self.policy.load().allows_punch_with(ctx.src_ip) {
+                    log::debug!("ignore PunchRes from {}: punching disabled", ctx.src_ip);
                     return Ok(());
                 }
                 if !valid_punch_source(net, ctx.src_ip) {
@@ -834,22 +860,25 @@ impl P2pInboundHandler {
             return Ok(());
         }
 
+        let policy = self.policy.load();
         let remaining = targets
             .iter()
             .copied()
-            .filter(|target| *target != net.ip)
+            .filter(|target| {
+                *target != net.ip && policy.allows_client_relay_packet(source, *target)
+            })
             .collect::<Vec<_>>();
         let deliver_local = targets.contains(&net.ip)
             && self
                 .basic_outbound
                 .broadcast_first_delivery(source, inner.seq());
-        if remaining.is_empty() || !self.policy.load().allow_client_relay {
+        if remaining.is_empty() {
             if deliver_local {
                 // BytesMut::clone performs a full packet copy. Local-only
                 // delivery can consume the received packet directly.
                 let mut local = inner;
                 self.packet_crypto.decrypt_in_place(&mut local)?;
-                let local = self.policy.load().packet_compression.decompress(local)?;
+                let local = policy.packet_compression.decompress(local)?;
                 self.enhanced_inbound
                     .inbound(net, MsgType::Broadcast, source, local)
                     .await?;

@@ -35,6 +35,7 @@ export const emptyFormData = () => ({
   compress: false,
   no_punch: false,
   allow_client_relay: true,
+  client_relay_allow: [],
   no_broadcast: false,
   allow_ikev2: false,
   allow_wireguard: false,
@@ -158,7 +159,8 @@ const formValue = (key, form) => {
       (key === "lan_policies" ||
         key === "lan_proxy_ifaces" ||
         key === "direct_domains" ||
-        key === "overseas_domains") &&
+        key === "overseas_domains" ||
+        key === "client_relay_allow") &&
       items.length === 0
     ) {
       return undefined;
@@ -234,9 +236,10 @@ server = ["tcp://1.2.3.4:29872"]
 # P2P 隧道监听地址；IPv4 与 IPv6 最多各一个且端口必须相同
 # tunnel_addr = ["192.168.1.10:29873", "[2001:db8::10]:29873"]
 
-# 指定目标虚拟 IP 或网段的优先中转虚拟 IP；填写网关 IP 时强制走服务器中继
-# 命中目标不参与 P2P 打洞
-# turn = ["10.26.0.0/24,10.26.0.2", "10.26.1.9,10.26.0.3"]
+# 指定目标虚拟 IP 或网段的优先中转虚拟 IP 列表（按顺序优先）；填写网关 IP 时走服务器中继
+# 末尾加 strict 表示严格模式：列表内中继全部不可用时直接丢弃，不回退到服务端或其他节点
+# 多条规则按 CIDR 最长前缀匹配；命中目标不参与 P2P 打洞
+# turn = ["10.26.0.0/16,10.26.0.2,10.26.0.3", "10.26.1.0/24,10.26.0.2,strict"]
 
 # 按目标虚拟 IP 或网段限制 P2P 打洞方式；可选 IPv4Tcp、IPv4Udp、IPv6Tcp、IPv6Udp
 # punch_model = ["10.26.0.2,IPv4Udp", "10.26.1.0/24,IPv4Tcp,IPv4Udp"]
@@ -259,6 +262,10 @@ server = ["tcp://1.2.3.4:29872"]
 
 # 是否允许为其他 VNT 客户端中继流量（默认开启）
 # allow_client_relay = true
+
+# 允许经本机中继的源/目标虚拟 CIDR 白名单（留空表示不限制）
+# 格式：源CIDR[,目标CIDR[,both]]；仅写一个 CIDR 时默认与任意目标双向放行；可用 * 或 0.0.0.0/0 表示任意
+# client_relay_allow = ["10.26.1.0/24,0.0.0.0/0,both", "10.26.2.0/24,10.26.3.0/24"]
 
 # 是否关闭 IPv4 广播和组播转发 (默认 false，即开启)
 # no_broadcast = false

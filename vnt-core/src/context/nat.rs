@@ -365,6 +365,7 @@ pub struct PunchState {
     pub punch_cooldown_until: Instant,
     ipv4_after: Instant,
     retries: [Retry; 4],
+    peer_punch_disabled: bool,
 }
 
 impl PunchState {
@@ -374,6 +375,7 @@ impl PunchState {
             punch_cooldown_until: now,
             ipv4_after: now,
             retries: [Retry::new(now); 4],
+            peer_punch_disabled: false,
         }
     }
 }
@@ -501,7 +503,10 @@ impl PunchBackoff {
         let mut map = self.inner.write();
         let now = Instant::now();
         let state = map.entry(ip).or_insert_with(|| PunchState::new(now));
-        if (!actual && now < state.backoff_until) || now < state.punch_cooldown_until {
+        if state.peer_punch_disabled
+            || (!actual && now < state.backoff_until)
+            || now < state.punch_cooldown_until
+        {
             return None;
         }
         let mut result = PunchPolicySet::empty();
@@ -583,8 +588,25 @@ impl PunchBackoff {
     pub fn should_punch(&self, ip: Ipv4Addr) -> bool {
         let now = Instant::now();
         let map = self.inner.read();
-        map.get(&ip)
-            .is_none_or(|state| now >= state.backoff_until && now >= state.punch_cooldown_until)
+        map.get(&ip).is_none_or(|state| {
+            !state.peer_punch_disabled
+                && now >= state.backoff_until
+                && now >= state.punch_cooldown_until
+        })
+    }
+
+    pub fn mark_peer_punch_disabled(&self, ip: Ipv4Addr) {
+        self.slots.lock().pending.remove(&ip);
+        let now = Instant::now();
+        let mut map = self.inner.write();
+        let state = map.entry(ip).or_insert_with(|| PunchState::new(now));
+        state.peer_punch_disabled = true;
+    }
+
+    pub fn clear_peer_punch_disabled(&self, ip: Ipv4Addr) {
+        if let Some(state) = self.inner.write().get_mut(&ip) {
+            state.peer_punch_disabled = false;
+        }
     }
 
     /// 节点在线状态变化后，忘记该节点的历史失败。
@@ -1205,5 +1227,34 @@ mod tests {
         assert_eq!(notified.load(Ordering::SeqCst), 1);
         nat.update_public_addr(addr);
         assert_eq!(notified.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn peer_punch_disabled_blocks_rounds_across_nat_cap_until_cleared_or_reset() {
+        let backoff = PunchBackoff::default();
+        let peer = Ipv4Addr::new(10, 26, 0, 5);
+        assert!(backoff.should_punch(peer));
+
+        backoff.mark_peer_punch_disabled(peer);
+        assert!(!backoff.should_punch(peer));
+        assert!(
+            backoff
+                .reserve_missing(peer, &PunchPolicySet::all(), false, false)
+                .is_none()
+        );
+
+        // Local NAT change must not start punching a peer that refused P2P.
+        backoff.cap_all();
+        assert!(!backoff.should_punch(peer));
+
+        // Peer re-initiating a punch clears the disabled mark immediately.
+        backoff.clear_peer_punch_disabled(peer);
+        assert!(backoff.should_punch(peer));
+
+        backoff.mark_peer_punch_disabled(peer);
+        assert!(!backoff.should_punch(peer));
+        // Online/offline transition resets backoff completely.
+        backoff.reset(peer);
+        assert!(backoff.should_punch(peer));
     }
 }

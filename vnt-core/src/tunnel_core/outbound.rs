@@ -1,4 +1,4 @@
-use crate::context::config::{P2pConnectionMode, TurnRule, is_turn_ip, turn_ip_for};
+use crate::context::config::{P2pConnectionMode, TurnRule, is_turn_ip, turn_rule_for};
 use crate::context::{NetworkAddr, ServerInfoCollection, SharedNetworkAddr, TrafficStats};
 use crate::crypto::PacketCrypto;
 use crate::nat::SubnetExternalRoute;
@@ -56,21 +56,51 @@ struct BroadcastP2pTask {
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-enum PreferredTurn {
+enum TurnCandidate {
     Server,
     Peer(Ipv4Addr),
 }
 
-fn preferred_turn(net: NetworkAddr, rules: &[TurnRule], dest: &Ipv4Addr) -> Option<PreferredTurn> {
+#[derive(Debug, Clone, Eq, PartialEq)]
+struct PreferredTurnPlan {
+    candidates: Vec<TurnCandidate>,
+    strict: bool,
+}
+
+impl PreferredTurnPlan {
+    fn is_server_only(&self) -> bool {
+        !self.candidates.is_empty()
+            && self
+                .candidates
+                .iter()
+                .all(|candidate| *candidate == TurnCandidate::Server)
+    }
+}
+
+fn preferred_turn_plan(
+    net: NetworkAddr,
+    rules: &[TurnRule],
+    dest: &Ipv4Addr,
+) -> Option<PreferredTurnPlan> {
     if is_turn_ip(rules, dest) {
         return None;
     }
-    let turn_ip = turn_ip_for(rules, dest)?;
-    if net.gateway == Some(turn_ip) {
-        Some(PreferredTurn::Server)
-    } else {
-        Some(PreferredTurn::Peer(turn_ip))
+    let rule = turn_rule_for(rules, dest)?;
+    let mut candidates = Vec::with_capacity(rule.turn_ips().len());
+    for &turn_ip in rule.turn_ips() {
+        let candidate = if net.gateway == Some(turn_ip) {
+            TurnCandidate::Server
+        } else {
+            TurnCandidate::Peer(turn_ip)
+        };
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
     }
+    Some(PreferredTurnPlan {
+        candidates,
+        strict: rule.is_strict(),
+    })
 }
 
 fn relay_msg_type_for(
@@ -95,6 +125,7 @@ pub(crate) struct BasicOutbound {
     broadcast_seen: BroadcastSeen,
 }
 
+#[derive(Debug, Copy, Clone)]
 enum SendPath {
     Peer(Route),
     Server,
@@ -159,46 +190,21 @@ impl BasicOutbound {
         is_data: bool,
     ) -> Option<SendPath> {
         let policy = self.policy.load();
-        let allows_relay = !is_data || policy.allows_mode(P2pConnectionMode::ClientRelay);
-        let server_route = || {
-            if is_data {
-                self.server_outbound.exists_data_route(&dest)
-            } else {
-                self.server_outbound.exists_route(&dest)
-            }
-        };
-        let preferred = preferred_turn(net, &policy.turn, &dest);
-        let selected_p2p = self.p2p_outbound.as_ref().and_then(|p2p| match preferred {
-            Some(PreferredTurn::Peer(turn_ip)) => allows_relay
-                .then(|| {
-                    p2p.routes()
-                        .select_relay(dest, Some(turn_ip), exclude, |route| {
-                            !is_data || policy.allows_hop(route.route_key())
-                        })
-                })
-                .flatten(),
-            Some(PreferredTurn::Server) => None,
-            None => p2p.routes().select_route(dest, exclude, |route| {
-                !is_data || policy.allows_route(route)
-            }),
-        });
-
-        if let Some(route) = selected_p2p {
-            return Some(SendPath::Peer(route));
-        }
-        if server_route() {
-            return Some(SendPath::Server);
-        }
-        if !allows_relay || preferred == Some(PreferredTurn::Server) {
-            return None;
-        }
-        self.p2p_outbound
-            .as_ref()?
-            .routes()
-            .select_relay(dest, None, exclude, |route| {
-                !is_data || policy.allows_hop(route.route_key())
-            })
-            .map(SendPath::Fallback)
+        select_path_with(
+            &policy,
+            net,
+            dest,
+            exclude,
+            is_data,
+            self.p2p_outbound.as_ref().map(P2pOutbound::routes),
+            || {
+                if is_data {
+                    self.server_outbound.exists_data_route(&dest)
+                } else {
+                    self.server_outbound.exists_route(&dest)
+                }
+            },
+        )
     }
 
     pub(crate) fn selected_route(&self, net: NetworkAddr, dest: Ipv4Addr) -> Option<Route> {
@@ -275,31 +281,25 @@ impl BasicOutbound {
     }
 
     /// 检查是否存在到目标的路由
-    pub fn exists_route(&self, dest: &Ipv4Addr) -> bool {
-        let policy = self.policy.load();
-        if let Some(p2p) = self.p2p_outbound.as_ref()
-            && (p2p
-                .routes()
-                .select_route(*dest, None, |route| policy.allows_route(route))
-                .is_some()
-                || policy.allows_mode(P2pConnectionMode::ClientRelay)
-                    && p2p
-                        .routes()
-                        .select_relay(*dest, None, None, |route| {
-                            policy.allows_hop(route.route_key())
-                        })
-                        .is_some())
-        {
-            return true;
-        }
-        self.server_outbound.exists_data_route(dest)
+    pub fn exists_route(&self, net: NetworkAddr, dest: &Ipv4Addr) -> bool {
+        self.select_path(net, *dest, None, true).is_some()
     }
 
     /// Peers learn a return route through us from each forwarded announcement.
     /// Local announcements go directly to flood_direct_p2p regardless of policy.
+    /// When `client_relay_allow` is configured, only forward announcements to
+    /// direct peers that are actually allowed to relay packets to `source`, so
+    /// disallowed peers never learn unusable relay routes through us.
     pub fn relay_announcement(&self, packet: &NetPacket<Bytes>, ingress: Option<&RouteKey>) {
-        if should_relay_announcement(self.policy.load().allow_client_relay, packet.ttl()) {
-            self.flood_direct_p2p(packet, ingress);
+        let policy = self.policy.load();
+        if !should_relay_announcement(policy.allow_client_relay, packet.ttl()) {
+            return;
+        }
+        let source = Ipv4Addr::from(packet.src_id());
+        if let Some(p2p) = self.p2p_outbound.as_ref() {
+            p2p.flood_direct_filtered(packet, ingress, |peer_ip| {
+                policy.allows_client_relay_packet(peer_ip, source)
+            });
         }
     }
 
@@ -311,6 +311,12 @@ impl BasicOutbound {
             .as_ref()
             .map(|p2p| p2p.flood_direct(packet, exclude))
             .unwrap_or(0)
+    }
+
+    pub fn send_direct_p2p_to(&self, peer: Ipv4Addr, packet: &NetPacket<Bytes>) -> bool {
+        self.p2p_outbound
+            .as_ref()
+            .is_some_and(|p2p| p2p.send_direct_to_peer(peer, packet))
     }
 
     pub fn is_any_server_connected(&self) -> bool {
@@ -933,6 +939,81 @@ fn should_relay_announcement(allow_client_relay: bool, ttl: u8) -> bool {
     allow_client_relay && ttl > 0
 }
 
+fn select_path_with(
+    policy: &crate::runtime_config::RuntimePolicy,
+    net: NetworkAddr,
+    dest: Ipv4Addr,
+    exclude: Option<&RouteKey>,
+    is_data: bool,
+    routes: Option<&crate::tunnel_core::p2p::route_table::RouteTable>,
+    server_route: impl Fn() -> bool,
+) -> Option<SendPath> {
+    let allows_relay = !is_data || policy.allows_mode(P2pConnectionMode::ClientRelay);
+    let preferred = preferred_turn_plan(net, &policy.turn, &dest);
+    if let Some(plan) = preferred {
+        for candidate in &plan.candidates {
+            match *candidate {
+                TurnCandidate::Peer(turn_ip) => {
+                    if allows_relay
+                        && let Some(route) = routes.and_then(|table| {
+                            table.select_relay(dest, Some(turn_ip), exclude, |route| {
+                                !is_data || policy.allows_hop(route.route_key())
+                            })
+                        })
+                    {
+                        return Some(SendPath::Peer(route));
+                    }
+                }
+                TurnCandidate::Server => {
+                    if server_route() {
+                        return Some(SendPath::Server);
+                    }
+                }
+            }
+        }
+        if plan.strict {
+            return None;
+        }
+        if server_route() {
+            return Some(SendPath::Server);
+        }
+        if !allows_relay || plan.is_server_only() {
+            return None;
+        }
+        if let Some(route) = routes.and_then(|table| {
+            table.select_route(dest, exclude, |route| {
+                !route.is_direct() && (!is_data || policy.allows_route(route))
+            })
+        }) {
+            return Some(SendPath::Fallback(route));
+        }
+        return routes?
+            .select_relay(dest, None, exclude, |route| {
+                !is_data || policy.allows_hop(route.route_key())
+            })
+            .map(SendPath::Fallback);
+    }
+
+    if let Some(route) = routes.and_then(|table| {
+        table.select_route(dest, exclude, |route| {
+            !is_data || policy.allows_route(route)
+        })
+    }) {
+        return Some(SendPath::Peer(route));
+    }
+    if server_route() {
+        return Some(SendPath::Server);
+    }
+    if !allows_relay {
+        return None;
+    }
+    routes?
+        .select_relay(dest, None, exclude, |route| {
+            !is_data || policy.allows_hop(route.route_key())
+        })
+        .map(SendPath::Fallback)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -959,21 +1040,164 @@ mod tests {
             prefix_len: 16,
         };
         assert_eq!(
-            preferred_turn(network, &rules, &target),
-            Some(PreferredTurn::Server)
+            preferred_turn_plan(network, &rules, &target),
+            Some(PreferredTurnPlan {
+                candidates: vec![TurnCandidate::Server],
+                strict: false,
+            })
         );
         let peer_network = NetworkAddr {
             gateway: Some(Ipv4Addr::new(10, 26, 0, 254)),
             ..network
         };
         assert_eq!(
-            preferred_turn(peer_network, &rules, &target),
-            Some(PreferredTurn::Peer(Ipv4Addr::new(10, 26, 0, 1)))
+            preferred_turn_plan(peer_network, &rules, &target),
+            Some(PreferredTurnPlan {
+                candidates: vec![TurnCandidate::Peer(Ipv4Addr::new(10, 26, 0, 1))],
+                strict: false,
+            })
         );
         assert_eq!(
-            preferred_turn(network, &rules, &network.gateway.unwrap()),
+            preferred_turn_plan(network, &rules, &network.gateway.unwrap()),
             None
         );
+    }
+
+    #[test]
+    fn preferred_turn_plan_supports_priority_list_strict_and_longest_prefix() {
+        let rules: Vec<TurnRule> = vec![
+            "10.26.0.0/16,10.26.0.2,10.26.0.3,10.26.0.1".parse().unwrap(),
+            "10.26.1.0/24,10.26.0.4,10.26.0.2,strict".parse().unwrap(),
+        ];
+        let network = NetworkAddr {
+            gateway: Some(Ipv4Addr::new(10, 26, 0, 1)),
+            broadcast: Ipv4Addr::new(10, 26, 255, 255),
+            ip: Ipv4Addr::new(10, 26, 0, 8),
+            prefix_len: 16,
+        };
+        assert_eq!(
+            preferred_turn_plan(network, &rules, &Ipv4Addr::new(10, 26, 2, 9)),
+            Some(PreferredTurnPlan {
+                candidates: vec![
+                    TurnCandidate::Peer(Ipv4Addr::new(10, 26, 0, 2)),
+                    TurnCandidate::Peer(Ipv4Addr::new(10, 26, 0, 3)),
+                    TurnCandidate::Server,
+                ],
+                strict: false,
+            })
+        );
+        assert_eq!(
+            preferred_turn_plan(network, &rules, &Ipv4Addr::new(10, 26, 1, 9)),
+            Some(PreferredTurnPlan {
+                candidates: vec![
+                    TurnCandidate::Peer(Ipv4Addr::new(10, 26, 0, 4)),
+                    TurnCandidate::Peer(Ipv4Addr::new(10, 26, 0, 2)),
+                ],
+                strict: true,
+            })
+        );
+        // Any listed relay IP itself is never forced through a relay rule.
+        assert_eq!(
+            preferred_turn_plan(network, &rules, &Ipv4Addr::new(10, 26, 0, 3)),
+            None
+        );
+        assert_eq!(
+            preferred_turn_plan(network, &rules, &Ipv4Addr::new(10, 26, 0, 4)),
+            None
+        );
+    }
+
+    #[test]
+    fn select_path_honors_multi_relay_priority_and_strict_no_fallback() {
+        use crate::context::config::Config;
+        use crate::nat::{AllowSubnetExternalRoute, SubnetMappingTable};
+        use crate::runtime_config::RuntimePolicy;
+        use crate::tunnel_core::p2p::route_table::RouteTable;
+        use rustp2p_core::route_table::Protocol;
+
+        let relay1 = Ipv4Addr::new(10, 26, 0, 2);
+        let relay2 = Ipv4Addr::new(10, 26, 0, 3);
+        let other_peer = Ipv4Addr::new(10, 26, 0, 4);
+        let strict_dest = Ipv4Addr::new(10, 26, 1, 9);
+        let relaxed_dest = Ipv4Addr::new(10, 26, 2, 9);
+        let net = NetworkAddr {
+            gateway: Some(Ipv4Addr::new(10, 26, 0, 1)),
+            broadcast: Ipv4Addr::new(10, 26, 255, 255),
+            ip: Ipv4Addr::new(10, 26, 0, 8),
+            prefix_len: 16,
+        };
+        let key1 = RouteKey::new(
+            Protocol::UDP,
+            "127.0.0.1:1001".parse().unwrap(),
+            "127.0.0.1:2001".parse().unwrap(),
+        );
+        let key2 = RouteKey::new(
+            Protocol::UDP,
+            "127.0.0.1:1002".parse().unwrap(),
+            "127.0.0.1:2002".parse().unwrap(),
+        );
+        let key_other = RouteKey::new(
+            Protocol::UDP,
+            "127.0.0.1:1003".parse().unwrap(),
+            "127.0.0.1:2003".parse().unwrap(),
+        );
+        let table = RouteTable::new();
+        table.add_owner_route(relay1, key1);
+        table.add_owner_route(relay2, key2);
+        table.add_owner_route(other_peer, key_other);
+
+        let config = Config {
+            turn: vec![
+                "10.26.0.0/16,10.26.0.2,10.26.0.3".parse().unwrap(),
+                "10.26.1.0/24,10.26.0.2,10.26.0.3,strict".parse().unwrap(),
+            ],
+            ..Config::default()
+        };
+        let policy = RuntimePolicy::from_config_with_handles(
+            &config,
+            #[cfg(feature = "fec")]
+            None,
+            SubnetMappingTable::default(),
+            AllowSubnetExternalRoute::new(Vec::new()),
+            AllowSubnetExternalRoute::new(Vec::new()),
+        );
+
+        // Priority 1: relay1 is chosen first.
+        match select_path_with(&policy, net, strict_dest, None, true, Some(&table), || true) {
+            Some(SendPath::Peer(r)) => assert_eq!(r.route_key(), key1),
+            other => panic!("expected relay1, got {other:?}"),
+        }
+
+        // Suppress relay1 -> failover to priority 2 (relay2).
+        table.suppress_path(strict_dest, relay1);
+        match select_path_with(&policy, net, strict_dest, None, true, Some(&table), || true) {
+            Some(SendPath::Peer(r)) => assert_eq!(r.route_key(), key2),
+            other => panic!("expected relay2, got {other:?}"),
+        }
+
+        // Suppress both relay1 and relay2:
+        // - strict_dest (/24 strict) MUST NOT fall back to server or other_peer.
+        table.suppress_path(strict_dest, relay2);
+        assert!(
+            select_path_with(&policy, net, strict_dest, None, true, Some(&table), || true)
+                .is_none()
+        );
+        assert!(
+            select_path_with(&policy, net, strict_dest, None, true, Some(&table), || false)
+                .is_none()
+        );
+
+        // - relaxed_dest (/16 non-strict) falls back to server first, then other_peer.
+        table.suppress_path(relaxed_dest, relay1);
+        table.suppress_path(relaxed_dest, relay2);
+        assert!(matches!(
+            select_path_with(&policy, net, relaxed_dest, None, true, Some(&table), || true),
+            Some(SendPath::Server)
+        ));
+        match select_path_with(&policy, net, relaxed_dest, None, true, Some(&table), || false) {
+            Some(SendPath::Fallback(r)) => assert_eq!(r.route_key(), key_other),
+            other => panic!("expected fallback to other_peer, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1547,8 +1771,8 @@ impl HybridOutbound {
             .distribute_broadcast(net, packet_bytes, None, None)
             .await
     }
-    pub fn has_route(&self, dest: &Ipv4Addr) -> bool {
-        self.basic_outbound.exists_route(dest)
+    pub fn has_route(&self, net: NetworkAddr, dest: &Ipv4Addr) -> bool {
+        self.basic_outbound.exists_route(net, dest)
     }
 
     #[cfg(target_os = "android")]

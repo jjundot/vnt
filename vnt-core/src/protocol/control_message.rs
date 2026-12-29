@@ -53,6 +53,7 @@ pub(crate) struct RegRequestMsg {
     pub allow_wireguard: bool,
     pub subscription: Option<SubscriptionRegistration>,
     pub client_instance_id: Vec<u8>,
+    pub no_punch: bool,
 }
 impl RegRequestMsg {
     // pub fn check(&self) -> anyhow::Result<()> {
@@ -127,6 +128,7 @@ impl RegRequestMsg {
             allow_wireguard: self.allow_wireguard,
             subscription: self.subscription.map(SubscriptionRegistration::to),
             client_instance_id: self.client_instance_id,
+            no_punch: self.no_punch,
         }
     }
 }
@@ -640,6 +642,7 @@ pub struct ClientSimpleInfo {
     pub ip: Ipv4Addr,
     pub online: bool,
     pub client_type: ClientType,
+    pub no_punch: bool,
 }
 impl ClientSimpleInfo {
     pub fn from(msg: proto::ClientSimpleInfo) -> anyhow::Result<Self> {
@@ -647,6 +650,7 @@ impl ClientSimpleInfo {
             ip: msg.ip.into(),
             online: msg.online,
             client_type: msg.client_type(),
+            no_punch: msg.no_punch,
         })
     }
     pub fn to(self) -> proto::ClientSimpleInfo {
@@ -654,6 +658,7 @@ impl ClientSimpleInfo {
             ip: self.ip.into(),
             online: self.online,
             client_type: self.client_type as i32,
+            no_punch: self.no_punch,
         }
     }
 }
@@ -783,6 +788,7 @@ mod tests {
             advertised_subnets: vec![advertised],
             allow_ikev2: false,
             allow_wireguard: false,
+            no_punch: false,
             subscription: None,
             client_instance_id: vec![1; 32],
         })
@@ -845,6 +851,7 @@ mod tests {
             advertised_subnets: Vec::new(),
             allow_ikev2: true,
             allow_wireguard: true,
+            no_punch: true,
             subscription: None,
             client_instance_id: vec![1; 32],
         })
@@ -855,6 +862,7 @@ mod tests {
         };
         assert!(request.allow_ikev2);
         assert!(request.allow_wireguard);
+        assert!(request.no_punch);
 
         let list = proto::ClientSimpleInfoList {
             data_version: 1,
@@ -863,11 +871,13 @@ mod tests {
                     ip: Ipv4Addr::new(10, 26, 0, 8).into(),
                     online: true,
                     client_type: proto::ClientType::Ikev2 as i32,
+                    no_punch: false,
                 },
                 proto::ClientSimpleInfo {
                     ip: Ipv4Addr::new(10, 26, 0, 9).into(),
                     online: true,
                     client_type: proto::ClientType::Wireguard as i32,
+                    no_punch: true,
                 },
             ],
             is_all: true,
@@ -876,6 +886,8 @@ mod tests {
         .encode_to_vec();
         let decoded = ClientSimpleInfoList::from_slice(&list).unwrap();
         assert_eq!(decoded.list[0].client_type, ClientType::Ikev2);
+        assert!(!decoded.list[0].no_punch);
         assert_eq!(decoded.list[1].client_type, ClientType::Wireguard);
+        assert!(decoded.list[1].no_punch);
     }
 }

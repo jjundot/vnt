@@ -1023,15 +1023,21 @@ mod merge_present_tests {
         let local = Config::default();
         let remote = Config {
             allow_reverse_proxy: true,
+            client_relay_allow: vec!["10.26.1.0/24,10.26.2.0/24".parse().unwrap()],
             ..Config::default()
         };
-        let fields = present(&["allow_reverse_proxy"]);
-        assert!(!merge_present_config(local, &remote, &fields).allow_reverse_proxy);
+        let fields = present(&["allow_reverse_proxy", "client_relay_allow"]);
+        let merged = merge_present_config(local, &remote, &fields);
+        assert!(!merged.allow_reverse_proxy);
+        assert!(merged.client_relay_allow.is_empty());
         let local = Config {
             allow_reverse_proxy: true,
+            client_relay_allow: vec!["10.26.3.0/24".parse().unwrap()],
             ..Config::default()
         };
-        assert!(merge_present_config(local, &Config::default(), &fields).allow_reverse_proxy);
+        let merged = merge_present_config(local, &Config::default(), &fields);
+        assert!(merged.allow_reverse_proxy);
+        assert_eq!(merged.client_relay_allow.len(), 1);
     }
 
     #[test]

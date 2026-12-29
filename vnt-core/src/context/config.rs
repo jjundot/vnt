@@ -228,7 +228,8 @@ pub fn punch_model_for(rules: &[PunchRule], target: &Ipv4Addr) -> PunchPolicySet
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub struct TurnRule {
     target: Ipv4Net,
-    turn_ip: Ipv4Addr,
+    turn_ips: Vec<Ipv4Addr>,
+    strict: bool,
 }
 
 impl TurnRule {
@@ -237,7 +238,15 @@ impl TurnRule {
     }
 
     pub fn turn_ip(&self) -> Ipv4Addr {
-        self.turn_ip
+        self.turn_ips[0]
+    }
+
+    pub fn turn_ips(&self) -> &[Ipv4Addr] {
+        &self.turn_ips
+    }
+
+    pub fn is_strict(&self) -> bool {
+        self.strict
     }
 
     pub fn matches(&self, ip: &Ipv4Addr) -> bool {
@@ -250,53 +259,216 @@ impl FromStr for TurnRule {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         let parts = value.split(',').map(str::trim).collect::<Vec<_>>();
-        if parts.len() != 2 {
-            bail!("invalid turn rule '{value}', expected target_ip_or_cidr,turn_ip")
+        if parts.len() < 2 || parts.iter().any(|part| part.is_empty()) {
+            bail!(
+                "invalid turn rule '{value}', expected target_ip_or_cidr,turn_ip[,turn_ip...][,strict]"
+            )
         }
 
         let target = if parts[0].contains('/') {
             parts[0]
                 .parse::<Ipv4Net>()
                 .map_err(|error| anyhow::anyhow!("invalid turn target '{}': {error}", parts[0]))?
+                .trunc()
         } else {
             let ip = parts[0]
                 .parse::<Ipv4Addr>()
                 .map_err(|error| anyhow::anyhow!("invalid turn target '{}': {error}", parts[0]))?;
             Ipv4Net::new(ip, 32)?
         };
-        let turn_ip = parts[1]
-            .parse::<Ipv4Addr>()
-            .map_err(|error| anyhow::anyhow!("invalid turn IP '{}': {error}", parts[1]))?;
+        let (relay_parts, strict) = if parts
+            .last()
+            .is_some_and(|last| last.eq_ignore_ascii_case("strict"))
+        {
+            (&parts[1..parts.len() - 1], true)
+        } else {
+            (&parts[1..], false)
+        };
+        if relay_parts.is_empty() {
+            bail!(
+                "invalid turn rule '{value}', expected at least one relay IP before 'strict'"
+            )
+        }
+        let mut turn_ips = Vec::with_capacity(relay_parts.len());
+        for part in relay_parts {
+            let turn_ip = part
+                .parse::<Ipv4Addr>()
+                .map_err(|error| anyhow::anyhow!("invalid turn IP '{part}': {error}"))?;
+            if !turn_ips.contains(&turn_ip) {
+                turn_ips.push(turn_ip);
+            }
+        }
 
-        Ok(Self { target, turn_ip })
+        Ok(Self {
+            target,
+            turn_ips,
+            strict,
+        })
     }
 }
 
 impl Display for TurnRule {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         if self.target.prefix_len() == 32 {
-            write!(f, "{},{}", self.target.addr(), self.turn_ip)
+            write!(f, "{}", self.target.addr())?;
         } else {
-            write!(f, "{},{}", self.target, self.turn_ip)
+            write!(f, "{}", self.target)?;
         }
+        for ip in &self.turn_ips {
+            write!(f, ",{ip}")?;
+        }
+        if self.strict {
+            write!(f, ",strict")?;
+        }
+        Ok(())
     }
 }
 
-pub fn turn_ip_for(rules: &[TurnRule], target: &Ipv4Addr) -> Option<Ipv4Addr> {
+pub fn turn_rule_for<'a>(rules: &'a [TurnRule], target: &Ipv4Addr) -> Option<&'a TurnRule> {
     rules
         .iter()
         .filter(|rule| rule.matches(target))
         .max_by_key(|rule| rule.target.prefix_len())
-        .map(TurnRule::turn_ip)
+}
+
+pub fn turn_ip_for(rules: &[TurnRule], target: &Ipv4Addr) -> Option<Ipv4Addr> {
+    turn_rule_for(rules, target).map(TurnRule::turn_ip)
 }
 
 pub fn is_turn_ip(rules: &[TurnRule], ip: &Ipv4Addr) -> bool {
-    rules.iter().any(|rule| rule.turn_ip == *ip)
+    rules.iter().any(|rule| rule.turn_ips.contains(ip))
 }
 
 /// A configured relay remains punchable even when it is covered by a target rule.
 pub fn allow_punch(rules: &[TurnRule], ip: &Ipv4Addr) -> bool {
-    is_turn_ip(rules, ip) || turn_ip_for(rules, ip).is_none()
+    is_turn_ip(rules, ip) || turn_rule_for(rules, ip).is_none()
+}
+
+fn parse_ipv4_net_or_any(value: &str, label: &str) -> anyhow::Result<Ipv4Net> {
+    let trimmed = value.trim();
+    if trimmed == "*" || trimmed.eq_ignore_ascii_case("any") {
+        return Ok(Ipv4Net::new_assert(Ipv4Addr::UNSPECIFIED, 0));
+    }
+    if trimmed.contains('/') {
+        Ok(trimmed
+            .parse::<Ipv4Net>()
+            .map_err(|error| anyhow::anyhow!("invalid {label} '{trimmed}': {error}"))?
+            .trunc())
+    } else {
+        let ip = trimmed
+            .parse::<Ipv4Addr>()
+            .map_err(|error| anyhow::anyhow!("invalid {label} '{trimmed}': {error}"))?;
+        Ok(Ipv4Net::new_assert(ip, 32))
+    }
+}
+
+fn format_ipv4_net_compact(net: Ipv4Net, f: &mut Formatter<'_>) -> std::fmt::Result {
+    if net.prefix_len() == 32 {
+        write!(f, "{}", net.addr())
+    } else {
+        write!(f, "{net}")
+    }
+}
+
+/// Relay node allowlist rule restricting which virtual source/destination CIDR
+/// pairs this client is willing to forward when `allow_client_relay` is on.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub struct ClientRelayAllowRule {
+    src: Ipv4Net,
+    dest: Ipv4Net,
+    bidirectional: bool,
+}
+
+impl ClientRelayAllowRule {
+    pub fn src(&self) -> Ipv4Net {
+        self.src
+    }
+
+    pub fn dest(&self) -> Ipv4Net {
+        self.dest
+    }
+
+    pub fn is_bidirectional(&self) -> bool {
+        self.bidirectional
+    }
+
+    pub fn matches(&self, src: &Ipv4Addr, dest: &Ipv4Addr) -> bool {
+        (self.src.contains(src) && self.dest.contains(dest))
+            || (self.bidirectional && self.dest.contains(src) && self.src.contains(dest))
+    }
+
+    pub fn matches_endpoint(&self, ip: &Ipv4Addr) -> bool {
+        self.src.contains(ip) || self.dest.contains(ip)
+    }
+}
+
+impl FromStr for ClientRelayAllowRule {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let parts = value.split(',').map(str::trim).collect::<Vec<_>>();
+        if parts.is_empty() || parts.len() > 3 || parts.iter().any(|part| part.is_empty()) {
+            bail!(
+                "invalid client_relay_allow rule '{value}', expected src_cidr[,dest_cidr[,both]]"
+            )
+        }
+        match parts.as_slice() {
+            [single] => {
+                let src = parse_ipv4_net_or_any(single, "client_relay_allow source")?;
+                Ok(Self {
+                    src,
+                    dest: Ipv4Net::new_assert(Ipv4Addr::UNSPECIFIED, 0),
+                    bidirectional: true,
+                })
+            }
+            [src, dest] => Ok(Self {
+                src: parse_ipv4_net_or_any(src, "client_relay_allow source")?,
+                dest: parse_ipv4_net_or_any(dest, "client_relay_allow destination")?,
+                bidirectional: false,
+            }),
+            [src, dest, mode] => {
+                let bidirectional = if mode.eq_ignore_ascii_case("both")
+                    || mode.eq_ignore_ascii_case("bidirectional")
+                {
+                    true
+                } else {
+                    bail!(
+                        "invalid client_relay_allow mode '{mode}' in '{value}', expected 'both'"
+                    )
+                };
+                Ok(Self {
+                    src: parse_ipv4_net_or_any(src, "client_relay_allow source")?,
+                    dest: parse_ipv4_net_or_any(dest, "client_relay_allow destination")?,
+                    bidirectional,
+                })
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl Display for ClientRelayAllowRule {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        format_ipv4_net_compact(self.src, f)?;
+        write!(f, ",")?;
+        format_ipv4_net_compact(self.dest, f)?;
+        if self.bidirectional {
+            write!(f, ",both")?;
+        }
+        Ok(())
+    }
+}
+
+pub fn allows_client_relay_pair(
+    rules: &[ClientRelayAllowRule],
+    src: &Ipv4Addr,
+    dest: &Ipv4Addr,
+) -> bool {
+    rules.is_empty() || rules.iter().any(|rule| rule.matches(src, dest))
+}
+
+pub fn allows_client_relay_endpoint(rules: &[ClientRelayAllowRule], ip: &Ipv4Addr) -> bool {
+    rules.is_empty() || rules.iter().any(|rule| rule.matches_endpoint(ip))
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
@@ -609,6 +781,9 @@ pub struct Config {
     pub no_punch: bool,
     /// Whether this client forwards traffic for other VNT clients.
     pub allow_client_relay: Option<bool>,
+    /// Optional allowlist of source/destination virtual CIDR pairs allowed to
+    /// relay through this client when `allow_client_relay` is enabled.
+    pub client_relay_allow: Vec<ClientRelayAllowRule>,
     pub no_broadcast: bool,
     /// 允许与由服务端终结的 IKEv2/IPsec 客户端互通。
     pub allow_ikev2: bool,
@@ -856,6 +1031,7 @@ impl Config {
         if let Some(value) = self.allow_client_relay {
             table.insert("allow_client_relay".into(), value.into());
         }
+        insert_string_array(&mut table, "client_relay_allow", &self.client_relay_allow);
         for (key, value) in [
             ("no_punch", self.no_punch),
             ("no_broadcast", self.no_broadcast),
@@ -908,6 +1084,9 @@ impl Config {
         self.check_tunnel_addr()?;
         let mut seen = HashSet::new();
         self.turn.retain(|rule| seen.insert(rule.clone()));
+        let mut seen_relay_allow = HashSet::new();
+        self.client_relay_allow
+            .retain(|rule| seen_relay_allow.insert(*rule));
         let mut merged = Vec::<PunchRule>::new();
         for rule in self.punch_model.drain(..) {
             if let Some(existing) = merged.iter_mut().find(|item| item.target == rule.target) {
@@ -978,15 +1157,15 @@ impl Config {
 
     fn check_turn_rules(&self) -> anyhow::Result<()> {
         for (index, rule) in self.turn.iter().enumerate() {
-            if let Some(conflict) = self.turn[index + 1..]
-                .iter()
-                .find(|other| other.target == rule.target && other.turn_ip != rule.turn_ip)
-            {
+            if let Some(conflict) = self.turn[index + 1..].iter().find(|other| {
+                other.target == rule.target
+                    && (other.turn_ips != rule.turn_ips || other.strict != rule.strict)
+            }) {
                 bail!(
-                    "conflicting turn rules for {}: {} and {}",
+                    "conflicting turn rules for {}: '{}' and '{}'",
                     rule.target,
-                    rule.turn_ip,
-                    conflict.turn_ip
+                    rule,
+                    conflict
                 )
             }
         }
@@ -1090,6 +1269,18 @@ impl Config {
     pub fn key_sign(&self) -> Option<String> {
         self.password.as_ref().map(|p| PacketCrypto::key_sign(p))
     }
+    pub fn is_punch_disabled_globally(&self) -> bool {
+        let allows_mode = |mode: P2pConnectionMode| {
+            self.p2p_connection_modes
+                .as_ref()
+                .is_none_or(|list| list.contains(&mode))
+        };
+        self.no_punch
+            || (!allows_mode(P2pConnectionMode::Direct)
+                && !allows_mode(P2pConnectionMode::ClientRelay))
+            || self.p2p_transports.as_ref().is_some_and(Vec::is_empty)
+    }
+
     pub(crate) fn to_connect_config(
         &self,
         index: usize,
@@ -1109,6 +1300,7 @@ impl Config {
             ip_variable: self.ip.is_none(),
             allow_ikev2: self.allow_ikev2,
             allow_wireguard: self.allow_wireguard,
+            no_punch: self.is_punch_disabled_globally(),
             default_interface,
             managed: self.managed.clone(),
             client_instance_id,
@@ -1624,10 +1816,88 @@ mod tests {
 
     #[test]
     fn configured_turn_ip_remains_punchable_inside_target_network() {
-        let rules = vec!["10.26.0.0/16,10.26.0.2".parse().unwrap()];
+        let rules = vec!["10.26.0.0/16,10.26.0.2,10.26.0.3,strict".parse().unwrap()];
         assert!(!allow_punch(&rules, &Ipv4Addr::new(10, 26, 0, 9)));
         assert!(allow_punch(&rules, &Ipv4Addr::new(10, 26, 0, 2)));
+        assert!(allow_punch(&rules, &Ipv4Addr::new(10, 26, 0, 3)));
         assert!(allow_punch(&rules, &Ipv4Addr::new(10, 27, 0, 9)));
+    }
+
+    #[test]
+    fn turn_rule_supports_priority_list_and_strict_mode() {
+        let rule: TurnRule = "10.26.1.5/24, 10.26.0.2, 10.26.0.3, 10.26.0.2, STRICT"
+            .parse()
+            .unwrap();
+        assert_eq!(rule.target(), "10.26.1.0/24".parse().unwrap());
+        assert_eq!(
+            rule.turn_ips(),
+            &[Ipv4Addr::new(10, 26, 0, 2), Ipv4Addr::new(10, 26, 0, 3)]
+        );
+        assert!(rule.is_strict());
+        assert_eq!(rule.to_string(), "10.26.1.0/24,10.26.0.2,10.26.0.3,strict");
+
+        let host_strict: TurnRule = "10.26.1.9,10.26.0.2,strict".parse().unwrap();
+        assert_eq!(host_strict.to_string(), "10.26.1.9,10.26.0.2,strict");
+
+        for bad in [
+            "10.26.0.0/24,strict",
+            "10.26.0.0/24,strict,10.26.0.2",
+            "10.26.0.0/24,10.26.0.2,",
+            "10.26.0.0/24,10.26.0.2,bad",
+        ] {
+            assert!(bad.parse::<TurnRule>().is_err(), "{bad} must fail");
+        }
+
+        let mut config = Config {
+            turn: vec![
+                "10.26.0.0/24,10.26.0.2".parse().unwrap(),
+                "10.26.0.0/24,10.26.0.2,strict".parse().unwrap(),
+            ],
+            ..Default::default()
+        };
+        assert!(config.normalize().is_err());
+    }
+
+    #[test]
+    fn client_relay_allow_rule_parses_and_matches_cidrs() {
+        let single: ClientRelayAllowRule = "10.26.1.5/24".parse().unwrap();
+        assert_eq!(single.to_string(), "10.26.1.0/24,0.0.0.0/0,both");
+        assert!(single.matches(&Ipv4Addr::new(10, 26, 1, 9), &Ipv4Addr::new(10, 26, 9, 2)));
+        assert!(single.matches(&Ipv4Addr::new(10, 26, 9, 2), &Ipv4Addr::new(10, 26, 1, 9)));
+        assert!(!single.matches(&Ipv4Addr::new(10, 26, 2, 1), &Ipv4Addr::new(10, 26, 9, 2)));
+
+        let uni: ClientRelayAllowRule = "10.26.1.0/24,10.26.2.8".parse().unwrap();
+        assert_eq!(uni.to_string(), "10.26.1.0/24,10.26.2.8");
+        assert!(uni.matches(&Ipv4Addr::new(10, 26, 1, 3), &Ipv4Addr::new(10, 26, 2, 8)));
+        assert!(!uni.matches(&Ipv4Addr::new(10, 26, 2, 8), &Ipv4Addr::new(10, 26, 1, 3)));
+
+        let bi: ClientRelayAllowRule = "10.26.1.0/24,*,both".parse().unwrap();
+        assert_eq!(bi.to_string(), "10.26.1.0/24,0.0.0.0/0,both");
+        assert!(bi.matches(&Ipv4Addr::new(10, 26, 9, 9), &Ipv4Addr::new(10, 26, 1, 4)));
+
+        assert!(allows_client_relay_pair(
+            &[],
+            &Ipv4Addr::new(10, 26, 8, 8),
+            &Ipv4Addr::new(10, 26, 9, 9),
+        ));
+        assert!(!allows_client_relay_pair(
+            &[uni],
+            &Ipv4Addr::new(10, 26, 2, 8),
+            &Ipv4Addr::new(10, 26, 1, 3),
+        ));
+
+        for bad in [
+            "",
+            "bad",
+            "10.26.1.0/24,both",
+            "10.26.1.0/24,10.26.2.0/24,invalid",
+            "10.26.1.0/24,10.26.2.0/24,both,extra",
+        ] {
+            assert!(
+                bad.parse::<ClientRelayAllowRule>().is_err(),
+                "{bad} must fail"
+            );
+        }
     }
 
     #[test]

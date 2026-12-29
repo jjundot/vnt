@@ -287,6 +287,7 @@ impl NetworkManager {
         self.config.fec = change.config.fec;
         self.config.no_punch = change.config.no_punch;
         self.config.allow_client_relay = change.config.allow_client_relay;
+        self.config.client_relay_allow = change.config.client_relay_allow.clone();
         self.config.no_nat = change.config.no_nat;
         self.config.no_broadcast = change.config.no_broadcast;
         self.config.auto_sync_subnet = change.config.auto_sync_subnet;
@@ -830,6 +831,7 @@ fn non_lan_policy_fields_differ(current: &Config, target: &Config) -> bool {
         || current.fec != target.fec
         || current.no_punch != target.no_punch
         || current.allow_client_relay != target.allow_client_relay
+        || current.client_relay_allow != target.client_relay_allow
         || current.no_nat != target.no_nat
         || current.no_broadcast != target.no_broadcast
         || current.auto_sync_subnet != target.auto_sync_subnet
@@ -1032,6 +1034,10 @@ mod tests {
 
         let mut target = current.clone();
         target.allow_client_relay = Some(false);
+        assert!(policy_fields_differ(&current, &target));
+
+        let mut target = current.clone();
+        target.client_relay_allow = vec!["10.26.1.0/24,10.26.2.0/24,both".parse().unwrap()];
         assert!(policy_fields_differ(&current, &target));
 
         let mut target = current.clone();

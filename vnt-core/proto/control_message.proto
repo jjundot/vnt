@@ -28,6 +28,7 @@ message RegRequestMsg {
   bool allow_wireguard = 12;
   optional SubscriptionRegistration subscription = 13;
   bytes client_instance_id = 14;
+  bool no_punch = 17;
 }
 
 
@@ -202,6 +203,7 @@ message ClientSimpleInfo{
   fixed32 ip = 1;
   bool online = 2;
   ClientType client_type = 3;
+  bool no_punch = 4;
 }
 
 message ClientSimpleInfoList{

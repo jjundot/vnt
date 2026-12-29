@@ -9,7 +9,24 @@ use std::time::{Duration, Instant};
 
 const MAX_ROUTES_PER_NODE: usize = 5;
 const UNREACHABLE_TTL: Duration = Duration::from_secs(10);
+const UNREACHABLE_BACKOFF_WINDOW: Duration = Duration::from_secs(120);
 const MAX_UNREACHABLE_PATHS: usize = 8192;
+
+#[derive(Copy, Clone, Debug)]
+struct UnreachableEntry {
+    expires_at: Instant,
+    strikes: u8,
+}
+
+impl UnreachableEntry {
+    fn ttl_for_strikes(strikes: u8) -> Duration {
+        match strikes {
+            0 | 1 => UNREACHABLE_TTL,
+            2 => Duration::from_secs(30),
+            _ => Duration::from_secs(60),
+        }
+    }
+}
 // The peer echoes this opaque token. Wall clock adjustments must not change RTT.
 pub(crate) fn probe_time_ms() -> i64 {
     static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -153,7 +170,7 @@ struct RouteState {
     /// Temporary negative reachability keyed by (destination, direct next hop).
     /// One peer may own several RouteKeys, so suppression must not be keyed by
     /// the physical route itself.
-    unreachable_paths: HashMap<(Ipv4Addr, Ipv4Addr), Instant>,
+    unreachable_paths: HashMap<(Ipv4Addr, Ipv4Addr), UnreachableEntry>,
     direct_choices: HashMap<Ipv4Addr, DirectChoice>,
 }
 
@@ -398,18 +415,28 @@ impl RouteTable {
             .collect()
     }
 
-    /// 每个直连对端各取当前最优的一条 RouteKey（按评分，选择规则同
+    /// 每个直连对端各取当前最优的一条 `(peer_ip, RouteKey)`（按评分，选择规则同
     /// [`RouteTable::best_direct_route`]）。拓扑泛洪按对端发送一条，
     /// 不再借泛洪为对端的每个备用边保活——备用路由的存活统一由
     /// ping_all 的探测上限控制。`exclude` 为入境路由时其归属对端整体
     /// 跳过，避免泛洪回环。
-    pub fn best_direct_routes(&self, exclude: Option<&RouteKey>) -> Vec<RouteKey> {
+    pub fn best_direct_peer_routes(&self, exclude: Option<&RouteKey>) -> Vec<(Ipv4Addr, RouteKey)> {
         let excluded_peer = exclude.and_then(|key| self.route_owner(key));
         self.direct_peer_ips()
             .into_iter()
             .filter(|peer| Some(*peer) != excluded_peer)
-            .filter_map(|peer| self.best_direct_route(peer))
-            .map(|route| route.route_key())
+            .filter_map(|peer| {
+                self.best_direct_route(peer)
+                    .map(|route| (peer, route.route_key()))
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn best_direct_routes(&self, exclude: Option<&RouteKey>) -> Vec<RouteKey> {
+        self.best_direct_peer_routes(exclude)
+            .into_iter()
+            .map(|(_, key)| key)
             .collect()
     }
 
@@ -451,6 +478,16 @@ impl RouteTable {
     pub fn suppress_path(&self, destination: Ipv4Addr, next_hop: Ipv4Addr) {
         self.inner
             .suppress_path(destination, next_hop, Instant::now());
+    }
+
+    pub fn is_route_suppressed(&self, destination: Ipv4Addr, key: &RouteKey) -> bool {
+        let now = Instant::now();
+        let state = self.inner.state.read();
+        state
+            .route_key_owner
+            .get(key)
+            .copied()
+            .is_some_and(|next_hop| is_suppressed(&state, destination, next_hop, now))
     }
 
     pub fn clear_suppressed_path(&self, destination: Ipv4Addr, next_hop: Ipv4Addr) {
@@ -865,6 +902,12 @@ impl RouteTableInner {
     fn suppress_path(&self, destination: Ipv4Addr, next_hop: Ipv4Addr, now: Instant) {
         let mut state = self.state.write();
         prune_unreachable(&mut state, now);
+        let strikes = match state.unreachable_paths.get(&(destination, next_hop)).copied() {
+            Some(previous) if now <= previous.expires_at + UNREACHABLE_BACKOFF_WINDOW => {
+                previous.strikes.saturating_add(1).min(3)
+            }
+            _ => 1,
+        };
         if state.unreachable_paths.len() >= MAX_UNREACHABLE_PATHS
             && !state
                 .unreachable_paths
@@ -872,14 +915,18 @@ impl RouteTableInner {
             && let Some(oldest) = state
                 .unreachable_paths
                 .iter()
-                .min_by_key(|(_, expires_at)| **expires_at)
+                .min_by_key(|(_, entry)| entry.expires_at)
                 .map(|(key, _)| *key)
         {
             state.unreachable_paths.remove(&oldest);
         }
-        state
-            .unreachable_paths
-            .insert((destination, next_hop), now + UNREACHABLE_TTL);
+        state.unreachable_paths.insert(
+            (destination, next_hop),
+            UnreachableEntry {
+                expires_at: now + UnreachableEntry::ttl_for_strikes(strikes),
+                strikes,
+            },
+        );
     }
 
     fn add_owner_route(&self, id: Ipv4Addr, key: RouteKey, response: bool) -> bool {
@@ -921,6 +968,16 @@ impl RouteTableInner {
     ) -> bool {
         let now = Instant::now();
         let mut state = self.state.write();
+        if allow_relay_bootstrap
+            && !route.is_direct()
+            && state
+                .route_key_owner
+                .get(&route.route_key())
+                .copied()
+                .is_some_and(|next_hop| is_suppressed(&state, id, next_hop, now))
+        {
+            return false;
+        }
         let added = add_route_locked(
             &mut state,
             id,
@@ -929,7 +986,11 @@ impl RouteTableInner {
             is_default,
             now,
         );
-        clear_unreachable_for_route(&mut state, id, route.route_key());
+        // Only measured/real traffic evidence clears negative reachability.
+        // Gossip/bootstrap announcements must not re-enable a policy-rejected relay.
+        if !is_default {
+            clear_unreachable_for_route(&mut state, id, route.route_key());
+        }
         added
     }
 
@@ -1201,13 +1262,13 @@ fn is_suppressed(
     state
         .unreachable_paths
         .get(&(destination, next_hop))
-        .is_some_and(|expires_at| *expires_at > now)
+        .is_some_and(|entry| entry.expires_at > now)
 }
 
 fn prune_unreachable(state: &mut RouteState, now: Instant) {
     state
         .unreachable_paths
-        .retain(|_, expires_at| *expires_at > now);
+        .retain(|_, entry| entry.expires_at + UNREACHABLE_BACKOFF_WINDOW > now);
 }
 
 fn opportunity_hash(destination: Ipv4Addr, peer: Ipv4Addr) -> u64 {
@@ -2066,6 +2127,72 @@ mod tests {
             Instant::now() - UNREACHABLE_TTL - Duration::from_secs(1),
         );
         assert!(table.get_route_by_id(&target).is_ok());
+    }
+
+    #[test]
+    fn gossip_does_not_clear_suppressed_relay_and_repeated_rejections_back_off() {
+        let table = RouteTable::new();
+        let target = Ipv4Addr::new(10, 26, 0, 9);
+        let denied_relay = Ipv4Addr::new(10, 26, 0, 2);
+        let backup_relay = Ipv4Addr::new(10, 26, 0, 3);
+        let denied_key = RouteKey::new(
+            Protocol::UDP,
+            "127.0.0.1:2335".parse().unwrap(),
+            "127.0.0.1:3335".parse().unwrap(),
+        );
+        let backup_key = RouteKey::new(
+            Protocol::UDP,
+            "127.0.0.1:2336".parse().unwrap(),
+            "127.0.0.1:3336".parse().unwrap(),
+        );
+        table.add_owner_route(denied_relay, denied_key);
+        table.add_owner_route(backup_relay, backup_key);
+        table.add_gossip_relay_route(target, Route::from_default_rt(denied_key, 2));
+        table.add_gossip_relay_route(target, Route::from_default_rt(backup_key, 2));
+
+        // First rejection suppresses denied_relay for UNREACHABLE_TTL (10s).
+        let t0 = Instant::now();
+        table.inner.suppress_path(target, denied_relay, t0);
+        assert!(table.is_route_suppressed(target, &denied_key));
+        assert_eq!(
+            table.get_route_by_id(&target).unwrap().route_key(),
+            backup_key
+        );
+
+        // Repeated Gossip announcements through denied_relay MUST NOT clear suppression.
+        table.add_gossip_relay_route(target, Route::from_default_rt(denied_key, 2));
+        assert!(table.is_route_suppressed(target, &denied_key));
+        assert_eq!(
+            table.get_route_by_id(&target).unwrap().route_key(),
+            backup_key
+        );
+
+        // Consecutive rejection backs off to 30s, then 60s.
+        table
+            .inner
+            .suppress_path(target, denied_relay, t0 + Duration::from_secs(11));
+        let entry2 = *table
+            .inner
+            .state
+            .read()
+            .unreachable_paths
+            .get(&(target, denied_relay))
+            .unwrap();
+        assert_eq!(entry2.strikes, 2);
+        assert_eq!(entry2.expires_at, t0 + Duration::from_secs(41));
+
+        table
+            .inner
+            .suppress_path(target, denied_relay, t0 + Duration::from_secs(42));
+        let entry3 = *table
+            .inner
+            .state
+            .read()
+            .unreachable_paths
+            .get(&(target, denied_relay))
+            .unwrap();
+        assert_eq!(entry3.strikes, 3);
+        assert_eq!(entry3.expires_at, t0 + Duration::from_secs(102));
     }
 
     fn heartbeat_fixture() -> (RouteTable, Ipv4Addr, RouteKey, RouteKey) {

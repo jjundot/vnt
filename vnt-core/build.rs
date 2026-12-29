@@ -4,6 +4,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("TARGET")?
     );
     println!("cargo:rerun-if-env-changed=VNT_BUILD_NUMBER");
+    println!("cargo:rerun-if-changed=proto");
     let build_number = std::env::var("VNT_BUILD_NUMBER")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())

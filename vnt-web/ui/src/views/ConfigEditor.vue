@@ -4,10 +4,18 @@ import AppModal from "../components/AppModal.vue";
 import AppSelect from "../components/AppSelect.vue";
 import ConfigHelp from "../components/ConfigHelp.vue";
 import P2pPathOptions from "../components/P2pPathOptions.vue";
+import TurnRuleEditor from "../components/TurnRuleEditor.vue";
+import ClientRelayAllowEditor from "../components/ClientRelayAllowEditor.vue";
 import { useUiStore } from "../stores/ui";
 import GatewayPicker from "../components/GatewayPicker.vue";
 import LanPolicyEditor from "../components/LanPolicyEditor.vue";
 import { formatPolicy, gatewayError, interfaceError, parsePolicy, policyErrors } from "../utils/lanPolicies";
+import { formatTurnRule, parseTurnRule, turnRuleErrors } from "../utils/turnRules";
+import {
+  clientRelayAllowErrors,
+  formatClientRelayAllowRule,
+  parseClientRelayAllowRule,
+} from "../utils/clientRelayAllow";
 import { getConfig, getInstanceInfo, getLanOptions, getPeers, previewSubscription, reloadVntApi, saveConfig } from "../api";
 import {
   DEFAULT_DOMESTIC_DNS,
@@ -81,6 +89,8 @@ const toggleSection = (key) => {
 };
 const lanOptions = ref({ interfaces: [], devices: [] });
 const policyRows = ref([]);
+const turnRows = ref([]);
+const clientRelayAllowRows = ref([]);
 const defaultExitIp = ref("");
 const submitted = ref(false);
 const peerList = ref([]);
@@ -89,6 +99,8 @@ const isInstanceRunning = ref(false);
 const localIp = computed(() => formData.value.ip.trim() || runningIp.value);
 const nodes = computed(() => peerList.value.filter((peer) => !gatewayError(peer.ip, localIp.value)));
 const errors = computed(() => policyErrors(policyRows.value, localIp.value));
+const turnErrors = computed(() => turnRuleErrors(turnRows.value));
+const clientRelayAllowRuleErrors = computed(() => clientRelayAllowErrors(clientRelayAllowRows.value));
 const defaultError = computed(() => defaultExitIp.value ? gatewayError(defaultExitIp.value, localIp.value) : "");
 const ifaceErrors = computed(() => formData.value.lan_proxy_ifaces.map(
   (name, index, names) => interfaceError(name, names, index),
@@ -100,12 +112,35 @@ const targetDirectErrors = computed(() => formData.value.direct_route.map((rule)
   if (isValidIpv4(address) && /^(?:[1-9]|[12][0-9]|3[0-2])$/.test(prefix) && !extra.length) return "";
   return "请输入 IPv4 或前缀长度为 1–32 的 IPv4 网段";
 }));
+const connectPanel = ref(null);
 const networkPanel = ref(null);
 const advanced = ref(null);
 const fallbackSettings = ref(null);
 
 function preparePolicies() {
   submitted.value = true;
+  const invalidTurn = turnErrors.value.findIndex((e) => e.target || e.relays.some(Boolean));
+  const invalidRelayAllow = formData.value.allow_client_relay
+    ? clientRelayAllowRuleErrors.value.findIndex((e) => e.src || e.dest)
+    : -1;
+  if (invalidTurn >= 0 || invalidRelayAllow >= 0) {
+    const error = invalidTurn >= 0
+      ? "中转规则 " + (invalidTurn + 1) + "：" + (turnErrors.value[invalidTurn].target || turnErrors.value[invalidTurn].relays.find(Boolean))
+      : "中继白名单 " + (invalidRelayAllow + 1) + "：" + (clientRelayAllowRuleErrors.value[invalidRelayAllow].src || clientRelayAllowRuleErrors.value[invalidRelayAllow].dest);
+    if (invalidTurn >= 0) {
+      editMode.value = "form";
+      sectionExpanded.value.connect = true;
+    } else if (editMode.value === "form") {
+      sectionExpanded.value.connect = true;
+    }
+    ui.toast.error(error);
+    nextTick(() => {
+      const field = connectPanel.value?.querySelector('[aria-invalid="true"]');
+      field?.scrollIntoView({ block: "center" });
+      field?.focus({ preventScroll: true });
+    });
+    return false;
+  }
   const invalidRule = errors.value.findIndex((e) => e.gateway || e.sources.some(Boolean));
   const invalidIface = ifaceErrors.value.findIndex(Boolean);
   const invalidCustomDefault = (formData.value.input || []).some((item) => isDefaultInputEntry(item));
@@ -129,6 +164,8 @@ function preparePolicies() {
     });
     return false;
   }
+  formData.value.turn = turnRows.value.map(formatTurnRule);
+  formData.value.client_relay_allow = clientRelayAllowRows.value.map(formatClientRelayAllowRule);
   formData.value.lan_policies = policyRows.value.map(formatPolicy);
   return true;
 }
@@ -153,6 +190,10 @@ const resetSections = (data) => {
   defaultExitIp.value = extractedExit;
   data.input = customInputs;
   sectionExpanded.value = { ...DEFAULT_SECTIONS };
+  if (!Array.isArray(data.turn)) data.turn = [];
+  if (!Array.isArray(data.client_relay_allow)) data.client_relay_allow = [];
+  turnRows.value = data.turn.map(parseTurnRule);
+  clientRelayAllowRows.value = data.client_relay_allow.map(parseClientRelayAllowRule);
   policyRows.value = data.lan_policies.map(parsePolicy);
   submitted.value = false;
   if (data.lan_policies.length) sectionExpanded.value.network = true;
@@ -708,41 +749,13 @@ const sectionChevronClass = (expanded) =>
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
               </svg>
             </div>
-            <div v-show="sectionExpanded.connect" class="mt-4">
-              <div>
-                <label class="mb-2 flex flex-wrap items-center text-sm font-medium text-slate-600 dark:text-slate-300">
-                  指定中转规则
-                  <ConfigHelp :help="configHelp.turn" />
-                  <span class="text-xs text-slate-500 ml-2">目标IP或CIDR,中转虚拟IP</span>
-                </label>
-                <div class="space-y-2">
-                  <div v-for="(turnRule, idx) in formData.turn" :key="idx" class="flex gap-2">
-                    <input
-                      v-model="formData.turn[idx]"
-                      type="text"
-                      placeholder="例如: 10.26.0.0/24,10.26.0.2"
-                      class="input flex-1"
-                    />
-                    <button @click="formData.turn.splice(idx, 1)" :class="removeBtnClass">
-                      <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path
-                          stroke-linecap="round"
-                          stroke-linejoin="round"
-                          stroke-width="2"
-                          d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"
-                        />
-                      </svg>
-                    </button>
-                  </div>
-                  <button @click="formData.turn.push('')" :class="addBtnClass">
-                    <svg class="w-4 h-4 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4" />
-                    </svg>
-                    添加中转规则
-                  </button>
-                </div>
-                <p class="mt-2 text-xs text-slate-400">命中目标不参与 P2P 打洞；中转节点已直连时优先经其转发，填写网关 IP 时强制走服务器。</p>
-              </div>
+            <div ref="connectPanel" v-show="sectionExpanded.connect" class="mt-4">
+              <TurnRuleEditor
+                v-model="turnRows"
+                :nodes="nodes"
+                :errors="turnErrors"
+                :submitted="submitted"
+              />
               <P2pPathOptions
                 v-model:transports="formData.p2p_transports"
                 v-model:modes="formData.p2p_connection_modes"
@@ -815,6 +828,14 @@ const sectionChevronClass = (expanded) =>
                   </div>
                   <input v-model="formData.allow_client_relay" type="checkbox" :class="checkboxClass" />
                 </label>
+              </div>
+              <div v-if="formData.allow_client_relay" class="mt-3">
+                <ClientRelayAllowEditor
+                  v-model="clientRelayAllowRows"
+                  :nodes="nodes"
+                  :errors="clientRelayAllowRuleErrors"
+                  :submitted="submitted"
+                />
               </div>
             </div>
           </div>
@@ -1702,16 +1723,23 @@ const sectionChevronClass = (expanded) =>
               v-model:transports="formData.p2p_transports"
               v-model:modes="formData.p2p_connection_modes"
             />
-            <div class="mb-5">
+            <div class="mb-5 space-y-3">
               <label :class="toggleLabelClass">
-              <div class="flex-1">
-                <div class="flex items-center text-sm font-medium text-slate-800 dark:text-white">
-                  允许作为客户端中继 <ConfigHelp :help="configHelp.allow_client_relay" />
+                <div class="flex-1">
+                  <div class="flex items-center text-sm font-medium text-slate-800 dark:text-white">
+                    允许作为客户端中继 <ConfigHelp :help="configHelp.allow_client_relay" />
+                  </div>
+                  <div class="text-xs text-slate-400 mt-0.5">允许其他 VNT 设备经本机转发流量</div>
                 </div>
-                <div class="text-xs text-slate-400 mt-0.5">允许其他 VNT 设备经本机转发流量</div>
-              </div>
-              <input v-model="formData.allow_client_relay" type="checkbox" :class="checkboxClass" />
-            </label>
+                <input v-model="formData.allow_client_relay" type="checkbox" :class="checkboxClass" />
+              </label>
+              <ClientRelayAllowEditor
+                v-if="formData.allow_client_relay"
+                v-model="clientRelayAllowRows"
+                :nodes="nodes"
+                :errors="clientRelayAllowRuleErrors"
+                :submitted="submitted"
+              />
             </div>
 
             <label class="mb-2 flex items-center text-sm font-medium text-slate-600 dark:text-slate-300">

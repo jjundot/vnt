@@ -1,6 +1,7 @@
 use crate::compression::PacketCompression;
 use crate::context::config::{
-    Config, P2pConnectionMode, P2pTransport, PeerAddress, PunchRule, TurnRule,
+    ClientRelayAllowRule, Config, P2pConnectionMode, P2pTransport, PeerAddress, PunchRule,
+    TurnRule, allows_client_relay_pair,
 };
 #[cfg(feature = "fec")]
 use crate::fec::FecEncoder;
@@ -32,6 +33,7 @@ pub(crate) struct RuntimePolicy {
     pub allow_reverse_proxy: bool,
     pub no_punch: bool,
     pub allow_client_relay: bool,
+    pub client_relay_allow: Arc<Vec<ClientRelayAllowRule>>,
     pub no_nat: bool,
     #[cfg(feature = "quic")]
     pub rtx: bool,
@@ -71,6 +73,22 @@ impl RuntimePolicy {
             .is_none_or(|list| list.contains(&mode))
     }
 
+    pub fn allows_client_relay_packet(&self, src: std::net::Ipv4Addr, dest: std::net::Ipv4Addr) -> bool {
+        self.allow_client_relay && allows_client_relay_pair(&self.client_relay_allow, &src, &dest)
+    }
+
+    pub fn punch_disabled_globally(&self) -> bool {
+        self.no_punch
+            || (!self.allows_mode(P2pConnectionMode::Direct)
+                && !self.allows_mode(P2pConnectionMode::ClientRelay))
+            || self.p2p_transports.as_ref().is_some_and(Vec::is_empty)
+    }
+
+    pub fn allows_punch_with(&self, peer: std::net::Ipv4Addr) -> bool {
+        !self.punch_disabled_globally()
+            && crate::context::config::allow_punch(&self.turn, &peer)
+    }
+
     pub fn from_config_with_handles(
         config: &Config,
         #[cfg(feature = "fec")] fec_encoder: Option<FecEncoder>,
@@ -106,6 +124,7 @@ impl RuntimePolicy {
             allow_client_relay: config
                 .allow_client_relay
                 .unwrap_or(!cfg!(target_os = "android")),
+            client_relay_allow: Arc::new(config.client_relay_allow.clone()),
             no_nat: config.no_nat,
             #[cfg(feature = "quic")]
             rtx: config.rtx,
@@ -123,6 +142,7 @@ pub(crate) struct RuntimePolicyStore {
     peer_revision: Arc<tokio::sync::watch::Sender<u64>>,
     stun_revision: Arc<tokio::sync::watch::Sender<u64>>,
     punch_revision: Arc<tokio::sync::watch::Sender<u64>>,
+    relay_revision: Arc<tokio::sync::watch::Sender<u64>>,
     reverse_proxy: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
@@ -131,6 +151,7 @@ impl RuntimePolicyStore {
         let (peer_revision, _) = tokio::sync::watch::channel(0);
         let (stun_revision, _) = tokio::sync::watch::channel(0);
         let (punch_revision, _) = tokio::sync::watch::channel(0);
+        let (relay_revision, _) = tokio::sync::watch::channel(0);
         let (reverse_proxy, _) = tokio::sync::watch::channel(policy.allow_reverse_proxy);
         Self {
             policy: Arc::new(ArcSwap::from_pointee(policy)),
@@ -139,6 +160,7 @@ impl RuntimePolicyStore {
             peer_revision: Arc::new(peer_revision),
             stun_revision: Arc::new(stun_revision),
             punch_revision: Arc::new(punch_revision),
+            relay_revision: Arc::new(relay_revision),
             reverse_proxy: Arc::new(reverse_proxy),
         }
     }
@@ -174,6 +196,8 @@ impl RuntimePolicyStore {
             || current.p2p_connection_modes != policy.p2p_connection_modes;
         let peer_changed = peer_changed || paths_changed;
         let punch_changed = current.no_punch != policy.no_punch || paths_changed;
+        let relay_changed = current.allow_client_relay != policy.allow_client_relay
+            || current.client_relay_allow != policy.client_relay_allow;
         drop(current);
         let allow_reverse_proxy = policy.allow_reverse_proxy;
         self.policy.store(Arc::new(policy));
@@ -194,6 +218,10 @@ impl RuntimePolicyStore {
             self.punch_revision
                 .send_modify(|revision| *revision = revision.wrapping_add(1));
         }
+        if relay_changed {
+            self.relay_revision
+                .send_modify(|revision| *revision = revision.wrapping_add(1));
+        }
     }
 
     pub fn subscribe_reverse_proxy(&self) -> tokio::sync::watch::Receiver<bool> {
@@ -210,5 +238,56 @@ impl RuntimePolicyStore {
 
     pub fn subscribe_punch(&self) -> tokio::sync::watch::Receiver<u64> {
         self.punch_revision.subscribe()
+    }
+
+    pub fn subscribe_relay(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.relay_revision.subscribe()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn policy_from(config: &Config) -> RuntimePolicy {
+        RuntimePolicy::from_config_with_handles(
+            config,
+            #[cfg(feature = "fec")]
+            None,
+            SubnetMappingTable::default(),
+            AllowSubnetExternalRoute::new(Vec::new()),
+            AllowSubnetExternalRoute::new(Vec::new()),
+        )
+    }
+
+    #[test]
+    fn server_relay_only_and_no_punch_disable_punching_globally() {
+        let peer = Ipv4Addr::new(10, 26, 0, 9);
+        assert!(policy_from(&Config::default()).allows_punch_with(peer));
+
+        let no_punch = Config {
+            no_punch: true,
+            ..Config::default()
+        };
+        assert!(no_punch.is_punch_disabled_globally());
+        assert!(policy_from(&no_punch).punch_disabled_globally());
+        assert!(!policy_from(&no_punch).allows_punch_with(peer));
+
+        let server_only = Config {
+            p2p_connection_modes: Some(vec![P2pConnectionMode::ServerRelay]),
+            ..Config::default()
+        };
+        assert!(server_only.is_punch_disabled_globally());
+        assert!(policy_from(&server_only).punch_disabled_globally());
+        assert!(!policy_from(&server_only).allows_punch_with(peer));
+
+        let turn_gateway = Config {
+            turn: vec!["10.26.0.0/24,10.26.0.1".parse().unwrap()],
+            ..Config::default()
+        };
+        assert!(!policy_from(&turn_gateway).punch_disabled_globally());
+        assert!(!policy_from(&turn_gateway).allows_punch_with(peer));
+        assert!(policy_from(&turn_gateway).allows_punch_with(Ipv4Addr::new(10, 26, 0, 1)));
     }
 }

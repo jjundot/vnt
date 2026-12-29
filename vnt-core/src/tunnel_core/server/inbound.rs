@@ -1,7 +1,7 @@
 #[cfg(test)]
 use crate::context::SharedNetworkAddr;
 use crate::context::config::{
-    P2pTransport, allow_punch, punch_model_for, restrict_punch_model,
+    P2pTransport, punch_model_for, restrict_punch_model,
 };
 use crate::context::nat::{MyNatInfo, PunchBackoff};
 use crate::context::{NetworkAddr, NetworkRoute, PeerInfoMap, ServerInfoCollection};
@@ -130,6 +130,7 @@ impl ServerTurnInboundHandler {
                 punch_model_for(&policy.punch_model, &target),
                 policy.p2p_transports.as_deref(),
             ),
+            punch_disabled: false,
         })
     }
     fn update_peer_nat_info(&self, ip: Ipv4Addr, nat_info: NatInfo) {
@@ -427,12 +428,29 @@ impl ServerTurnInboundHandler {
                 }
             }
             MsgType::PunchStart1 => {
-                if !allow_punch(&self.policy.load().turn, &src) {
-                    log::debug!("ignore configured turn target PunchStart1 from {src}");
+                if !self.policy.load().allows_punch_with(src) {
+                    log::debug!("reject PunchStart1 from {src}: local punching disabled");
+                    let bytes_mut = PunchInfo::disabled().encode();
+                    let mut net_packet = NetPacket::new(TransmissionBytes::zeroed_size(
+                        HEAD_LENGTH + bytes_mut.len(),
+                        self.packet_crypto.encrypt_reserve(),
+                    ))?;
+                    net_packet.set_msg_type(MsgType::PunchStart2);
+                    net_packet.set_ttl(2);
+                    net_packet.set_src_id(dest.into());
+                    net_packet.set_dest_id(src.into());
+                    net_packet.set_payload(&bytes_mut)?;
+                    self.packet_crypto.encrypt_in_place(&mut net_packet)?;
+                    transport_client.send_turn(net_packet).await?;
                     return Ok(());
                 }
                 // 对方发起打洞
                 let peer_punch_info = PunchInfo::from_slice(net_packet.payload())?;
+                if peer_punch_info.punch_disabled {
+                    self.punch_backoff.mark_peer_punch_disabled(src);
+                    return Ok(());
+                }
+                self.punch_backoff.clear_peer_punch_disabled(src);
                 self.update_peer_nat_info(src, peer_punch_info.nat_info.clone());
                 let Some(mut self_punch_info) = self.get_punch_info(src) else {
                     return Ok(());
@@ -461,12 +479,17 @@ impl ServerTurnInboundHandler {
                 }
             }
             MsgType::PunchStart2 => {
-                if !allow_punch(&self.policy.load().turn, &src) {
-                    log::debug!("ignore configured turn target PunchStart2 from {src}");
+                // 对方回复开始打洞（或拒绝打洞）
+                let peer_punch_info = PunchInfo::from_slice(net_packet.payload())?;
+                if peer_punch_info.punch_disabled {
+                    log::info!("对端 {src} 禁用 P2P 打洞，停止向其发起打洞");
+                    self.punch_backoff.mark_peer_punch_disabled(src);
                     return Ok(());
                 }
-                // 对方回复开始打洞
-                let peer_punch_info = PunchInfo::from_slice(net_packet.payload())?;
+                if !self.policy.load().allows_punch_with(src) {
+                    log::debug!("ignore PunchStart2 from {src}: local punching disabled");
+                    return Ok(());
+                }
                 self.update_peer_nat_info(src, peer_punch_info.nat_info.clone());
                 log::info!("对方回复开始打洞 {:?} {src}->{dest}", peer_punch_info);
                 self.puncher.punch_uncheck(src, peer_punch_info)?;

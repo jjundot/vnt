@@ -13,7 +13,9 @@ use std::time::Duration;
 use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 use vnt_core::api::VntApi;
-use vnt_core::context::config::{Config, DeviceMode, PeerAddress, PunchRule, TurnRule, VirtualIp};
+use vnt_core::context::config::{
+    ClientRelayAllowRule, Config, DeviceMode, PeerAddress, PunchRule, TurnRule, VirtualIp,
+};
 use vnt_core::core::{ReloadImpact, inspect_reload_configs};
 use vnt_core::log_manager::LogManager;
 use vnt_core::managed_config::Subscription;
@@ -1815,6 +1817,8 @@ fn parse_config_from_json(json_str: &str, managed: bool) -> anyhow::Result<Confi
         #[serde(default)]
         allow_client_relay: Option<bool>,
         #[serde(default)]
+        client_relay_allow: Vec<String>,
+        #[serde(default)]
         no_broadcast: bool,
         #[serde(default)]
         allow_ikev2: bool,
@@ -1913,6 +1917,16 @@ fn parse_config_from_json(json_str: &str, managed: bool) -> anyhow::Result<Confi
             value
                 .parse()
                 .map_err(|error| anyhow::anyhow!("invalid turn rule '{}': {}", value, error))
+        })
+        .collect::<anyhow::Result<_>>()?;
+
+    let client_relay_allow: Vec<ClientRelayAllowRule> = cfg
+        .client_relay_allow
+        .iter()
+        .map(|value| {
+            value.parse().map_err(|error| {
+                anyhow::anyhow!("invalid client_relay_allow rule '{}': {}", value, error)
+            })
         })
         .collect::<anyhow::Result<_>>()?;
 
@@ -2031,6 +2045,7 @@ fn parse_config_from_json(json_str: &str, managed: bool) -> anyhow::Result<Confi
         ip: cfg.ip,
         no_punch: cfg.no_punch,
         allow_client_relay: cfg.allow_client_relay,
+        client_relay_allow,
         no_broadcast: cfg.no_broadcast,
         allow_ikev2: cfg.allow_ikev2,
         allow_wireguard: cfg.allow_wireguard,

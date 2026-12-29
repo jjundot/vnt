@@ -23,6 +23,7 @@ pub(crate) struct ConnectRegConfig {
     pub ip_variable: bool,
     pub allow_ikev2: bool,
     pub allow_wireguard: bool,
+    pub no_punch: bool,
     pub default_interface: Option<LocalInterface>,
     pub managed: Option<crate::context::config::ManagedRegistration>,
     pub client_instance_id: Arc<Vec<u8>>,
@@ -133,6 +134,7 @@ impl ConnectRegConfig {
             advertised_subnets: identity.advertised_subnets,
             allow_ikev2: self.allow_ikev2,
             allow_wireguard: self.allow_wireguard,
+            no_punch: self.no_punch,
             subscription: self
                 .managed
                 .as_ref()
@@ -295,6 +297,7 @@ mod tests {
             ip_variable: true,
             allow_ikev2: false,
             allow_wireguard: false,
+            no_punch: false,
             default_interface: None,
             managed: None,
             client_instance_id: Arc::new(vec![1; 32]),

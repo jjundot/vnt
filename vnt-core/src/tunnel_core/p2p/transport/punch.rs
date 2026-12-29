@@ -1,4 +1,4 @@
-use crate::context::config::{PunchRule, allow_punch, punch_model_for, restrict_punch_model};
+use crate::context::config::{PunchRule, punch_model_for, restrict_punch_model};
 use crate::context::nat::{MyNatInfo, PunchBackoff, PunchPermit};
 use crate::context::{ServerInfoCollection, SharedNetworkAddr};
 use crate::crypto::PacketCrypto;
@@ -79,12 +79,18 @@ pub async fn punch_task(
         if !ctx.server_info.is_any_server_connected(None) {
             continue;
         }
+        let policy = ctx.policy.load();
+        if policy.punch_disabled_globally() {
+            continue;
+        }
         let mut list = ctx.server_info.client_online_ips();
         list.retain(|dest_ip| {
             is_other_peer(src_ip, *dest_ip)
-                && allow_punch(&ctx.policy.load().turn, dest_ip)
+                && policy.allows_punch_with(*dest_ip)
+                && !ctx.server_info.is_peer_punch_disabled(dest_ip)
                 && ctx.punch_backoff.should_punch(*dest_ip)
         });
+        drop(policy);
         list.shuffle(&mut rand::rng());
         list.sort_by_cached_key(|peer| route_table.p2p_num(peer) > 0);
         let mut budget = ctx.punch_backoff.available_slots();
@@ -367,11 +373,11 @@ async fn round_limit(first_contact: bool, stopped: impl Fn() -> bool, direct: im
 }
 
 fn reserve_round(ctx: &PunchTaskContext, routes: &RouteTable, peer: Ipv4Addr) -> Option<PunchInfo> {
-    let mut info = (ctx.punch_info_getter)(peer)?;
     let policy = ctx.policy.load();
-    if policy.no_punch {
+    if !policy.allows_punch_with(peer) || ctx.server_info.is_peer_punch_disabled(&peer) {
         return None;
     }
+    let mut info = (ctx.punch_info_getter)(peer)?;
     let mut missing = automatic_policies(
         routes,
         &peer,
@@ -902,6 +908,9 @@ pub async fn gossip_punch_task(
             continue;
         };
         let mut candidates = ctx.node_info_map.list();
+        if ctx.policy.load().punch_disabled_globally() {
+            continue;
+        }
         candidates.shuffle(&mut rand::rng());
         candidates.sort_by_cached_key(|node| route_table.p2p_num(&node.ip) > 0);
         let mut budget = ctx.punch_backoff.available_slots();
@@ -911,7 +920,8 @@ pub async fn gossip_punch_task(
             }
             let dest_ip = node.ip;
             if !is_other_peer(src_ip, dest_ip)
-                || !allow_punch(&ctx.policy.load().turn, &dest_ip)
+                || !ctx.policy.load().allows_punch_with(dest_ip)
+                || ctx.server_info.is_peer_punch_disabled(&dest_ip)
                 || !ctx.punch_backoff.should_punch(dest_ip)
             {
                 continue;

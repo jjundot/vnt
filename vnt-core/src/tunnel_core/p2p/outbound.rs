@@ -150,8 +150,20 @@ impl P2pOutbound {
     /// 传播由接收方接力完成（ttl + 去重），无需借泛洪为对端的每条备用
     /// 边保活——备用路由的存活统一由 ping_all 的探测上限控制。
     pub fn flood_direct(&self, buf: &NetPacket<Bytes>, exclude: Option<&RouteKey>) -> usize {
+        self.flood_direct_filtered(buf, exclude, |_| true)
+    }
+
+    pub fn flood_direct_filtered(
+        &self,
+        buf: &NetPacket<Bytes>,
+        exclude: Option<&RouteKey>,
+        allow_peer: impl Fn(Ipv4Addr) -> bool,
+    ) -> usize {
         let mut sent = 0;
-        for route_key in self.route_table.best_direct_routes(exclude) {
+        for (peer, route_key) in self.route_table.best_direct_peer_routes(exclude) {
+            if !allow_peer(peer) {
+                continue;
+            }
             if self
                 .tunnel(&route_key)
                 .and_then(|tunnel| Ok(tunnel.try_send_data(buf.source_buf().clone())?))
@@ -161,6 +173,13 @@ impl P2pOutbound {
             }
         }
         sent
+    }
+
+    pub fn send_direct_to_peer(&self, peer: Ipv4Addr, buf: &NetPacket<Bytes>) -> bool {
+        self.route_table
+            .best_direct_route(peer)
+            .and_then(|route| self.tunnel(&route.route_key()).ok())
+            .is_some_and(|tunnel| tunnel.try_send_data(buf.source_buf().clone()).is_ok())
     }
 }
 

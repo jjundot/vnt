@@ -4,7 +4,9 @@ use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use vnt_core::context::config::{Config, DeviceMode, PeerAddress, PunchRule, TurnRule, VirtualIp};
+use vnt_core::context::config::{
+    ClientRelayAllowRule, Config, DeviceMode, PeerAddress, PunchRule, TurnRule, VirtualIp,
+};
 use vnt_core::dns_router::RoutePolicyMode;
 use vnt_core::nat::{DirectRouteRule, NetInput, SubnetMapping};
 use vnt_core::tls::verifier::CertValidationMode;
@@ -40,6 +42,7 @@ pub struct FileConfig {
     pub ip: Option<VirtualIp>,
     pub no_punch: Option<bool>,
     pub allow_client_relay: Option<bool>,
+    pub client_relay_allow: Option<Vec<String>>,
     pub no_broadcast: Option<bool>,
     pub allow_ikev2: Option<bool>,
     pub allow_wireguard: Option<bool>,
@@ -142,6 +145,7 @@ impl FileConfig {
             ip,
             no_punch,
             allow_client_relay,
+            client_relay_allow,
             no_broadcast,
             allow_ikev2,
             allow_wireguard,
@@ -225,6 +229,18 @@ impl FileConfig {
             })
             .collect()
     }
+    pub fn to_client_relay_allow(&self) -> anyhow::Result<Vec<ClientRelayAllowRule>> {
+        self.client_relay_allow
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|value| {
+                value.parse::<ClientRelayAllowRule>().map_err(|error| {
+                    anyhow!("invalid client_relay_allow rule '{}': {}", value, error)
+                })
+            })
+            .collect()
+    }
     pub fn to_punch_model(&self) -> anyhow::Result<Vec<PunchRule>> {
         self.punch_model
             .as_deref()
@@ -274,7 +290,7 @@ pub struct Args {
         )
     )]
     pub peer_address: Vec<PeerAddress>,
-    /// 指定目标 IP/网段的优先中转节点，可重复指定，格式为 target,turn_ip
+    /// 指定目标 IP/网段的优先中转节点，可重复指定，格式为 target,turn_ip[,turn_ip...][,strict]
     #[clap(long)]
     pub turn: Vec<TurnRule>,
     /// 指定目标 IP/网段允许的打洞方式，可重复指定，格式为 target,mode[,mode...]
@@ -365,6 +381,9 @@ pub struct Args {
     /// 是否为其他 VNT 客户端中继流量
     #[clap(long, action = clap::ArgAction::Set)]
     pub allow_client_relay: Option<bool>,
+    /// 允许经本机中继的源/目标虚拟 CIDR 白名单，可重复指定，格式为 src_cidr[,dest_cidr[,both]]
+    #[clap(long)]
+    pub client_relay_allow: Vec<ClientRelayAllowRule>,
     /// UDP 打洞使用的 STUN 服务器，可重复指定；未指定端口的域名默认使用 3478
     #[clap(long, value_name = "SERVER")]
     pub udp_stun: Option<Vec<String>>,
@@ -482,6 +501,11 @@ fn build_from_args_and_file(args: Args, file: FileConfig) -> anyhow::Result<(Con
     } else {
         args.turn
     };
+    let client_relay_allow = if args.client_relay_allow.is_empty() {
+        file.to_client_relay_allow()?
+    } else {
+        args.client_relay_allow
+    };
     let punch_model = if args.punch_model.is_empty() {
         file.to_punch_model()?
     } else {
@@ -546,6 +570,7 @@ fn build_from_args_and_file(args: Args, file: FileConfig) -> anyhow::Result<(Con
         ip: args.ip.or(file.ip),
         no_punch: args.no_punch || file.no_punch.unwrap_or(false),
         allow_client_relay: args.allow_client_relay.or(file.allow_client_relay),
+        client_relay_allow,
         no_broadcast: args.no_broadcast || file.no_broadcast.unwrap_or(false),
         allow_ikev2: args.allow_ikev2 || file.allow_ikev2.unwrap_or(false),
         allow_wireguard: args.allow_wireguard || file.allow_wireguard.unwrap_or(false),
@@ -655,6 +680,7 @@ fn build_from_args_only(args: Args) -> anyhow::Result<(Config, CtrlConfig)> {
         ip: args.ip,
         no_punch: args.no_punch,
         allow_client_relay: args.allow_client_relay,
+        client_relay_allow: args.client_relay_allow,
         no_broadcast: args.no_broadcast,
         allow_ikev2: args.allow_ikev2,
         allow_wireguard: args.allow_wireguard,
@@ -713,6 +739,7 @@ fn build_from_file_only(file: FileConfig) -> anyhow::Result<(Config, CtrlConfig)
     let server_addr = file.to_server_addr()?;
     let peer_address = file.to_peer_address()?;
     let turn = file.to_turn()?;
+    let client_relay_allow = file.to_client_relay_allow()?;
     let punch_model = file.to_punch_model()?;
     let port_mapping = file.to_port_mapping()?;
     let (tunnel_addr, tunnel_port) =
@@ -739,6 +766,7 @@ fn build_from_file_only(file: FileConfig) -> anyhow::Result<(Config, CtrlConfig)
         ip: file.ip,
         no_punch: file.no_punch.unwrap_or(false),
         allow_client_relay: file.allow_client_relay,
+        client_relay_allow,
         no_broadcast: file.no_broadcast.unwrap_or(false),
         allow_ikev2: file.allow_ikev2.unwrap_or(false),
         allow_wireguard: file.allow_wireguard.unwrap_or(false),
@@ -883,9 +911,10 @@ server = ["{example_protocol}://1.2.3.4:29872"]
 # 地址端口应为对端 tunnel_addr 中配置的监听端口
 # peer_address = ["1.2.3.4:29873", "tcp://192.168.1.10:29873", "udp://[::1]:29873", "dynamic://peers.example.com"]
 
-# 指定目标虚拟 IP 或网段的优先中转虚拟 IP；填写网关 IP 时强制走服务器中继
-# 命中目标不参与 P2P 打洞
-# turn = ["10.26.0.0/24,10.26.0.2", "10.26.1.9,10.26.0.3"]
+# 指定目标虚拟 IP 或网段的优先中转虚拟 IP 列表（按顺序优先）；填写网关 IP 时走服务器中继
+# 末尾加 strict 表示严格模式：列表内中继全部不可用时直接丢弃，不回退到服务端或其他节点
+# 多条规则按 CIDR 最长前缀匹配；命中目标不参与 P2P 打洞
+# turn = ["10.26.0.0/16,10.26.0.2,10.26.0.3", "10.26.1.0/24,10.26.0.2,strict"]
 
 # 指定目标虚拟 IP 或网段允许的 P2P 打洞方式，同一目标的多条规则会合并
 # 可选模式：IPv4Tcp、IPv4Udp、IPv6Tcp、IPv6Udp
@@ -909,6 +938,9 @@ server = ["{example_protocol}://1.2.3.4:29872"]
 # no_punch = false
 # 是否为其他 VNT 客户端中继流量，非 Android 平台默认开启
 # allow_client_relay = true
+# 允许经本机中继的源/目标虚拟 CIDR 白名单（留空表示不限制）
+# 格式：源CIDR[,目标CIDR[,both]]；仅写一个 CIDR 时默认与任意目标双向放行；可用 * 或 0.0.0.0/0 表示任意
+# client_relay_allow = ["10.26.1.0/24,0.0.0.0/0,both", "10.26.2.0/24,10.26.3.0/24"]
 
 # 是否关闭 IPv4 广播和组播转发 (默认 false，即开启)
 # no_broadcast = false
@@ -1466,11 +1498,29 @@ mod tests {
         assert_eq!(config.turn[0].to_string(), "10.26.1.9,10.26.0.3");
 
         let file: FileConfig = toml::from_str(
-            "turn = [\"10.26.0.0/16,10.26.0.2\"]\nnetwork_code = \"test-net\"\nserver = [\"quic://127.0.0.1:29872\"]",
+            "turn = [\"10.26.0.0/16,10.26.0.2,10.26.0.4,strict\"]\nclient_relay_allow = [\"10.26.1.0/24\"]\nnetwork_code = \"test-net\"\nserver = [\"quic://127.0.0.1:29872\"]",
         )
         .unwrap();
-        let (config, _) = build_config_from_args_and_file(None, Some(file)).unwrap();
-        assert_eq!(config.turn[0].to_string(), "10.26.0.0/16,10.26.0.2");
+        let (config, _) = build_config_from_args_and_file(None, Some(file.clone())).unwrap();
+        assert_eq!(config.turn[0].to_string(), "10.26.0.0/16,10.26.0.2,10.26.0.4,strict");
+        assert_eq!(config.client_relay_allow[0].to_string(), "10.26.1.0/24,0.0.0.0/0,both");
+
+        let args = Args::try_parse_from([
+            "vnt",
+            "-s",
+            "quic://127.0.0.1:29872",
+            "-n",
+            "test-net",
+            "--client-relay-allow",
+            "10.26.2.0/24,10.26.3.0/24",
+        ])
+        .unwrap();
+        let (config, _) = build_config_from_args_and_file(Some(args), Some(file)).unwrap();
+        assert_eq!(config.client_relay_allow.len(), 1);
+        assert_eq!(
+            config.client_relay_allow[0].to_string(),
+            "10.26.2.0/24,10.26.3.0/24"
+        );
     }
 
     #[test]

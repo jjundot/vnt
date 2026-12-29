@@ -223,3 +223,41 @@ test("default exit gateway is separated from custom input routes in the form and
   assert.match(writes[0][1], /"192\.168\.2\.0\/24,10\.10\.0\.3"/);
   assert.match(writes[0][1], /"192\.168\.3\.0\/24,10\.10\.0\.4"/);
 });
+
+test("turn priority rules and client_relay_allow edit graphically and round-trip on save", async (t) => {
+  const { state, reads, writes } = openEditor(t);
+  reads[0].resolve(
+    'network_code = "a"\nip = "10.26.0.8/24"\nturn = ["10.26.0.0/16,10.26.0.2,10.26.0.3,strict"]\nclient_relay_allow = ["10.26.1.0/24,0.0.0.0/0,both"]\n',
+  );
+  await nextTick();
+  assert.equal(state.turnRows.value.length, 1);
+  assert.deepEqual(state.turnRows.value[0].relays, ["10.26.0.2", "10.26.0.3"]);
+  assert.equal(state.turnRows.value[0].strict, true);
+  assert.equal(state.clientRelayAllowRows.value.length, 1);
+  assert.equal(state.clientRelayAllowRows.value[0].bidirectional, true);
+
+  state.turnRows.value.push({
+    id: Symbol(),
+    targetKind: "ip",
+    targetAddress: "10.26.1.9",
+    targetPrefix: "32",
+    relays: ["10.26.0.4"],
+    strict: false,
+  });
+  state.clientRelayAllowRows.value.push({
+    id: Symbol(),
+    srcKind: "network",
+    srcAddress: "10.26.2.0",
+    srcPrefix: "24",
+    destKind: "network",
+    destAddress: "10.26.3.0",
+    destPrefix: "24",
+    bidirectional: false,
+  });
+  await state.handleSave();
+  assert.equal(writes.length, 1);
+  assert.match(writes[0][1], /"10\.26\.0\.0\/16,10\.26\.0\.2,10\.26\.0\.3,strict"/);
+  assert.match(writes[0][1], /"10\.26\.1\.9,10\.26\.0\.4"/);
+  assert.match(writes[0][1], /"10\.26\.1\.0\/24,0\.0\.0\.0\/0,both"/);
+  assert.match(writes[0][1], /"10\.26\.2\.0\/24,10\.26\.3\.0\/24"/);
+});

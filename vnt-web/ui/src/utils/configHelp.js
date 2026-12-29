@@ -41,10 +41,11 @@ export const configHelp = {
   },
   turn: {
     param: "turn",
-    summary: "指定某个目标虚拟 IP 或网段优先经过哪个节点中转。",
-    usage: "用于拓扑固定、跨区域加速或禁止特定目标参与 P2P 打洞。中转节点已直连时经该节点转发；中转地址填写虚拟网关 IP 时强制走服务器中继。",
-    format: "目标虚拟IP或CIDR,中转节点虚拟IP",
-    example: "10.26.0.0/24,10.26.0.2",
+    summary: "按目标虚拟 IP 或网段指定中继节点优先级列表，可选严格模式禁止回退。",
+    usage: "多条规则按 CIDR 最长前缀匹配，命中目标不参与 P2P 打洞。发送时按顺序依次尝试列表中的中继节点（填虚拟网关 IP 表示服务端中继）；勾选或追加 strict 后，列表内中继全部不可用时直接丢弃，不回退到服务端或其他直连节点。",
+    format: "目标虚拟IP或CIDR,中继1[,中继2,...][,strict]",
+    example: "10.26.0.0/24,10.26.0.2,10.26.0.3,strict",
+    notes: ["中继节点自身不受目标网段覆盖影响，仍允许建立 P2P 直连。", "如需去程与回程都固定走同一中继，请在通信两端对称配置。"],
   },
   punch_model: {
     param: "punch_model",
@@ -158,8 +159,16 @@ export const configHelp = {
   allow_client_relay: {
     param: "allow_client_relay / --allow-client-relay",
     summary: "允许其他 VNT 设备经本机转发流量。",
-    usage: "保存并重新连接后生效。关闭时，本机仍可使用其他设备或服务器中继。",
+    usage: "热重载或重新连接后生效。关闭时，本机仍可使用其他设备或服务器中继。",
     format: "开关；默认开启。",
+  },
+  client_relay_allow: {
+    param: "client_relay_allow / --client-relay-allow",
+    summary: "限制允许经本机中继转发的源/目标虚拟 IP 或网段范围。",
+    usage: "仅在开启「允许作为客户端中继」时生效。留空表示不限制，允许同网络内所有客户端经本机中继；添加白名单后，仅放行命中任意一条规则的转发流量（含广播中继），未命中的流量将回复不可达。",
+    format: "源IP或CIDR[,目标IP或CIDR[,both]]（可用 0.0.0.0/0 或 * 表示任意）",
+    example: "10.26.1.0/24,0.0.0.0/0,both",
+    notes: ["只写单个 IP/CIDR 时默认等价于与 0.0.0.0/0 双向放行。", "双向通信包含去程与回程，若两端都经本机中继建议勾选双向（both）。"],
   },
   no_broadcast: {
     param: "no_broadcast",
